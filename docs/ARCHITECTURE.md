@@ -24,9 +24,9 @@
   backups/, certs/      (缺失则自动生成自签)
 ```
 
-- 生产镜像 `target: runtime`，只复制 `nav`，不含 `/__sim/*` 路由（build tag 彻底剔除）。
-- 调试镜像 `target: runtime-sim`，使用 `-tags sim`，额外提供 `/__sim/login`、`/__sim/seed`、`/__sim/download`。
-- 两种环境使用不同 volume（`nav-data` / `nav-sim-data`），生产严格隔离。
+- 生产镜像 `Dockerfile`，只编译复制生产 `nav`，不含 `/__sim/*` 路由（build tag 彻底剔除），由 `docker-compose.yml` 运行。
+- 调试镜像 `Dockerfile.sim`，使用 `-tags sim`，额外提供 `/__sim/login`、`/__sim/seed`、`/__sim/download`，由 `docker-compose.sim.yml` 运行。
+- 两种环境使用完全分离的 Dockerfile、Compose 文件与 volume（`nav-data` / `nav-sim-data`），生产环境严格隔离保持纯净。
 
 ## 数据模型要点
 

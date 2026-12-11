@@ -12,13 +12,14 @@ make build                 # 先构建前端，再编译后端
 
 首次访问 `https://localhost:8443` 会进入安装向导（SQLite 可一键完成；选 MySQL 需填 DSN 并重启容器以切换后端）。没有挂载证书时自动生成自签证书到 `/data/certs`。
 
-Docker：
+Docker 运行：
 
 ```bash
-# 生产
-docker compose -f nav/deploy/docker-compose.yml up -d --build nav
-# 调试环境（独立 volume，含一键登录/种子数据/源码打包）
-docker compose -f nav/deploy/docker-compose.yml --profile sim up -d --build nav-sim
+# 生产环境（默认 SQLite，数据持久化到 volume，certs 目录只读挂载）
+docker compose up -d --build
+
+# 模拟/调试环境（包含一键登录/种子数据/源码打包下载，端口 8444/8080）
+docker compose -f docker-compose.sim.yml up -d --build
 ```
 
 本地模拟环境（明文预览，无需处理自签证书）：
