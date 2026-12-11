@@ -101,7 +101,7 @@ env:
   # 触发条件：release 模式 + 镜像推送成功 + 已创建 Release，三者同时满足。
   # 产物为静态二进制（若项目用 go:embed 打包前端，则前端已内含），宿主机免 Docker 运行。
   EXPORT_DEPLOY_ARTIFACTS: "true"                # 总开关
-  ARTIFACT_BINARY_PATH: ""                       # 镜像内二进制路径；留空 = /app/<仓库名>
+  ARTIFACT_BINARY_PATH: "/usr/local/bin/nav"     # 镜像内二进制路径
   ARTIFACT_PLATFORMS: ""                         # 导出平台；留空 = 自动跟随本次构建的平台
   ARTIFACT_EXTRA_FILES: ""                       # 额外塞进包内的仓库文件（相对 WORKING_DIR），换行分隔
 

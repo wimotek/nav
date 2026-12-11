@@ -1,0 +1,9 @@
+node_modules
+.git
+web/dist/assets
+web/dist/index.html
+*.zip
+.data
+backups
+oidc.key
+bin

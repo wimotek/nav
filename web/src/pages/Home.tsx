@@ -1,0 +1,621 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { del, goURL, iconURL, post, put, type Bookmark, type Group, type LayoutItem, type User } from '../api'
+import { useI18n } from '../i18n'
+import { CanvasBoard } from '../components/CanvasBoard'
+import { Dialog } from '../components/Dialog'
+import { Field, Switch, TextInput } from '../components/Field'
+import { useToast } from '../components/Toast'
+
+export interface Bootstrap {
+  settings: any
+  user?: User
+  groups?: Group[]
+  site_groups?: Group[]
+  bookmarks?: Bookmark[]
+  users?: User[]
+  providers?: any[]
+  layout?: LayoutItem[]
+  site_layout?: LayoutItem[]
+}
+
+const PAGE_SIZE = 32
+
+const ICON_EDIT = <><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></>
+const ICON_CHECK = <path d="M20 6 9 17l-5-5" />
+const ICON_REFRESH = <><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 3v6h-6" /></>
+const ICON_REMOVE = <><path d="M18 6 6 18" /><path d="m6 6 12 12" /></>
+const ICON_SEARCH = <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" /></>
+const ICON_GLOBE = <><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18" /></>
+const ICON_STAR = <path d="m12 3 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.4l6-.9Z" />
+const ICON_CHEVRON = <path d="m6 9 6 6 6-6" />
+const ICON_EMPTY = <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 9h18M8 14h8" /></>
+const ICON_GRID = <><rect x="3" y="3" width="7" height="7" rx="2" /><rect x="14" y="3" width="7" height="7" rx="2" /><rect x="3" y="14" width="7" height="7" rx="2" /><rect x="14" y="14" width="7" height="7" rx="2" /></>
+const ICON_PLUS = <><path d="M12 5v14" /><path d="M5 12h14" /></>
+const ICON_COPY = <><rect x="9" y="9" width="11" height="11" rx="2.5" /><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3H6.5A2.5 2.5 0 0 0 4 5.5v6A2.5 2.5 0 0 0 6.5 14" /></>
+const ICON_SHARE = <><circle cx="18" cy="5" r="2.6" /><circle cx="6" cy="12" r="2.6" /><circle cx="18" cy="19" r="2.6" /><path d="m8.4 10.8 7.2-4.2M8.4 13.2l7.2 4.2" /></>
+
+function hostOf(url: string) {
+  try { return new URL(url).host.replace(/^www\./, '') } catch { return url }
+}
+
+function isRemoteIcon(icon?: string) {
+  return !!icon && /^https?:\/\//i.test(icon.trim())
+}
+
+/** Duplicate detection key shared with the server: scheme/host casing and a
+ *  trailing slash must not create a second copy of the same site. */
+function urlKey(raw: string) {
+  return raw.trim().toLowerCase().replace(/\/+$/, '')
+}
+
+function Svg({ children, className = 'h-3.5 w-3.5', filled }: {
+  children: React.ReactNode; className?: string; filled?: boolean
+}) {
+  return (
+    <svg viewBox="0 0 24 24" fill={filled ? 'currentColor' : 'none'} stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>{children}</svg>
+  )
+}
+
+function IconButton({ icon, title, onClick, danger, on, disabled, filled }: {
+  icon: React.ReactNode; title: string; onClick: () => void
+  danger?: boolean; on?: boolean; disabled?: boolean; filled?: boolean
+}) {
+  return (
+    <button type="button" title={title} aria-label={title} onClick={onClick} disabled={disabled}
+      className={`nav-icon-btn ${danger ? 'is-danger' : ''} ${on ? 'is-on' : ''}`}>
+      <Svg className="h-[15px] w-[15px]" filled={filled}>{icon}</Svg>
+    </button>
+  )
+}
+
+/** Copy a URL without relying on the async Clipboard API (plain HTTP setups). */
+async function copyText(text: string) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* fall through to the legacy path */ }
+  try {
+    const el = document.createElement('textarea')
+    el.value = text
+    el.style.position = 'fixed'
+    el.style.opacity = '0'
+    document.body.appendChild(el)
+    el.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(el)
+    return ok
+  } catch { return false }
+}
+
+/** Small square badge used in the category rail: remote logo or first letter. */
+function Mark({ icon, name }: { icon?: string; name: string }) {
+  if (isRemoteIcon(icon)) {
+    return <span className="nav-side-mark"><img src={icon} alt="" loading="lazy" decoding="async"
+      onError={e => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden' }} /></span>
+  }
+  const ch = (name || '?').trim().charAt(0).toUpperCase()
+  return <span className="nav-side-mark">{ch}</span>
+}
+
+/** A single bookmark tile. Shared by the home page and public /:username pages. */
+export function Card({ b, editable, saved, onSave, onEdit, onDelete }: {
+  b: Bookmark
+  editable: boolean
+  /** Signed-in visitor looking at a site entry: it can be copied into "mine". */
+  saved?: boolean
+  onSave?: () => void
+  onEdit?: () => void
+  onDelete?: () => void
+}) {
+  const { t } = useI18n()
+  const [copied, setCopied] = useState(false)
+  const unhealthy = b.last_status >= 400 || b.last_status === 599
+
+  const copy = async () => {
+    if (await copyText(b.url)) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1400)
+    }
+  }
+  const share = async () => {
+    const data = { title: b.title || b.url, text: b.description || '', url: b.url }
+    if (navigator.share) {
+      try { await navigator.share(data); return } catch { /* user cancelled */ }
+    }
+    copy()
+  }
+
+  return (
+    <article className="nav-card group">
+      <a href={goURL(b.id)} target="_blank" rel="noopener noreferrer" className="nav-card-link"
+        title={`${b.title || b.url}\n${b.url}`}>
+        <span className="nav-card-head">
+          <span className="nav-icon-box">
+            <span className="nav-icon-letter" aria-hidden>{(b.title || b.url).trim().charAt(0).toUpperCase()}</span>
+            <img src={iconURL(b.id)} alt="" loading="lazy" decoding="async"
+              onError={e => { (e.currentTarget as HTMLImageElement).style.opacity = '0' }} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="nav-card-title">{b.title || b.url}</span>
+            <span className="nav-card-host truncate">{hostOf(b.url)}</span>
+          </span>
+          <span className="flex shrink-0 flex-col items-end gap-1">
+            {unhealthy && <span className="nav-status-badge" title={b.last_error}>{t('unreachable')}</span>}
+            {b.click_count > 0 && <span className="nav-muted text-[10px] leading-none">↗ {b.click_count}</span>}
+          </span>
+        </span>
+        <span className={`nav-card-desc ${b.description ? '' : 'is-empty'}`}>{b.description || ''}</span>
+      </a>
+      <span className="nav-card-actions">
+          {onSave && (
+            <IconButton icon={ICON_STAR} on={saved} filled={saved} disabled={saved}
+              title={saved ? t('savedToMine') : t('saveToMine')} onClick={() => { if (!saved) onSave() }} />
+          )}
+          <IconButton icon={copied ? ICON_CHECK : ICON_COPY} on={copied} title={copied ? t('copied') : t('copyLink')} onClick={copy} />
+          <IconButton icon={ICON_SHARE} title={t('share')} onClick={share} />
+          {editable && <>
+            <IconButton icon={ICON_EDIT} title={t('edit')} onClick={() => onEdit?.()} />
+            <IconButton icon={ICON_REMOVE} title={t('remove')} onClick={() => onDelete?.()} danger />
+          </>}
+      </span>
+    </article>
+  )
+}
+
+export function Home({ data, user, onReload }: { data: Bootstrap; user: User | null; onReload: () => void }) {
+  const { t, locale } = useI18n()
+  const toast = useToast()
+  const [query, setQuery] = useState('')
+  const [form, setForm] = useState<Bookmark | null>(null)
+  // Anonymous visitors always land on the public navigation. Signed-in users
+  // land on their own favourites unless the account preference says otherwise.
+  const [scope, setScope] = useState<'site' | 'mine'>(() =>
+    user && user.default_scope !== 'site' ? 'mine' : 'site')
+  const [scopeTouched, setScopeTouched] = useState(false)
+  const [editingLayout, setEditingLayout] = useState(false)
+  const [activeCat, setActiveCat] = useState<number>(0) // 0 = overview
+  const lastPreference = useRef<string | undefined>(user?.default_scope)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem('nav.collapsed') || '{}') } catch { return {} }
+  })
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    if (!user) {
+      setScope('site')
+      setScopeTouched(false)
+      lastPreference.current = undefined
+      return
+    }
+    // Saving a new preference takes effect immediately, even if the user had
+    // manually switched scope earlier in this session.
+    if (lastPreference.current !== user.default_scope) {
+      lastPreference.current = user.default_scope
+      setScopeTouched(false)
+      setScope(user.default_scope === 'site' ? 'site' : 'mine')
+      return
+    }
+    // Otherwise a manual switch wins over an unrelated data reload.
+    if (!scopeTouched) setScope(user.default_scope === 'site' ? 'site' : 'mine')
+  }, [user?.id, user?.default_scope, scopeTouched])
+
+  // "/" focuses search from anywhere; Escape clears it when the field is active.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null
+      const typing = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
+      if (e.key === '/' && !typing && !document.querySelector('.nav-dialog')) {
+        e.preventDefault()
+        searchRef.current?.focus()
+      }
+      if (e.key === 'Escape' && document.activeElement === searchRef.current && !document.querySelector('.nav-dialog')) {
+        setQuery('')
+        searchRef.current?.blur()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const allGroups = useMemo(() => [...(data.site_groups || []), ...(data.groups || [])], [data])
+  const matched = useMemo(() => (data.bookmarks || []).filter(b => {
+    if (!query.trim()) return true
+    const q = query.toLowerCase()
+    return (b.title + b.description + b.url).toLowerCase().includes(q)
+  }), [data.bookmarks, query])
+  const siteItems = matched.filter(b => b.user_id === 0)
+  const myItems = matched.filter(b => b.user_id !== 0)
+  const template = user?.template || 'grid'
+  const searching = query.trim().length > 0
+  const includeSiteInSearch = !user || user.search_include_site !== false
+
+  const isAdmin = user?.role === 'owner' || user?.role === 'admin'
+  const canEdit = (b: Bookmark) => !!user && (isAdmin || user.id === b.user_id)
+  const canEditLayout = template === 'canvas' && !!user && (scope === 'site' ? isAdmin : true)
+  const activeItems = scope === 'site' ? siteItems : myItems
+  const activeGroups = scope === 'site' ? (data.site_groups || []) : (data.groups || [])
+  const activeLayout = scope === 'site' ? (data.site_layout || []) : (data.layout || [])
+  const resultCount = user ? myItems.length + (includeSiteInSearch ? siteItems.length : 0) : siteItems.length
+  const healthyCount = (data.bookmarks || []).filter(b => b.last_status === 0 || b.last_status < 400).length
+  const today = new Date().toLocaleDateString(locale, { weekday: 'long', month: 'long', day: 'numeric' })
+
+  // children index + rolled-up counts so the rail can show "category → N sites"
+  // without walking the whole tree on every render.
+  const { childrenOf, counts, categories } = useMemo(() => {
+    const childrenOf = new Map<number, Group[]>()
+    for (const g of activeGroups) {
+      const arr = childrenOf.get(g.parent_id) || []
+      arr.push(g)
+      childrenOf.set(g.parent_id, arr)
+    }
+    for (const arr of childrenOf.values()) arr.sort((a, b) => a.sort - b.sort || a.id - b.id)
+
+    const direct = new Map<number, number>()
+    for (const b of activeItems) for (const gid of b.group_ids || []) direct.set(gid, (direct.get(gid) || 0) + 1)
+
+    const counts = new Map<number, number>()
+    const walk = (gid: number): number => {
+      let n = direct.get(gid) || 0
+      for (const c of childrenOf.get(gid) || []) n += walk(c.id)
+      counts.set(gid, n)
+      return n
+    }
+    const categories = [...(childrenOf.get(0) || [])]
+    for (const c of categories) walk(c.id)
+    return { childrenOf, counts, categories }
+  }, [activeGroups, activeItems])
+
+  // Sidebar selection is scoped to the current mode; switching scope resets it.
+  const currentCat = categories.some(c => c.id === activeCat) ? activeCat : 0
+
+  const openNew = () => setForm({
+    id: 0, user_id: scope === 'site' && user?.role !== 'user' ? 0 : (user?.id || 0),
+    url: '', title: '', description: '', icon_url: '', icon_mime: '', is_public: data.settings?.default_public ?? true,
+    click_count: 0, last_status: 0, last_error: '', last_checked_at: 0, metadata: '{}', group_ids: [],
+  } as Bookmark)
+
+  const save = async () => {
+    if (!form) return
+    if (!form.url.trim()) { toast.warning(t('required')); return }
+    try {
+      if (form.id) await put(`/api/bookmarks/${form.id}`, form)
+      else await post('/api/bookmarks', form)
+      toast.success(form.id ? t('saveOK') : t('createOK'))
+      setForm(null)
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const remove = async (b: Bookmark) => {
+    if (!window.confirm(t('confirmDelete'))) return
+    try { await del(`/api/bookmarks/${b.id}`); toast.success(t('deleteOK')); onReload() }
+    catch (e) { toast.error((e as Error).message) }
+  }
+  const check = async (b: Bookmark) => {
+    try {
+      const res = await post<{ ok: boolean; status: number; error?: string }>(`/api/bookmarks/${b.id}/check`)
+      res.ok ? toast.success(`${t('healthy')} · HTTP ${res.status}`) : toast.error(`${t('unreachable')} · ${res.error || res.status}`)
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const refresh = async (b: Bookmark) => {
+    try { const res = await post<{ title: string }>(`/api/bookmarks/${b.id}/refresh`); toast.success(`${t('refresh')} · ${res.title}`); onReload() }
+    catch (e) { toast.error((e as Error).message) }
+  }
+  const saveLayout = async (target: 'site' | 'mine', placed: LayoutItem[]) => {
+    try { await put('/api/layout', { scope: target, items: placed }); toast.success(t('saveOK')) }
+    catch (e) { toast.error((e as Error).message) }
+  }
+  const toggleGroup = (key: string) => setCollapsed(prev => {
+    const next = { ...prev, [key]: !prev[key] }
+    try { localStorage.setItem('nav.collapsed', JSON.stringify(next)) } catch { /* storage optional */ }
+    return next
+  })
+
+  // URLs already present in the personal collection, so a public card can show
+  // "saved" instead of offering the same copy twice.
+  const myKeys = useMemo(
+    () => new Set((data.bookmarks || []).filter(b => b.user_id !== 0).map(b => urlKey(b.url))),
+    [data.bookmarks])
+
+  const saveToMine = async (b: Bookmark) => {
+    try {
+      const res = await post<{ id: number; existed: boolean }>(`/api/bookmarks/${b.id}/save`, { group: t('savedGroup') })
+      res.existed ? toast.info(t('alreadySaved')) : toast.success(t('savedToMine'))
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+
+  const cardNode = (b: Bookmark) => <Card key={b.id} b={b}
+    editable={canEdit(b) && !editingLayout}
+    saved={b.user_id === 0 && !!user && myKeys.has(urlKey(b.url))}
+    onSave={user && b.user_id === 0 && !editingLayout ? () => saveToMine(b) : undefined}
+    onEdit={() => setForm({ ...b })} onDelete={() => remove(b)} />
+
+  // Section tree for the active category. Sections reveal 48 cards at a time so
+  // a 400-site category stays responsive; the rest is one click away.
+  const renderGroup = (groups: Group[], list: Bookmark[], parent = 0, depth = 0): React.ReactNode[] =>
+    (childrenOf.get(parent) || groups.filter(g => g.parent_id === parent))
+      .map(g => {
+        const groupKey = `${scope}:${g.id}`
+        const children = renderGroup(groups, list, g.id, depth + 1)
+        const items = list.filter(b => b.group_ids?.includes(g.id))
+        if (children.length === 0 && items.length === 0) return null
+        const isCollapsed = !!collapsed[groupKey]
+        const isOpen = !!revealed[groupKey]
+        const visible = isOpen ? items : items.slice(0, PAGE_SIZE)
+        const total = counts.get(g.id) || items.length
+        return (
+          <section key={groupKey} className={depth === 0 ? 'mb-8' : 'mb-6'}>
+            <button type="button" className="nav-group-head" onClick={() => toggleGroup(groupKey)} aria-expanded={!isCollapsed}>
+              {isRemoteIcon(g.icon) &&
+                <span className="nav-group-icon"><img src={g.icon} alt="" loading="lazy"
+                  onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} /></span>}
+              <span className={depth === 0 ? 'nav-group-title' : 'text-[0.86rem] font-semibold'}>{g.name}</span>
+              <span className="nav-chip nav-chip-muted">{total}</span>
+              <span className="h-px flex-1" style={{ background: 'var(--nav-line)' }} />
+              <Svg className={`nav-chevron ${isCollapsed ? 'is-collapsed' : ''}`}>{ICON_CHEVRON}</Svg>
+            </button>
+            {!isCollapsed && <>
+              {items.length > 0 && <div className="card-grid">{visible.map(cardNode)}</div>}
+              {items.length > PAGE_SIZE && !isOpen &&
+                <button type="button" className="nav-expand" onClick={() => setRevealed(p => ({ ...p, [groupKey]: true }))}>
+                  {t('showAll')} · {items.length}
+                </button>}
+              {children}
+            </>}
+          </section>
+        )
+      })
+      .filter(Boolean) as React.ReactNode[]
+
+  const ungrouped = (list: Bookmark[]) => list.filter(b => !b.group_ids?.length)
+
+  const emptyState = (isSearch: boolean) => (
+    <div className="nav-empty">
+      <span className="nav-empty-icon"><Svg className="h-7 w-7">{ICON_EMPTY}</Svg></span>
+      <h3 className="mt-4 text-base font-semibold">{isSearch ? t('noResults') : t('emptyTitle')}</h3>
+      <p className="nav-muted mt-1 max-w-sm text-sm">{isSearch ? t('emptySearch') : t('emptyHint')}</p>
+      {!isSearch && (user
+        ? <button className="nav-btn nav-btn-primary mt-5" onClick={openNew}>+ {t('addBookmark')}</button>
+        : <a className="nav-btn nav-btn-ghost mt-5" href="/login">{t('login')}</a>)}
+    </div>
+  )
+
+  // Search mode: personal hits first, public hits in a separate section below.
+  const searchSection = (title: string, list: Bookmark[], sectionKey: string) => (
+    <section className="mb-9 nav-fade" key={sectionKey}>
+      <div className="mb-4 flex items-center gap-2">
+        <h2 className="nav-section-title">{title}</h2>
+        <span className="nav-chip">{list.length}</span>
+        <span className="h-px flex-1" style={{ background: 'var(--nav-line)' }} />
+      </div>
+      {list.length > 0
+        ? <div className="card-grid">{list.map(cardNode)}</div>
+        : <p className="nav-muted text-sm">{t('noResults')}</p>}
+    </section>
+  )
+
+  const activeCategory = categories.find(c => c.id === currentCat)
+  // A tiny collection (typical personal scope) reads better as plain sections
+  // than as a one-tile "category" overview that needs an extra click.
+  const showOverview = categories.length >= 4
+  const overview = (
+    <div className="nav-fade">
+      <div className="mb-4 flex items-center gap-2">
+        <h2 className="nav-group-title">{t('categories')}</h2>
+        <span className="nav-chip nav-chip-muted">{activeItems.length} {t('statsLinks')}</span>
+        <span className="h-px flex-1" style={{ background: 'var(--nav-line)' }} />
+      </div>
+      <div className="nav-cat-grid">
+        {categories.map((c, i) => {
+          const sub = (childrenOf.get(c.id) || []).length
+          const hue = [258, 202, 158, 22, 320, 178][i % 6]
+          return (
+            <button key={c.id} className="nav-cat-tile" onClick={() => setActiveCat(c.id)}>
+              <span className="nav-cat-icon"
+                style={{ background: `color-mix(in srgb, hsl(${hue} 72% 58%) 16%, transparent)`, color: `hsl(${hue} 58% 44%)` }}>
+                {isRemoteIcon(c.icon)
+                  ? <img src={c.icon} alt="" loading="lazy"
+                    onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                  : (c.name || '?').charAt(0)}
+              </span>
+              <span className="nav-cat-meta flex-1">
+                <span className="nav-cat-name truncate">{c.name}</span>
+                <span className="nav-cat-sub">{sub} {t('statsGroups')} · {counts.get(c.id) || 0} {t('statsLinks')}</span>
+              </span>
+              <Svg className="nav-chevron -rotate-90">{ICON_CHEVRON}</Svg>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+
+  const scopeView = () => {
+    const blocks = activeCategory ? renderGroup(activeGroups, activeItems, activeCategory.id) : []
+    return (
+    <div className="nav-fade">
+      {template === 'canvas' ? <>
+        <div className="mb-4 flex items-center gap-2">
+          <h2 className="nav-group-title">{scope === 'site' ? t('publicNav') : t('myNav')}</h2>
+          <span className="nav-chip">{activeItems.length}</span>
+        </div>
+        <CanvasBoard bookmarks={activeItems} layout={activeLayout}
+          editable={editingLayout} renderCard={cardNode}
+          onSave={placed => saveLayout(scope, placed)} />
+        {editingLayout && <button className="nav-btn nav-btn-ghost mt-10 !py-1 !text-xs" onClick={() => saveLayout(scope, [])}>{t('resetLayout')}</button>}
+      </> : <>
+        {activeCategory ? (
+          <>
+            <div className="mb-5 flex flex-wrap items-center gap-2">
+              <h2 className="text-lg font-bold tracking-tight">{activeCategory.name}</h2>
+              <span className="nav-chip">{counts.get(activeCategory.id) || 0}</span>
+              {showOverview &&
+                <button type="button" className="nav-btn nav-btn-ghost !px-2.5 !py-1 !text-xs" onClick={() => setActiveCat(0)}>
+                  ← {t('all')}
+                </button>}
+            </div>
+            {blocks.length > 0 ? blocks : emptyState(false)}
+          </>
+        ) : showOverview ? overview : (
+          <>
+            {categories.length > 1 && (
+              <div className="mb-5 flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-bold tracking-tight">{scope === 'site' ? t('publicNav') : t('myNav')}</h2>
+                <span className="nav-chip">{activeItems.length}</span>
+              </div>
+            )}
+            {renderGroup(activeGroups, activeItems, 0)}
+          </>
+        )}
+        {ungrouped(activeItems).length > 0 && <>
+          <h3 className="nav-section-title mb-3 mt-8">{t('all')}</h3>
+          <div className="card-grid">{ungrouped(activeItems).map(cardNode)}</div>
+        </>}
+        {activeItems.length === 0 && emptyState(false)}
+      </>}
+    </div>
+    )
+  }
+
+  const rail = (
+    <aside className="nav-side" aria-label={t('categories')}>
+      <div className="nav-side-head">{t('categories')}<span>{categories.length}</span></div>
+      <div className="nav-side-list">
+        <button type="button" className="nav-side-item" data-active={currentCat === 0}
+          onClick={() => setActiveCat(0)}>
+          <span className="nav-side-mark"><Svg className="h-3.5 w-3.5">{ICON_GRID}</Svg></span>
+          <span className="nav-side-name">{scope === 'site' ? t('allSites') : t('all')}</span>
+          <span className="nav-side-count">{activeItems.length}</span>
+        </button>
+        {categories.map(c => (
+          <button key={c.id} type="button" className="nav-side-item" data-active={currentCat === c.id}
+            onClick={() => setActiveCat(c.id)} title={c.name}>
+            <Mark icon={c.icon} name={c.name} />
+            <span className="nav-side-name">{c.name}</span>
+            <span className="nav-side-count">{counts.get(c.id) || 0}</span>
+          </button>
+        ))}
+      </div>
+      <div className="nav-side-card">
+        <dl><dt>{t('statsLinks')}</dt><dd>{(data.bookmarks || []).length}</dd></dl>
+        <dl><dt>{t('statsGroups')}</dt><dd>{activeGroups.length}</dd></dl>
+        <dl><dt>{t('statsHealthy')}</dt><dd>{healthyCount}</dd></dl>
+        {user && <button className="nav-btn nav-btn-primary mt-3 w-full !py-1.5 !text-xs" onClick={openNew}>+ {t('addBookmark')}</button>}
+      </div>
+    </aside>
+  )
+
+  return (
+    <div className={`tpl-${template}`}>
+      <div className="mb-6 flex flex-wrap items-end justify-between gap-5">
+        <div className="min-w-0">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <span className="nav-chip">{user ? `@${user.username}` : 'PUBLIC'}</span>
+            <span className="nav-muted text-xs">{today}</span>
+          </div>
+          <h1 className="nav-hero-title text-3xl font-bold sm:text-[2.4rem] sm:leading-tight">{data.settings?.site_name || 'Nav'}</h1>
+          <p className="nav-muted mt-1.5 text-sm">{t('tagline')}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="nav-chip nav-chip-muted">{(data.bookmarks || []).length} {t('statsLinks')}</span>
+          <span className="nav-chip nav-chip-muted">{activeGroups.length} {t('statsGroups')}</span>
+          <span className="nav-chip nav-chip-muted">{healthyCount} {t('statsHealthy')}</span>
+        </div>
+      </div>
+
+      <div className="nav-search mb-4">
+        <Svg className="nav-muted h-5 w-5 shrink-0">{ICON_SEARCH}</Svg>
+        <input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)}
+          placeholder={t('search')} aria-label={t('search')} title={t('shortcut')} />
+        {searching && <>
+          <span className="nav-muted hidden whitespace-nowrap text-xs sm:inline">{resultCount} {t('results')}</span>
+          <button type="button" className="nav-icon-btn" title={t('clear')} aria-label={t('clear')}
+            onClick={() => { setQuery(''); searchRef.current?.focus() }}>
+            <Svg>{ICON_REMOVE}</Svg>
+          </button>
+        </>}
+        <kbd className="nav-kbd max-sm:hidden" title={t('shortcut')}>/</kbd>
+      </div>
+
+      <div className="mb-6 flex flex-wrap items-center gap-3">
+        {user && !searching && (
+          <div className="nav-segmented" role="tablist" aria-label={t('scopeHint')}>
+            <button type="button" role="tab" aria-selected={scope === 'site'} data-active={scope === 'site'}
+              onClick={() => { setScope('site'); setScopeTouched(true); setActiveCat(0) }}>
+              <Svg>{ICON_GLOBE}</Svg>{t('publicNav')}
+              <span className="nav-chip nav-chip-muted">{siteItems.length}</span>
+            </button>
+            <button type="button" role="tab" aria-selected={scope === 'mine'} data-active={scope === 'mine'}
+              onClick={() => { setScope('mine'); setScopeTouched(true); setActiveCat(0) }}>
+              <Svg>{ICON_STAR}</Svg>{t('myNav')}
+              <span className="nav-chip nav-chip-muted">{myItems.length}</span>
+            </button>
+          </div>
+        )}
+        {searching && <span className="nav-chip">{resultCount} {t('results')}</span>}
+        <div className="ms-auto flex flex-wrap items-center gap-2">
+          {canEditLayout && !searching && (
+            <button className="nav-btn nav-btn-ghost !py-1.5 !text-xs" onClick={() => setEditingLayout(v => !v)}>
+              {editingLayout ? t('done') : scope === 'site' ? t('editSiteLayout') : t('editMyLayout')}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {searching
+        ? (resultCount === 0 ? emptyState(true) : <>
+            {user && searchSection(t('searchMineResults'), myItems, 'mine')}
+            {includeSiteInSearch && searchSection(t('searchSiteResults'), siteItems, 'site')}
+          </>)
+        : (template === 'canvas'
+            ? scopeView()
+            : categories.length >= 2
+              ? <div className="nav-home-grid">{rail}<div className="min-w-0">{scopeView()}</div></div>
+              : scopeView())}
+
+      <Dialog open={!!form} onClose={() => setForm(null)} title={form?.id ? t('edit') : t('addBookmark')}
+        footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setForm(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={save}>{t('save')}</button></>}>
+        {form && <>
+          {form.id > 0 && (
+            <div className="mb-5 flex flex-wrap items-center gap-2 rounded-xl border p-2"
+              style={{ borderColor: 'var(--nav-line)', background: 'var(--nav-panel-soft)' }}>
+              <button type="button" className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={() => check(form)}>{t('checks')}</button>
+              <button type="button" className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={() => refresh(form)}>{t('refresh')}</button>
+              <span className="nav-muted text-[11px]">
+                {form.last_checked_at ? `${t('lastChecked')} · ${new Date(form.last_checked_at * 1000).toLocaleString(locale)}` : t('neverChecked')}
+              </span>
+            </div>
+          )}
+          <Field label={t('title')}><TextInput value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} /></Field>
+          <Field label={t('url')}><TextInput value={form.url} onChange={e => setForm({ ...form, url: e.target.value })} placeholder="https://" /></Field>
+          <Field label={t('description')}><TextInput value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></Field>
+          <div className="mb-4"><Switch checked={form.is_public} onChange={v => setForm({ ...form, is_public: v })} label={t('visibility')} /></div>
+          <fieldset className="mb-2">
+            <legend className="mb-2 text-sm font-medium">{t('groups')}</legend>
+            <div className="flex max-h-40 flex-wrap gap-3 overflow-y-auto rounded-xl border nav-line p-3">
+              {allGroups.map(g => (
+                <label key={g.id} className="flex items-center gap-1.5 text-sm">
+                  <input type="checkbox" checked={form.group_ids?.includes(g.id) || false} onChange={e => {
+                    const ids = form.group_ids || []
+                    setForm({ ...form, group_ids: e.target.checked ? [...ids, g.id] : ids.filter(x => x !== g.id) })
+                  }} />{g.name}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          {user?.role !== 'user' && <Field label="Scope">
+            <select className="nav-select" value={form.user_id} onChange={e => setForm({ ...form, user_id: Number(e.target.value) })}>
+              <option value={0}>{t('publicNav')}</option>
+              <option value={user?.id}>{t('myNav')}</option>
+            </select>
+          </Field>}
+        </>}
+      </Dialog>
+    </div>
+  )
+}

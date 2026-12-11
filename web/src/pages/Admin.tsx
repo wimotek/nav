@@ -1,0 +1,422 @@
+import { useEffect, useState } from 'react'
+import { api, del, post, put, type Group, type User } from '../api'
+import { useI18n } from '../i18n'
+import { Dialog } from '../components/Dialog'
+import { Field, Switch, TextInput } from '../components/Field'
+import { useToast } from '../components/Toast'
+
+type Tab = 'users' | 'groups' | 'analytics' | 'audit' | 'tasks' | 'sso' | 'settings' | 'tokens' | 'io'
+// Order matters: users first (daily work), sso next to settings (identity is a
+// site-level concern), import/export last (rare maintenance).
+const TABS: Tab[] = ['users', 'groups', 'analytics', 'audit', 'tasks', 'sso', 'settings', 'tokens', 'io']
+
+type Tier = { level: string; bookmarks: number; groups: number; tokens: number; public_profile: boolean }
+type Usage = { bookmarks: number; groups: number; tokens: number }
+
+// capLabel renders a quota number, treating 0 as "no cap" as the backend does.
+const capText = (n: number, unlimited: string) => (n > 0 ? String(n) : unlimited)
+
+export function Admin() {
+  const { t } = useI18n()
+  const toast = useToast()
+  const [tab, setTab] = useState<Tab>('users')
+  const [users, setUsers] = useState<User[]>([])
+  const [usage, setUsage] = useState<Record<string, Usage>>({})
+  const [tiers, setTiers] = useState<Tier[]>([])
+  const [meID, setMeID] = useState(0)
+  const [groups, setGroups] = useState<Group[]>([])
+  const [settings, setSettings] = useState<any>({})
+  const [stats, setStats] = useState<any>(null)
+  const [audit, setAudit] = useState<any[]>([])
+  const [tasks, setTasks] = useState<any[]>([])
+  const [tokens, setTokens] = useState<any[]>([])
+  const [identities, setIdentities] = useState<Record<number, any[]>>({})
+  const [provider, setProvider] = useState<any>(null)
+  const [clients, setClients] = useState<any[]>([])
+  const [bound, setBound] = useState(0)
+  const [probe, setProbe] = useState<any>(null)
+  const [probing, setProbing] = useState(false)
+  const [dialog, setDialog] = useState<string | null>(null)
+  const [editing, setEditing] = useState<any>(null)
+  const [form, setForm] = useState<any>({})
+  const [file, setFile] = useState<File | null>(null)
+
+  const load = async () => {
+    try {
+      const [u, s, st, a, tk, ta] = await Promise.all([
+        api<any>('/api/admin/users'), api<any>('/api/admin/settings'), api<any>('/api/stats'),
+        api<any>('/api/audit'), api<any>('/api/tokens'), api<any>('/api/tasks'),
+      ])
+      setUsers(u.users || []); setUsage(u.usage || {}); setTiers(u.tiers || []); setMeID(u.me || 0)
+      setSettings(s); setStats(st); setAudit(a.audit || [])
+      setTokens(tk.tokens || []); setTasks(ta.tasks || [])
+      const g = await api<any>('/api/groups'); setGroups([...(g.site_groups || []), ...(g.groups || [])])
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const loadProvider = async () => {
+    try {
+      const d = await api<any>('/api/admin/oidc/provider')
+      setProvider(d.provider); setClients(d.clients || []); setBound(d.bound || 0)
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  useEffect(() => { load() }, [])
+  useEffect(() => { if (tab === 'sso' && !provider) loadProvider() }, [tab, provider])
+  useEffect(() => {
+    if (tab !== 'users' || users.length === 0) return
+    Promise.all(users.map(u => api<any>(`/api/admin/users/${u.id}/identities`).catch(() => ({ identities: [] }))))
+      .then(list => {
+        const map: Record<number, any[]> = {}
+        users.forEach((u, i) => { map[u.id] = list[i]?.identities || [] })
+        setIdentities(map)
+      })
+  }, [tab, users])
+
+  // Effective tier of a row: staff accounts are exempt from personal quotas, and
+  // the table must say so instead of showing a misleading "0 / unlimited".
+  const tierOf = (u: User): Tier => {
+    const staff = tiers.find(x => x.level === 'staff')
+    if (u.role === 'owner' || u.role === 'admin') return staff || { level: 'staff', bookmarks: 0, groups: 0, tokens: 0, public_profile: true }
+    return tiers.find(x => x.level === u.level) || { level: u.level, bookmarks: 0, groups: 0, tokens: 0, public_profile: true }
+  }
+
+  const openDialog = (kind: string, row?: any) => {
+    setDialog(kind); setEditing(row || null)
+    if (kind === 'user') {
+      setForm(row
+        ? { email: row.email, role: row.role, level: row.level, status: row.status, password: '' }
+        : { username: '', email: '', password: '', role: 'user', level: 'free' })
+    } else if (kind === 'group') {
+      setForm({ name: '', parent_id: 0, user_id: 0, sort: 0, icon: '' })
+    } else if (kind === 'client') {
+      setForm({ id: '', name: '', redirect_uris: JSON.stringify([`${location.origin}/auth/callback`]), grant_types: 'authorization_code,refresh_token' })
+    } else {
+      setForm({ name: 'agent', scopes: 'read,write' })
+    }
+  }
+
+  const submit = async () => {
+    try {
+      if (dialog === 'user') {
+        if (editing) {
+          // Password is only sent when typed: an empty box means "leave it".
+          const body: any = { email: form.email, role: form.role, level: form.level, status: form.status }
+          if (form.password) body.password = form.password
+          await put(`/api/admin/users/${editing.id}`, body)
+          toast.success(t('saveOK'))
+        } else {
+          await post('/api/admin/users', form)
+          toast.success(t('createOK'))
+        }
+      } else if (dialog === 'group') {
+        editing ? await put(`/api/groups/${editing.id}`, { ...editing, ...form }) : await post('/api/groups', form)
+        toast.success(editing ? t('saveOK') : t('createOK'))
+      } else if (dialog === 'token') {
+        const res = await post<{ token: string }>('/api/tokens', form)
+        toast.success(`${t('createOK')} · ${res.token.slice(0, 12)}…`)
+        navigator.clipboard?.writeText(res.token).then(() => toast.info(t('copied'))).catch(() => {})
+      } else if (dialog === 'client') {
+        const res = await post<{ secret: string }>('/api/oidc/clients', form)
+        toast.success(`${t('createOK')} · secret ${res.secret.slice(0, 8)}…`)
+        loadProvider()
+      }
+      setDialog(null); load()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+
+  const run = async (kind: string) => {
+    try { const r = await post<{ detail: string }>('/api/tasks/run', { kind }); toast.success(`${t('run')}: ${r.detail}`); load() }
+    catch (e) { toast.error((e as Error).message) }
+  }
+  const remove = async (path: string, after?: () => void) => {
+    if (!window.confirm(t('confirmDelete'))) return
+    try { await del(path); toast.success(t('deleteOK')); after ? after() : load() } catch (e) { toast.error((e as Error).message) }
+  }
+  const toggleStatus = async (u: User) => {
+    const next = u.status === 'active' ? 'disabled' : 'active'
+    try {
+      await put(`/api/admin/users/${u.id}`, { status: next })
+      toast.success(next === 'active' ? t('enable') : t('disabled'))
+      load()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const saveSettings = async () => {
+    try { await put('/api/admin/settings', settings); toast.success(t('saveOK')); load() }
+    catch (e) { toast.error((e as Error).message) }
+  }
+  const saveSSO = async (patch?: any) => {
+    const body = patch || {
+      oauth_issuer: settings.oauth_issuer || '',
+      oauth_client_id: settings.oauth_client_id || '',
+      oauth_client_secret: settings.oauth_client_secret || '',
+      oauth_redirect_uri: settings.oauth_redirect_uri || '',
+      oauth_allow_signup: !!settings.oauth_allow_signup,
+    }
+    try { const s = await put<any>('/api/admin/settings', body); setSettings(s); toast.success(t('saveOK')) }
+    catch (e) { toast.error((e as Error).message) }
+  }
+  const testSSO = async () => {
+    const issuer = (settings.oauth_issuer || '').trim()
+    if (!issuer) { toast.warning(t('oauthIssuer') + ' · ' + t('required')); return }
+    setProbing(true); setProbe(null)
+    try {
+      const r = await post<any>('/api/admin/oauth/test', { issuer })
+      setProbe(r)
+      r.ok ? toast.success(`${t('testOK')} · ${r.ms}ms`) : toast.error(r.error || t('testFail'))
+    } catch (e) { toast.error((e as Error).message) } finally { setProbing(false) }
+  }
+  const upload = async () => {
+    if (!file) { toast.warning(t('required')); return }
+    try {
+      const res = await fetch('/api/admin/import', { method: 'POST', body: await file.text(), credentials: 'include', headers: { 'Content-Type': 'text/plain' } })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error)
+      toast.success(`${t('importFile')}: ${data.imported} / ${data.total}`)
+      load()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const copy = (text: string) => {
+    navigator.clipboard?.writeText(text).then(() => toast.info(t('copied'))).catch(() => toast.warning(text))
+  }
+
+  const maxFree = stats?.max_free_users || 99
+  const ssoConfigured = !!(settings.oauth_issuer && settings.oauth_client_id)
+  const callback = `${location.origin}/auth/callback`
+
+  return (
+    <div>
+      <h1 className="nav-hero-title mb-6 text-3xl font-bold">{t('admin')}</h1>
+      <nav className="nav-tabs mb-6" aria-label={t('admin')}>
+        {TABS.map(x => <button key={x} onClick={() => setTab(x)} data-active={tab === x}
+          aria-current={tab === x ? 'page' : undefined}>{t(x === 'io' ? 'importExport' : x)}</button>)}
+      </nav>
+
+      {tab === 'users' && <section className="nav-card p-5">
+        <div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">{t('users')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('user')}>+ {t('create')}</button></div>
+        <p className="nav-muted mb-3 text-xs">{t('freeQuota')}: {users.filter(u => u.level === 'free').length} / {maxFree} · {t('quotaHint')}</p>
+        <div className="overflow-x-auto"><table className="nav-table w-full text-sm">
+          <thead className="nav-muted text-left text-xs"><tr>
+            <th className="py-2">{t('username')}</th><th>{t('email')}</th><th>{t('role')}</th><th>{t('level')}</th>
+            <th>{t('usage')}</th><th>{t('status')}</th><th>{t('linkedLogins')}</th><th />
+          </tr></thead>
+          <tbody>{users.map(u => {
+            const tier = tierOf(u); const use = usage[String(u.id)] || { bookmarks: 0, groups: 0, tokens: 0 }
+            const me = u.id === meID
+            return <tr key={u.id} className="border-t nav-line">
+              <td className="py-2 font-medium">@{u.username}{me && <span className="nav-chip nav-chip-muted ms-2">{t('selfAccount')}</span>}</td>
+              <td className="nav-muted">{u.email}</td>
+              <td>{u.role}</td>
+              <td>
+                <span className="nav-chip">{tier.level}</span>
+                <span className="nav-muted ms-2 text-xs">{capText(tier.bookmarks, t('unlimited'))}</span>
+              </td>
+              <td className="nav-muted text-xs">
+                {use.bookmarks} / {capText(tier.bookmarks, t('unlimited'))} · {use.groups} / {capText(tier.groups, t('unlimited'))}
+              </td>
+              <td>
+                <button role="switch" aria-checked={u.status === 'active'} onClick={() => toggleStatus(u)}
+                  className={u.status === 'active' ? 'text-emerald-600' : 'text-rose-600'}>
+                  {u.status === 'active' ? t('enable') : t('disabled')}
+                </button>
+              </td>
+              <td className="text-xs">{(identities[u.id] || []).map(id => <span key={id.id} className="mr-2 inline-flex items-center gap-1 rounded bg-black/5 px-1.5 py-0.5 dark:bg-white/10">
+                {id.provider}<button title={t('unlink')} className="text-rose-500" onClick={() => remove(`/api/admin/users/${u.id}/identities/${encodeURIComponent(id.provider)}/${encodeURIComponent(id.subject)}`)}>×</button>
+              </span>)}</td>
+              <td className="whitespace-nowrap text-end">
+                <button onClick={() => openDialog('user', u)} className="text-xs">{t('edit')}</button>
+                {!me && <button onClick={() => remove(`/api/admin/users/${u.id}`)} className="ms-3 text-xs text-rose-500" title={t('delUserWarn')}>{t('remove')}</button>}
+              </td>
+            </tr>
+          })}</tbody></table></div>
+      </section>}
+
+      {tab === 'groups' && <section className="nav-card p-5">
+        <div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">{t('groups')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('group')}>+ {t('create')}</button></div>
+        {groups.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> : <>
+          <div className="nav-muted mb-2 flex gap-4 text-xs"><span>{t('publicGroups')}: {groups.filter(g => !g.user_id).length}</span><span>{t('myGroups')}: {groups.filter(g => !!g.user_id).length}</span></div>
+          <ul className="nav-line max-h-[55vh] divide-y overflow-y-auto">{groups.map(g =>
+            <li key={g.id} className="flex items-center gap-3 py-2 text-sm">
+              <span className="nav-muted flex h-5 w-5 shrink-0 items-center justify-center rounded bg-black/5 text-[11px] dark:bg-white/10">
+                {/^https?:\/\//.test(g.icon || '') ? g.name.slice(0, 1) : (g.icon || g.name.slice(0, 1))}
+              </span>
+              <span className={g.parent_id ? 'flex-1 truncate pl-3' : 'flex-1 truncate'}>
+                {g.parent_id ? '⤷ ' : ''}{g.name}
+              </span>
+              <span className="nav-muted shrink-0 text-xs">{g.user_id ? `${t('myGroups')} #${g.user_id}` : ''}</span>
+              <button onClick={() => openDialog('group', g)} className="shrink-0 text-xs">{t('edit')}</button>
+              <button onClick={() => remove(`/api/groups/${g.id}`)} className="shrink-0 text-xs text-rose-500">{t('remove')}</button>
+            </li>)}</ul>
+        </>}
+      </section>}
+
+      {tab === 'analytics' && <section className="grid gap-4 md:grid-cols-3">
+        <div className="nav-card p-5"><h2 className="nav-muted text-xs">{t('totalClicks')}</h2><p className="nav-hero-title mt-2 text-3xl font-bold">{stats?.total ?? 0}</p></div>
+        <div className="nav-card p-5 md:col-span-2"><h2 className="nav-muted mb-3 text-xs">{t('countries')}</h2>
+          {(Object.entries(stats?.by_country || {}) as [string, number][]).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => <div key={k} className="mb-1.5 flex items-center gap-2 text-xs">
+            <span className="w-16 shrink-0">{k}</span><span className="h-2 rounded" style={{ width: `${Math.min(100, v * 4)}px`, background: 'var(--nav-brand)' }} /><span>{v}</span>
+          </div>)}</div>
+        <div className="nav-card p-5 md:col-span-2"><h2 className="nav-muted mb-3 text-xs">{t('topLinks')}</h2>
+          {(stats?.top_bookmarks || []).slice(0, 8).map((b: any) => <div key={b.id} className="flex justify-between gap-2 text-xs"><span className="truncate">{b.title}</span><span className="nav-muted">{b.clicks}</span></div>)}</div>
+        <div className="nav-card p-5"><h2 className="nav-muted mb-3 text-xs">{t('referers')}</h2>
+          {(Object.entries(stats?.by_referer || {}) as [string, number][]).slice(0, 10).map(([k, v]) => <div key={k} className="flex justify-between gap-2 text-xs"><span className="truncate">{k}</span><span className="nav-muted">{v}</span></div>)}</div>
+      </section>}
+
+      {tab === 'audit' && <section className="nav-card p-5"><h2 className="mb-4 font-semibold">{t('audit')}</h2>
+        {audit.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> :
+          <div className="max-h-[60vh] overflow-auto text-xs"><table className="w-full"><thead className="nav-muted text-left"><tr><th className="py-1.5 font-medium">{t('colTime')}</th><th className="px-2 font-medium">{t('colActor')}</th><th className="font-medium">{t('colAction')}</th><th className="font-medium">{t('colTarget')}</th></tr></thead><tbody>{audit.map(a => <tr key={a.id} className="border-b nav-line"><td className="py-1.5 nav-muted">{new Date(a.created_at * 1000).toLocaleString()}</td><td className="px-2">{a.actor}</td><td>{a.action}</td><td className="nav-muted">{a.target}</td></tr>)}</tbody></table></div>}
+      </section>}
+
+      {tab === 'tasks' && <section className="nav-card p-5"><h2 className="mb-4 font-semibold">{t('tasks')}</h2>
+        {tasks.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> :
+          <ul className="divide-y nav-line">{tasks.map(x => <li key={x.id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
+            <span className="flex-1 font-medium">{x.name}</span>
+            <span className={x.enabled ? 'nav-chip' : 'nav-chip nav-chip-muted'}>{x.enabled ? t('enable') : t('disabled')}</span>
+            <code className="nav-muted text-xs">{x.cron}</code>
+            <span className="nav-muted text-xs">{t('lastRun')}: {x.last_run_at ? new Date(x.last_run_at * 1000).toLocaleString() : t('never')}</span>
+            <button className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={() => run(x.kind)}>{t('runNow')}</button>
+          </li>)}</ul>}
+      </section>}
+
+      {tab === 'sso' && <>
+        <section className="nav-card p-5">
+          <div className="mb-1 flex flex-wrap items-center gap-3">
+            <h2 className="font-semibold">{t('ssoSettings')}</h2>
+            <span className={ssoConfigured ? 'nav-chip' : 'nav-chip nav-chip-muted'}>{ssoConfigured ? t('ssoReady') : t('ssoMissing')}</span>
+            {bound > 0 && <span className="nav-muted text-xs">{t('boundUsers')}: {bound}</span>}
+          </div>
+          <p className="nav-muted mb-5 text-xs">{t('ssoHint')}</p>
+          <Field label={t('oauthIssuer')} hint="https://auth.wimotek.com">
+            <TextInput value={settings.oauth_issuer || ''} placeholder="https://auth.wimotek.com"
+              onChange={e => setSettings({ ...settings, oauth_issuer: e.target.value })} />
+          </Field>
+          <Field label={t('oauthClientId')}>
+            <TextInput value={settings.oauth_client_id || ''} onChange={e => setSettings({ ...settings, oauth_client_id: e.target.value })} />
+          </Field>
+          <Field label={t('oauthClientSecret')} hint={t('secretKeep')}>
+            <TextInput type="password" value={settings.oauth_client_secret || ''} placeholder="••••••••"
+              onChange={e => setSettings({ ...settings, oauth_client_secret: e.target.value })} />
+          </Field>
+          <Field label={t('oauthRedirectUri')}>
+            <div className="flex flex-wrap items-center gap-2">
+              <TextInput value={settings.oauth_redirect_uri || ''} placeholder={callback}
+                onChange={e => setSettings({ ...settings, oauth_redirect_uri: e.target.value })} />
+              <button className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={() => copy(callback)}>{t('copyLink')}</button>
+              <button className="nav-btn nav-btn-ghost !py-1 !text-xs"
+                onClick={() => setSettings({ ...settings, oauth_redirect_uri: callback })}>{t('useCurrent')}</button>
+            </div>
+          </Field>
+          <div className="mb-5"><Switch checked={settings.oauth_allow_signup !== false}
+            onChange={v => setSettings({ ...settings, oauth_allow_signup: v })} label={t('oauthAllowSignup')} /></div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button className="nav-btn nav-btn-primary" onClick={() => saveSSO()}>{t('save')}</button>
+            <button className="nav-btn nav-btn-ghost" disabled={probing} onClick={testSSO}>{probing ? '…' : t('testConn')}</button>
+            {!ssoConfigured && <span className="nav-muted text-xs">{t('ssoIncomplete')}</span>}
+          </div>
+          {probe && <div className={`mt-5 rounded-xl border p-4 text-xs ${probe.ok ? 'border-emerald-300/60' : 'border-rose-300/60'}`}>
+            <div className="mb-2 flex flex-wrap items-center gap-2 font-semibold">
+              <span className={probe.ok ? 'text-emerald-600' : 'text-rose-600'}>{probe.ok ? t('testOK') : t('testFail')}</span>
+              <span className="nav-muted font-normal">{t('latency')}: {probe.ms}ms</span>
+            </div>
+            {probe.ok ? <dl className="grid gap-1.5 sm:grid-cols-[190px_1fr]">
+              {Object.entries(probe.info || {}).map(([k, v]) => <div key={k} className="contents">
+                <dt className="nav-muted">{k}</dt>
+                <dd className="break-all font-mono">{Array.isArray(v) ? (v as string[]).join(', ') : String(v)}</dd>
+              </div>)}
+            </dl> : <p className="break-all text-rose-600">{probe.error}</p>}
+          </div>}
+        </section>
+
+        <section className="nav-card mt-4 p-5">
+          <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-semibold">{t('idpTitle')}</h2>
+            <button className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={() => openDialog('client')}>+ {t('addClient')}</button>
+          </div>
+          <p className="nav-muted mb-4 text-xs">{t('idpHint')}</p>
+          {provider && <dl className="mb-5 grid gap-1.5 text-xs sm:grid-cols-[190px_1fr]">
+            {['issuer', 'discovery', 'authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'jwks_uri', 'end_session_endpoint'].map(k =>
+              <div key={k} className="contents">
+                <dt className="nav-muted">{k}</dt>
+                <dd className="flex items-start gap-2 break-all font-mono"><span className="flex-1">{provider[k]}</span>
+                  <button className="nav-muted shrink-0 underline" onClick={() => copy(String(provider[k]))}>{t('copyLink')}</button></dd>
+              </div>)}
+            <div className="contents"><dt className="nav-muted">signing / pkce</dt>
+              <dd className="font-mono">{provider.signing} · {provider.pkce}</dd></div>
+          </dl>}
+          <h3 className="mb-2 text-sm font-semibold">{t('clients')}</h3>
+          {clients.length === 0 ? <p className="nav-muted py-3 text-xs">{t('adminEmpty')}</p> :
+            <ul className="divide-y nav-line text-sm">{clients.map(c => <li key={c.id} className="flex flex-wrap items-center gap-3 py-2">
+              <code className="text-xs">{c.id}</code>
+              <span className="nav-muted flex-1 truncate text-xs">{c.name || '—'} · {c.redirect_uris}</span>
+              <code className="nav-muted text-xs">{c.grant_types}</code>
+              <button onClick={() => remove(`/api/oidc/clients/${encodeURIComponent(c.id)}`, loadProvider)} className="text-xs text-rose-500">{t('remove')}</button>
+            </li>)}</ul>}
+        </section>
+      </>}
+
+      {tab === 'settings' && <section className="nav-card p-5"><h2 className="mb-4 font-semibold">{t('settings')}</h2>
+        <Field label={t('siteName')}><TextInput value={settings.site_name || ''} onChange={e => setSettings({ ...settings, site_name: e.target.value })} /></Field>
+        <Field label={t('issuer')}><TextInput value={settings.issuer || ''} onChange={e => setSettings({ ...settings, issuer: e.target.value })} /></Field>
+        <div className="mb-4 flex flex-wrap gap-6">
+          <Switch checked={!!settings.allow_register} onChange={v => setSettings({ ...settings, allow_register: v })} label={t('allowRegister')} />
+          <Switch checked={!!settings.default_public} onChange={v => setSettings({ ...settings, default_public: v })} label={t('defaultPublic')} />
+          <Switch checked={!!settings.masked_ip} onChange={v => setSettings({ ...settings, masked_ip: v })} label="Mask analytics IP" />
+        </div>
+        <Field label="Turnstile site key"><TextInput value={settings.turnstile_site_key || ''} onChange={e => setSettings({ ...settings, turnstile_site_key: e.target.value })} /></Field>
+        <Field label="Turnstile secret"><TextInput type="password" value={settings.turnstile_secret || ''} onChange={e => setSettings({ ...settings, turnstile_secret: e.target.value })} /></Field>
+        <p className="nav-muted mb-4 text-xs">{t('ssoHint')}</p>
+        <button className="nav-btn nav-btn-primary self-start" onClick={saveSettings}>{t('save')}</button>
+        <button className="nav-btn nav-btn-ghost ms-2 self-start" onClick={() => setTab('sso')}>{t('sso')} →</button>
+      </section>}
+
+      {tab === 'tokens' && <section className="nav-card p-5"><div className="mb-4 flex justify-between"><h2 className="font-semibold">{t('tokens')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('token')}>+ {t('create')}</button></div>
+        {tokens.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> :
+          <ul className="divide-y nav-line">{tokens.map(x => <li key={x.id} className="flex items-center gap-3 py-2 text-sm"><span className="flex-1">{x.name}</span><code className="nav-muted text-xs">{x.scopes}</code><button onClick={() => remove(`/api/tokens/${x.id}`)} className="text-xs text-rose-500">{t('remove')}</button></li>)}</ul>}
+      </section>}
+
+      {tab === 'io' && <section className="nav-card p-5"><h2 className="mb-4 font-semibold">{t('importExport')}</h2>
+        <div className="mb-6 flex flex-wrap gap-3">
+          <a className="nav-btn nav-btn-ghost" href="/api/admin/export?format=json">{t('export')} JSON</a>
+          <a className="nav-btn nav-btn-ghost" href="/api/admin/export?format=html">{t('export')} HTML</a>
+        </div>
+        <Field label={t('importFile')} hint="支持浏览器导出的 Netscape HTML 或 Nav JSON">
+          <input type="file" accept=".html,.json,text/html,application/json" onChange={e => setFile(e.target.files?.[0] || null)}
+            className="nav-input cursor-pointer file:mr-3 file:cursor-pointer file:rounded-lg file:border-0 file:bg-black/5 file:px-3 file:py-1.5 file:text-xs file:font-medium dark:file:bg-white/10" />
+        </Field>
+        <button className="nav-btn nav-btn-primary self-start" onClick={upload}>{t('importFile')}</button>
+      </section>}
+
+      <Dialog open={!!dialog} onClose={() => setDialog(null)}
+        title={`${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
+        footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setDialog(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={submit}>{t('save')}</button></>}>
+        {dialog === 'user' && <>
+          <Field label={t('username')}><TextInput value={editing ? editing.username : (form.username || '')} onChange={e => setForm({ ...form, username: e.target.value })} disabled={!!editing} /></Field>
+          <Field label={t('email')}><TextInput value={form.email || ''} onChange={e => setForm({ ...form, email: e.target.value })} /></Field>
+          <Field label={editing ? t('changePwd') : t('password')} hint={editing ? t('passwordKeep') : undefined}>
+            <TextInput type="password" value={form.password || ''} autoComplete="new-password" onChange={e => setForm({ ...form, password: e.target.value })} />
+          </Field>
+          <Field label={t('role')}><select className="nav-select" value={form.role || 'user'} disabled={editing && editing.role === 'owner'}
+            onChange={e => setForm({ ...form, role: e.target.value })}><option value="user">user</option><option value="admin">admin</option><option value="owner">owner</option></select></Field>
+          <Field label={t('level')}><select className="nav-select" value={form.level || 'free'} onChange={e => setForm({ ...form, level: e.target.value })}>
+            {(tiers.filter(x => x.level !== 'staff').length ? tiers.filter(x => x.level !== 'staff') : [{ level: 'free' }, { level: 'pro' }, { level: 'enterprise' }]).map(x =>
+              <option key={x.level} value={x.level}>{x.level}</option>)}</select></Field>
+          {editing && <div className="mb-4 flex flex-wrap gap-6">
+            <Switch checked={form.status === 'active'} onChange={v => setForm({ ...form, status: v ? 'active' : 'disabled' })} label={t('enable')} />
+            {editing.id === meID && <span className="nav-muted self-center text-xs">{t('selfAccount')}</span>}
+          </div>}
+          {editing && <p className="nav-muted text-xs">{t('delUserWarn')}</p>}
+        </>}
+        {dialog === 'group' && <>
+          <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>
+          <Field label="Icon"><TextInput value={form.icon || ''} onChange={e => setForm({ ...form, icon: e.target.value })} /></Field>
+          <Field label="Parent ID"><TextInput type="number" value={form.parent_id || 0} onChange={e => setForm({ ...form, parent_id: Number(e.target.value) })} /></Field>
+          <Field label="Owner (0 = public)"><TextInput type="number" value={form.user_id || 0} onChange={e => setForm({ ...form, user_id: Number(e.target.value) })} /></Field>
+        </>}
+        {dialog === 'token' && <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>}
+        {dialog === 'client' && <>
+          <Field label={t('clientId')}><TextInput value={form.id || ''} placeholder="agent-local" onChange={e => setForm({ ...form, id: e.target.value })} /></Field>
+          <Field label={t('clientName')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>
+          <Field label={t('oauthRedirectUri')} hint="JSON 数组"><TextInput value={form.redirect_uris || ''} onChange={e => setForm({ ...form, redirect_uris: e.target.value })} /></Field>
+        </>}
+      </Dialog>
+    </div>
+  )
+}

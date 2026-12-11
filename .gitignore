@@ -1,0 +1,14 @@
+bin/
+.data/
+.simdata/
+certs/
+web/dist/assets/
+web/node_modules/
+*.zip
+*.db
+oidc.key
+*.exe
+preview-*.png
+*.png
+release-out/
+staging/

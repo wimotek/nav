@@ -1,0 +1,20 @@
+{
+  "layout": "centered",
+  "surfaceMode": "auto",
+  "cleanCardMode": false,
+  "oauthIdpOnly": false,
+  "brandTitle": "nav",
+  "brandSubtitle": "",
+  "heroTitle": "One unified identity for every workspace.",
+  "heroSubtitle": "Sign in once with Passkeys, Social OIDC, or Passwordless Email OTP — secured with RS256 and PKCE S256.",
+  "logoUrl": "",
+  "primaryColor": "#4F46E5",
+  "backgroundColor": "#F5F7FB",
+  "cardColor": "#FFFFFF",
+  "textColor": "#0F172A",
+  "borderRadius": "rounded",
+  "fontFamily": "sans",
+  "socialLayout": "stack",
+  "footerText": "nav · wimotek/Oauth",
+  "customCss": ""
+}
