@@ -19,18 +19,40 @@ func TestWimotekPKCEChallenge(t *testing.T) {
 	}
 }
 
+// Regression: a browser visiting https://host:2096 must keep ":2096" in any
+// browser round-trip URL. The persisted issuer may be a port-less value, and
+// r.URL.Port() is empty on origin-form server requests, so neither can be used
+// to rebuild the callback/logout target.
+func TestRequestOriginKeepsPort(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com:2096/login", nil)
+	req.Host = "ca.wimotek.com:2096"
+	if got := requestOrigin(req); got != "https://ca.wimotek.com:2096" {
+		t.Fatalf("requestOrigin = %q, want https://ca.wimotek.com:2096", got)
+	}
+}
+
+func TestRequestOriginProxyHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/login", nil)
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("X-Forwarded-Host", "ca.wimotek.com:2096")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	if got := requestOrigin(req); got != "https://ca.wimotek.com:2096" {
+		t.Fatalf("requestOrigin = %q, want https://ca.wimotek.com:2096", got)
+	}
+}
+
 func TestValidReturnTo(t *testing.T) {
 	cases := map[string]string{
-		"/":                       "/",
-		"/my/path?x=1":            "/my/path?x=1",
-		"":                        "/",
-		"//evil.example":          "/",
-		"//evil.example/phish":    "/",
-		"https://evil.example":    "/",
-		"javascript:alert(1)":     "/",
-		"/\\evil":                 "/",
-		"/ok\\..\\evil":           "/",
-		"/%2f%2fevil.example":     "/%2f%2fevil.example", // still a relative path, safe
+		"/":                    "/",
+		"/my/path?x=1":         "/my/path?x=1",
+		"":                     "/",
+		"//evil.example":       "/",
+		"//evil.example/phish": "/",
+		"https://evil.example": "/",
+		"javascript:alert(1)":  "/",
+		"/\\evil":              "/",
+		"/ok\\..\\evil":        "/",
+		"/%2f%2fevil.example":  "/%2f%2fevil.example", // still a relative path, safe
 	}
 	for in, want := range cases {
 		if got := validReturnTo(in); got != want {

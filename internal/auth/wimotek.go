@@ -53,7 +53,7 @@ type wimotekProvider struct {
 func (p *wimotekProvider) Name() string { return wimotekProviderName }
 
 func (p *wimotekProvider) AuthURL(state, redirect string) string {
-	return p.m.wimotekAuthURL(p.settings, state, redirect, false)
+	return p.m.wimotekAuthURL(p.settings, state, redirect, false, nil)
 }
 
 func (p *wimotekProvider) Exchange(code, redirect string) (*SocialUser, error) {
@@ -124,21 +124,50 @@ func (m *Manager) wimotekDiscover(s model.Settings) (wimotekDiscovery, error) {
 	return d, nil
 }
 
-func (m *Manager) wimotekRedirectURI(s model.Settings) string {
+// requestOrigin returns the externally visible origin of the incoming request,
+// including a non-default port. It honours reverse-proxy headers so a browser
+// hitting https://host:2096 does not get bounced back to a stored issuer that
+// silently dropped ":2096". m.issuer() stays fixed for token signing; only
+// browser round-trip URLs use this value.
+func requestOrigin(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	scheme := "https"
+	if r.TLS == nil {
+		scheme = "http"
+	}
+	host := r.Host
+	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); forwarded != "" {
+		host = strings.TrimSpace(strings.Split(forwarded, ",")[0])
+	}
+	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); forwarded != "" {
+		scheme = strings.TrimSpace(strings.Split(forwarded, ",")[0])
+	}
+	if host == "" {
+		return ""
+	}
+	return scheme + "://" + host
+}
+
+func (m *Manager) wimotekRedirectURI(s model.Settings, r *http.Request) string {
 	if s.OAuthRedirectURI != "" {
 		return s.OAuthRedirectURI
+	}
+	if origin := requestOrigin(r); origin != "" {
+		return origin + "/auth/callback"
 	}
 	return m.issuer() + "/auth/callback"
 }
 
-func (m *Manager) wimotekAuthURL(s model.Settings, state, redirect string, forceLogin bool) string {
+func (m *Manager) wimotekAuthURL(s model.Settings, state, redirect string, forceLogin bool, r *http.Request) string {
 	d, err := m.wimotekDiscover(s)
 	if err != nil {
 		return ""
 	}
 	q := url.Values{}
 	q.Set("client_id", s.OAuthClientID)
-	q.Set("redirect_uri", m.wimotekRedirectURI(s))
+	q.Set("redirect_uri", m.wimotekRedirectURI(s, r))
 	q.Set("response_type", "code")
 	q.Set("scope", "openid profile email")
 	q.Set("state", state)
@@ -202,7 +231,7 @@ func (m *Manager) wimotekStart(w http.ResponseWriter, r *http.Request, s model.S
 
 	q := url.Values{}
 	q.Set("client_id", s.OAuthClientID)
-	q.Set("redirect_uri", m.wimotekRedirectURI(s))
+	q.Set("redirect_uri", m.wimotekRedirectURI(s, r))
 	q.Set("response_type", "code")
 	q.Set("scope", "openid profile email")
 	q.Set("state", state)
@@ -236,7 +265,7 @@ func (m *Manager) wimotekCallback(w http.ResponseWriter, r *http.Request, s mode
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	profile, err := m.wimotekExchange(s, d, r.URL.Query().Get("code"), m.wimotekRedirectURI(s), st.Verifier)
+	profile, err := m.wimotekExchange(s, d, r.URL.Query().Get("code"), m.wimotekRedirectURI(s, r), st.Verifier)
 	if err != nil {
 		http.Error(w, "OAuth exchange failed: "+err.Error(), 502)
 		return
@@ -609,6 +638,9 @@ func (m *Manager) sloHandler(w http.ResponseWriter, r *http.Request) {
 	m.Logout(w, r)
 	s := m.db.Settings()
 	returnTo := m.issuer() + "/"
+	if origin := requestOrigin(r); origin != "" {
+		returnTo = origin + "/"
+	}
 	if s.OAuthRedirectURI != "" {
 		if u, err := url.Parse(s.OAuthRedirectURI); err == nil && u.Scheme != "" && u.Host != "" {
 			returnTo = u.Scheme + "://" + u.Host + "/"

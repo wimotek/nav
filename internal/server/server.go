@@ -37,6 +37,28 @@ type Server struct {
 	h   http.Handler
 }
 
+// httpsRedirectURL rewrites an inbound plaintext request to the TLS listener.
+// NAV_ADDR's host is a wildcard bind address (":8443" / "0.0.0.0:8443"), while
+// r.Host is the real authority the browser used (possibly with a port). The old
+// code used r.URL.Port() as the needle for strings.Replace — but on server-side
+// requests r.URL is origin-form and Port() is always "", so strings.Replace
+// with an empty needle prepends the TLS port to the host, producing broken
+// targets like "https://8443example.com:8080/..." and silently dropping the
+// original port. Derive the target by splitting/rejoining the host explicitly
+// so IPv6 literals and non-default ports survive the redirect intact.
+func httpsRedirectURL(addr, host, requestURI string) string {
+	target := "https://" + host
+	_, tlsPort, err := net.SplitHostPort(addr)
+	if err != nil || tlsPort == "" {
+		return target + requestURI
+	}
+	reqHost := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		reqHost = h
+	}
+	return "https://" + net.JoinHostPort(reqHost, tlsPort) + requestURI
+}
+
 func New(cfg config.Config, db *data.DB, c *cache.Cache, am *auth.Manager, g *geo.Geo, s *sched.Runner) *Server {
 	mux := http.NewServeMux()
 
@@ -146,11 +168,7 @@ func (s *Server) Run() error {
 		go func() {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-				target := "https://" + r.Host
-				if strings.HasPrefix(s.cfg.Addr, ":") {
-					target = "https://" + strings.Replace(r.Host, r.URL.Port(), strings.TrimPrefix(s.cfg.Addr, ":"), 1)
-				}
-				http.Redirect(w, r, target+r.URL.RequestURI(), http.StatusMovedPermanently)
+				http.Redirect(w, r, httpsRedirectURL(s.cfg.Addr, r.Host, r.URL.RequestURI()), http.StatusMovedPermanently)
 			})
 			log.Printf("HTTP redirect listening on %s", s.cfg.HTTPAddr)
 			_ = http.ListenAndServe(s.cfg.HTTPAddr, mux)

@@ -532,11 +532,15 @@ func (m *Manager) socialHandler(w http.ResponseWriter, r *http.Request) {
 	// same-origin check as the wimotek branch so a crafted "//evil.com" or
 	// absolute URL can never turn a successful login into an open redirect.
 	redirect := validReturnTo(r.URL.Query().Get("redirect"))
+	callback := m.issuer() + "/auth/social/" + name
+	if origin := requestOrigin(r); origin != "" {
+		callback = origin + "/auth/social/" + name
+	}
 	if r.URL.Query().Get("code") == "" {
 		state := util.RandomB64(16)
 		http.SetCookie(w, &http.Cookie{Name: "nav_oauth_state", Value: state, Path: "/", HttpOnly: true, Secure: m.secureCookie(), SameSite: http.SameSiteLaxMode, MaxAge: 600})
 		http.SetCookie(w, &http.Cookie{Name: "nav_oauth_redirect", Value: redirect, Path: "/", HttpOnly: true, Secure: m.secureCookie(), SameSite: http.SameSiteLaxMode, MaxAge: 600})
-		http.Redirect(w, r, p.AuthURL(state, m.issuer()+"/auth/social/"+name), 302)
+		http.Redirect(w, r, p.AuthURL(state, callback), 302)
 		return
 	}
 	stateCookie, e1 := r.Cookie("nav_oauth_state")
@@ -545,7 +549,7 @@ func (m *Manager) socialHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid state", 400)
 		return
 	}
-	su, err := p.Exchange(r.URL.Query().Get("code"), m.issuer()+"/auth/social/"+name)
+	su, err := p.Exchange(r.URL.Query().Get("code"), callback)
 	if err != nil {
 		http.Error(w, "oauth exchange failed: "+err.Error(), 502)
 		return
