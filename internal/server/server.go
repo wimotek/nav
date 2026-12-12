@@ -165,7 +165,11 @@ func (s *Server) Run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	log.Printf("Nav listening on https://%s (db=%s)", s.cfg.Addr, s.db.Mode)
+	listenAddr := s.cfg.Addr
+	if strings.HasPrefix(listenAddr, ":") {
+		listenAddr = "0.0.0.0" + listenAddr
+	}
+	log.Printf("Nav listening on https://%s (db=%s)", listenAddr, s.db.Mode)
 	return srv.ListenAndServeTLS(cert, key)
 }
 

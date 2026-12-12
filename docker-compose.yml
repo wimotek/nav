@@ -16,7 +16,9 @@ services:
     environment:
       # ---------- 基础配置 ----------
       NAV_ADDR: ":8443"
-      NAV_ISSUER: "https://nav.example.com"
+      # 外部访问地址（可选）：安装向导自动取浏览器地址(location.origin)并写入 nav.env，
+      # 仅反向代理等特殊场景才需在后台「站点设置」里修改。
+      # NAV_ISSUER: "https://nav.example.com"
       NAV_DATA_DIR: "/data"
       NAV_CERT_DIR: "/certs"
       NAV_ALLOW_LAN_PROBE: "true"
