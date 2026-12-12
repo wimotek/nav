@@ -11,7 +11,19 @@ export interface User {
   default_scope?: 'mine' | 'site'
   search_include_site?: boolean
 }
-export interface Group { id: number; user_id: number; name: string; parent_id: number; sort: number; icon: string }
+export interface Group {
+  id: number
+  user_id: number
+  name: string
+  parent_id: number
+  sort: number
+  icon: string
+  source_group_id?: number
+  source_name?: string
+  source_owner?: string
+  source_missing?: boolean
+  projected?: boolean
+}
 export interface LayoutItem { id: number; x: number; y: number; w: number; h: number }
 export interface Bookmark {
   id: number
@@ -28,6 +40,11 @@ export interface Bookmark {
   last_checked_at: number
   metadata: string
   group_ids: number[]
+  source_id?: number
+  canonical_id?: number
+  source_user_id?: number
+  linked?: boolean
+  projected?: boolean
 }
 
 export async function api<T = any>(path: string, init?: RequestInit): Promise<T> {

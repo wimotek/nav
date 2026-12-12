@@ -82,8 +82,9 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS groups (
  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0,
  name VARCHAR(256) NOT NULL, parent_id INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0,
- icon VARCHAR(512) NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+ icon VARCHAR(512) NOT NULL DEFAULT '', source_group_id INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups(user_id, parent_id, sort);
+CREATE INDEX IF NOT EXISTS idx_groups_source ON groups(source_group_id);
 CREATE TABLE IF NOT EXISTS bookmarks (
  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0,
  url VARCHAR(4096) NOT NULL, title VARCHAR(512) NOT NULL DEFAULT '',
@@ -92,8 +93,9 @@ CREATE TABLE IF NOT EXISTS bookmarks (
  is_public INTEGER NOT NULL DEFAULT 1, click_count INTEGER NOT NULL DEFAULT 0,
  last_status INTEGER NOT NULL DEFAULT 0, last_error VARCHAR(2048) NOT NULL DEFAULT '',
  last_checked_at INTEGER NOT NULL DEFAULT 0, metadata VARCHAR(8192) NOT NULL DEFAULT '{}',
- created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+ source_id INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_bookmarks_owner ON bookmarks(user_id, is_public);
+CREATE INDEX IF NOT EXISTS idx_bookmarks_source ON bookmarks(source_id);
 CREATE TABLE IF NOT EXISTS bookmark_groups (
  bookmark_id INTEGER NOT NULL, group_id INTEGER NOT NULL, PRIMARY KEY (bookmark_id, group_id));
 CREATE INDEX IF NOT EXISTS idx_bg_group ON bookmark_groups(group_id);
@@ -166,19 +168,45 @@ func (d *DB) Migrate() error {
 	if d.Mode == "mysql" {
 		schema = mysqlSchema(sqliteSchema)
 	}
+	// Partition the schema: CREATE INDEX statements are deferred until after
+	// the legacy-column upgrades, because idx_groups_source / idx_bookmarks_source
+	// reference columns that are added by the ALTERs below on databases created
+	// before linked bookmarks / group mounting. On a fresh database the columns
+	// already come from CREATE TABLE, so the ALTERs are ignored as duplicates and
+	// the indexes build fine either way.
+	var plain, indexes []string
 	for _, stmt := range strings.Split(schema, ";") {
 		stmt = strings.TrimSpace(stmt)
 		if stmt == "" {
 			continue
 		}
-		if _, err := d.Exec(stmt); err != nil {
-			if d.Mode == "mysql" && (strings.Contains(err.Error(), "Duplicate key name") || strings.Contains(err.Error(), "already exists")) {
-				continue
-			}
-			return fmt.Errorf("migrate %q: %w", stmt[:min(len(stmt), 60)], err)
+		if strings.HasPrefix(strings.ToUpper(stmt), "CREATE INDEX") {
+			indexes = append(indexes, stmt)
+			continue
 		}
+		plain = append(plain, stmt)
+	}
+	exec := func(stmts []string) error {
+		for _, stmt := range stmts {
+			if _, err := d.Exec(stmt); err != nil {
+				if d.Mode == "mysql" && (strings.Contains(err.Error(), "Duplicate key name") || strings.Contains(err.Error(), "already exists")) {
+					continue
+				}
+				return fmt.Errorf("migrate %q: %w", stmt[:min(len(stmt), 60)], err)
+			}
+		}
+		return nil
+	}
+	if err := exec(plain); err != nil {
+		return err
 	}
 	if err := d.ensureUserPreferenceColumns(); err != nil {
+		return err
+	}
+	if err := d.ensureMountColumns(); err != nil {
+		return err
+	}
+	if err := exec(indexes); err != nil {
 		return err
 	}
 	// Backfill the stricter identity table from the legacy adapter table.
@@ -217,6 +245,25 @@ func (d *DB) ensureUserPreferenceColumns() error {
 			msg := strings.ToLower(err.Error())
 			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
 				return fmt.Errorf("user preference migration %q: %w", stmt, err)
+			}
+		}
+	}
+	return nil
+}
+
+// ensureMountColumns upgrades databases created before linked bookmarks and
+// group mounting existed. Fresh installs already carry the columns via
+// CREATE TABLE, so the ALTER is best-effort: both SQLite and MySQL report an
+// existing column in a way we can ignore.
+func (d *DB) ensureMountColumns() error {
+	for _, stmt := range []string{
+		"ALTER TABLE groups ADD COLUMN source_group_id INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE bookmarks ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0",
+	} {
+		if _, err := d.Exec(stmt); err != nil {
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
+				return fmt.Errorf("mount migration %q: %w", stmt, err)
 			}
 		}
 	}
@@ -351,6 +398,23 @@ func (d *DB) SetPassword(id int64, hash string) error {
 	return err
 }
 
+func (d *DB) AllUsers() (map[int64]model.User, error) {
+	rows, err := d.Query("SELECT " + userCols + " FROM users")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]model.User{}
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[u.ID] = u
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) ListUsers() ([]model.User, error) {
 	rows, err := d.Query("SELECT " + userCols + " FROM users ORDER BY id")
 	if err != nil {
@@ -428,12 +492,17 @@ func (d *DB) DeleteUser(id int64) error {
 
 func scanGroup(row interface{ Scan(...any) error }) (model.Group, error) {
 	var g model.Group
-	err := row.Scan(&g.ID, &g.UserID, &g.Name, &g.ParentID, &g.Sort, &g.Icon, &g.CreatedAt)
+	err := row.Scan(&g.ID, &g.UserID, &g.Name, &g.ParentID, &g.Sort, &g.Icon, &g.SourceGroupID, &g.CreatedAt)
 	return g, err
 }
 
+// QueryGroupByID returns a single group by id regardless of owner.
+func (d *DB) QueryGroupByID(id int64) (model.Group, error) {
+	return scanGroup(d.QueryRow("SELECT id,user_id,name,parent_id,sort,icon,source_group_id,created_at FROM groups WHERE id=?", id))
+}
+
 func (d *DB) ListGroups(userID int64) ([]model.Group, error) {
-	rows, err := d.Query("SELECT id,user_id,name,parent_id,sort,icon,created_at FROM groups WHERE user_id=? ORDER BY sort,id", userID)
+	rows, err := d.Query("SELECT id,user_id,name,parent_id,sort,icon,source_group_id,created_at FROM groups WHERE user_id=? ORDER BY sort,id", userID)
 	if err != nil {
 		return nil, err
 	}
@@ -449,13 +518,63 @@ func (d *DB) ListGroups(userID int64) ([]model.Group, error) {
 	return out, rows.Err()
 }
 
+// AllGroups loads every group (all owners) for projection and cycle checks.
+func (d *DB) AllGroups() (map[int64]model.Group, error) {
+	rows, err := d.Query("SELECT id,user_id,name,parent_id,sort,icon,source_group_id,created_at FROM groups")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]model.Group{}
+	for rows.Next() {
+		g, err := scanGroup(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[g.ID] = g
+	}
+	return out, rows.Err()
+}
+
+// AllBookmarks loads every bookmark (all owners) for projection and symlink
+// resolution. It is intentionally a full scan: nav collections are small and
+// this keeps the overlay logic a single, auditable pass.
+func (d *DB) AllBookmarks() (map[int64]model.Bookmark, error) {
+	rows, err := d.Query("SELECT " + bookmarkCols + " FROM bookmarks")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []model.Bookmark{}
+	for rows.Next() {
+		b, err := scanBookmark(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Group membership lives in the bookmark_groups junction, not the
+	// bookmarks row; attach it so the projection can index items by group.
+	if list, err = d.attachGroups(list); err != nil {
+		return nil, err
+	}
+	out := map[int64]model.Bookmark{}
+	for _, b := range list {
+		out[b.ID] = b
+	}
+	return out, nil
+}
+
 func (d *DB) CreateGroup(g *model.Group) error {
 	if g.UserID == 0 {
 		g.UserID = model.ScopeSite
 	}
 	now := util.Now()
-	res, err := d.Exec(`INSERT INTO groups(user_id,name,parent_id,sort,icon,created_at) VALUES(?,?,?,?,?,?)`,
-		g.UserID, g.Name, g.ParentID, g.Sort, g.Icon, now)
+	res, err := d.Exec(`INSERT INTO groups(user_id,name,parent_id,sort,icon,source_group_id,created_at) VALUES(?,?,?,?,?,?,?)`,
+		g.UserID, g.Name, g.ParentID, g.Sort, g.Icon, g.SourceGroupID, now)
 	if err != nil {
 		return err
 	}
@@ -465,8 +584,8 @@ func (d *DB) CreateGroup(g *model.Group) error {
 }
 
 func (d *DB) UpdateGroup(g *model.Group) error {
-	_, err := d.Exec("UPDATE groups SET name=?,parent_id=?,sort=?,icon=? WHERE id=? AND user_id=?",
-		g.Name, g.ParentID, g.Sort, g.Icon, g.ID, g.UserID)
+	_, err := d.Exec("UPDATE groups SET name=?,parent_id=?,sort=?,icon=?,source_group_id=? WHERE id=? AND user_id=?",
+		g.Name, g.ParentID, g.Sort, g.Icon, g.SourceGroupID, g.ID, g.UserID)
 	return err
 }
 
@@ -488,12 +607,12 @@ func scanBookmark(row interface{ Scan(...any) error }) (model.Bookmark, error) {
 	var pub int
 	err := row.Scan(&b.ID, &b.UserID, &b.URL, &b.Title, &b.Description, &b.IconURL,
 		&b.IconMIME, &icon, &pub, &b.ClickCount, &b.LastStatus, &b.LastError,
-		&b.LastChecked, &b.Metadata, &b.CreatedAt, &b.UpdatedAt)
+		&b.LastChecked, &b.Metadata, &b.SourceID, &b.CreatedAt, &b.UpdatedAt)
 	b.IsPublic = pub == 1
 	return b, err
 }
 
-const bookmarkCols = `id,user_id,url,title,description,icon_url,icon_mime,icon,is_public,click_count,last_status,last_error,last_checked_at,metadata,created_at,updated_at`
+const bookmarkCols = `id,user_id,url,title,description,icon_url,icon_mime,icon,is_public,click_count,last_status,last_error,last_checked_at,metadata,source_id,created_at,updated_at`
 
 func (d *DB) BookmarkByID(id int64) (model.Bookmark, error) {
 	return scanBookmark(d.QueryRow("SELECT "+bookmarkCols+" FROM bookmarks WHERE id=?", id))
@@ -615,8 +734,8 @@ func (d *DB) CreateBookmark(b *model.Bookmark) error {
 		pub = 1
 	}
 	res, err := d.Exec(`INSERT INTO bookmarks(user_id,url,title,description,icon_url,icon_mime,icon,is_public,
-		metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		b.UserID, b.URL, b.Title, b.Description, b.IconURL, b.IconMIME, b.Icon, pub, b.Metadata, now, now)
+		metadata,source_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		b.UserID, b.URL, b.Title, b.Description, b.IconURL, b.IconMIME, b.Icon, pub, b.Metadata, b.Source(), now, now)
 	if err != nil {
 		return err
 	}
@@ -638,6 +757,13 @@ func (d *DB) UpdateBookmark(b *model.Bookmark) error {
 		b.URL, b.Title, b.Description, b.IconURL, b.IconMIME, b.Icon, pub, b.Metadata, util.Now(), b.ID)
 	if err != nil {
 		return err
+	}
+	// source_id is a pointer so a client can explicitly detach (set 0) without
+	// clobbering it on a plain metadata edit (left nil).
+	if b.SourceID != nil {
+		if _, err := d.Exec("UPDATE bookmarks SET source_id=? WHERE id=?", *b.SourceID, b.ID); err != nil {
+			return err
+		}
 	}
 	if b.GroupIDs != nil {
 		return d.SetBookmarkGroups(b.ID, b.GroupIDs)
@@ -668,6 +794,37 @@ func (d *DB) DeleteBookmark(id, userID int64) error {
 	}
 	_, err = d.Exec("DELETE FROM bookmark_groups WHERE bookmark_id=?", id)
 	return err
+}
+
+// MaterializeSymlinksOf copies every live symlink that points at sourceID over
+// with the source's stored fields and clears its source_id, so deleting a
+// canonical entry never silently drops the items other users linked to it.
+func (d *DB) MaterializeSymlinksOf(sourceID int64) error {
+	src, err := d.BookmarkByID(sourceID)
+	if err != nil {
+		return err
+	}
+	rows, err := d.Query("SELECT id FROM bookmarks WHERE source_id=?", sourceID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := d.Exec(`UPDATE bookmarks SET url=?,title=?,description=?,icon_url=?,icon_mime=?,
+			last_status=?,last_error=?,last_checked_at=?,source_id=0,updated_at=? WHERE id=?`,
+			src.URL, src.Title, src.Description, src.IconURL, src.IconMIME,
+			src.LastStatus, src.LastError, src.LastChecked, util.Now(), id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *DB) UpdateProbe(id int64, status int, errText string, when int64) error {

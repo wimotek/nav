@@ -1,5 +1,7 @@
 package model
 
+import "fmt"
+
 // Scope constants: 0 is the site-wide public navigation managed by admins/AI,
 // any other value is the user id and means personal favourites.
 const (
@@ -63,15 +65,49 @@ func (u User) IsAdmin() bool  { return u.Role == "owner" || u.Role == "admin" }
 func (u User) IsActive() bool { return u.Status == "active" }
 
 type Group struct {
-	ID        int64  `json:"id"`
-	UserID    int64  `json:"user_id"`
-	Name      string `json:"name"`
-	ParentID  int64  `json:"parent_id"`
-	Sort      int    `json:"sort"`
-	Icon      string `json:"icon"`
-	CreatedAt int64  `json:"created_at"`
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"user_id"`
+	Name       string `json:"name"`
+	ParentID   int64  `json:"parent_id"`
+	Sort       int    `json:"sort"`
+	Icon       string `json:"icon"`
+	CreatedAt  int64  `json:"created_at"`
+	// SourceGroupID is the group this one is mounted from (0 = standalone).
+	SourceGroupID int64 `json:"source_group_id,omitempty"`
 }
 
+// ResolvedGroup augments a stored Group with the metadata of the group it is
+// mounted from (source_group_id). Projected groups are synthetic children
+// surfaced inside a mounted group and never exist in the database.
+type ResolvedGroup struct {
+	Group
+	SourceName    string `json:"source_name,omitempty"`
+	SourceOwner   string `json:"source_owner,omitempty"`
+	SourceMissing bool   `json:"source_missing,omitempty"`
+	Projected     bool   `json:"projected,omitempty"`
+}
+
+// Resolve fills the mount metadata from a group map. Missing sources are
+// flagged instead of failing so a stale mount degrades gracefully.
+func (g *ResolvedGroup) Resolve(groups map[int64]Group, ownerLabel func(int64) string) {
+	if g.SourceGroupID > 0 {
+		if src, ok := groups[g.SourceGroupID]; ok {
+			g.SourceName = src.Name
+			g.SourceOwner = ownerLabel(src.UserID)
+			if g.Name == "" {
+				g.Name = src.Name
+			}
+			if g.Icon == "" {
+				g.Icon = src.Icon
+			}
+		} else {
+			g.SourceMissing = true
+			if g.Name == "" {
+				g.Name = fmt.Sprintf("#%d", g.SourceGroupID)
+			}
+		}
+	}
+}
 type GroupNode struct {
 	Group
 	Children    []*GroupNode `json:"children,omitempty"`
@@ -96,7 +132,66 @@ type Bookmark struct {
 	CreatedAt   int64   `json:"created_at"`
 	UpdatedAt   int64   `json:"updated_at"`
 	GroupIDs    []int64 `json:"group_ids,omitempty"`
+	// SourceID links this bookmark to a canonical entry. When set, the
+	// bookmark is a live symlink: URL/title/icon/health are inherited from the
+	// source and this row only stores local overrides (empty strings mean
+	// "inherit"). A nil pointer means "not provided" on update; 0 means
+	// standalone. Projected bookmarks (mounted-group sync) never exist in the
+	// database and carry SourceID = the canonical id with a negative ID.
+	SourceID *int64 `json:"source_id,omitempty"`
 }
+
+// ResolvedBookmark is the view returned to clients. For a symlink it carries
+// the source's live fields plus canonical bookkeeping; otherwise it mirrors
+// the stored row with canonical_id == id.
+type ResolvedBookmark struct {
+	Bookmark
+	CanonicalID  int64  `json:"canonical_id,omitempty"`
+	SourceUserID int64  `json:"source_user_id,omitempty"`
+	Linked       bool   `json:"linked,omitempty"`
+	Projected    bool   `json:"projected,omitempty"`
+}
+
+// Resolve fills the canonical bookkeeping for a bookmark given a map of all
+// stored bookmarks (needed to follow symlinks). For a symlink it copies the
+// source's live fields; otherwise canonical_id == id.
+func (b *ResolvedBookmark) Resolve(bookmarks map[int64]Bookmark) {
+	if b.SourceID != nil && *b.SourceID > 0 {
+		if src, ok := bookmarks[*b.SourceID]; ok {
+			b.URL = src.URL
+			if b.Title == "" {
+				b.Title = src.Title
+			}
+			if b.Description == "" {
+				b.Description = src.Description
+			}
+			b.IconURL = src.IconURL
+			b.IconMIME = src.IconMIME
+			b.ClickCount = src.ClickCount
+			b.LastStatus = src.LastStatus
+			b.LastError = src.LastError
+			b.LastChecked = src.LastChecked
+			b.CanonicalID = src.ID
+			b.SourceUserID = src.UserID
+			b.Linked = true
+			return
+		}
+	}
+	b.CanonicalID = b.ID
+	b.SourceUserID = b.UserID
+	b.Linked = false
+}
+
+// Source returns the source id or 0 when the bookmark is standalone.
+func (b Bookmark) Source() int64 {
+	if b.SourceID != nil {
+		return *b.SourceID
+	}
+	return 0
+}
+
+// IsSymlink reports whether the bookmark references a canonical source.
+func (b Bookmark) IsSymlink() bool { return b.Source() > 0 }
 
 type Click struct {
 	ID         int64  `json:"id"`

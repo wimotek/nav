@@ -55,6 +55,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/groups", a.createGroup)
 	mux.HandleFunc("PUT /api/groups/{id}", a.updateGroup)
 	mux.HandleFunc("DELETE /api/groups/{id}", a.deleteGroup)
+	mux.HandleFunc("POST /api/groups/{id}/mount", a.mountGroup)
+	mux.HandleFunc("POST /api/groups/{id}/detach", a.detachGroup)
 
 	mux.HandleFunc("GET /api/bookmarks", a.listBookmarks)
 	mux.HandleFunc("POST /api/bookmarks", a.createBookmark)
@@ -202,17 +204,11 @@ func (a *API) bootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	if u, ok := auth.UserFrom(r); ok {
 		out["user"] = u
-		groups, err := a.db.ListGroups(u.ID)
+		proj, err := a.db.ScopeProjection(u.ID, u.IsAdmin())
 		if err == nil {
-			out["groups"] = groups
-		}
-		siteGroups, err := a.db.ListGroups(model.ScopeSite)
-		if err == nil {
-			out["site_groups"] = siteGroups
-		}
-		items, err := a.db.ListBookmarks(u.ID, false)
-		if err == nil {
-			out["bookmarks"] = items
+			out["groups"] = proj.Groups
+			out["site_groups"] = proj.SiteGroups
+			out["bookmarks"] = proj.Bookmarks
 		}
 		out["layout"] = a.readLayout("mine", u.ID)
 		if u.IsAdmin() {
@@ -222,13 +218,10 @@ func (a *API) bootstrap(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Anonymous home page: public site navigation only. Personal rows and
 		// private site entries must never reach an unauthenticated response.
-		items, err := a.db.ListSitePublicBookmarks()
+		proj, err := a.db.ScopeProjection(0, false)
 		if err == nil {
-			out["bookmarks"] = items
-		}
-		groups, err := a.db.ListGroups(model.ScopeSite)
-		if err == nil {
-			out["site_groups"] = groups
+			out["bookmarks"] = proj.Bookmarks
+			out["site_groups"] = proj.SiteGroups
 		}
 	}
 	writeJSON(w, 200, out)
@@ -400,21 +393,15 @@ func (a *API) publicProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	viewer, logged := auth.UserFrom(r)
 	full := logged && (viewer.ID == target.ID || viewer.IsAdmin())
-	var items []model.Bookmark
-	if full {
-		items, err = a.db.ListUserBookmarks(target.ID)
-	} else {
-		items, err = a.db.ListPublicUserBookmarks(target.ID)
-	}
+	proj, err := a.db.UserScopeProjection(target.ID, full)
 	if err != nil {
 		fail(w, 500, err)
 		return
 	}
-	groups, _ := a.db.ListGroups(target.ID)
 	writeJSON(w, 200, map[string]any{
 		"user":      map[string]any{"username": target.Username, "template": target.Template},
-		"bookmarks": items, "groups": groups, "layout": a.readLayout("mine", target.ID),
-		"scope": map[string]bool{"full": full},
+		"bookmarks": proj.Bookmarks, "groups": proj.Groups, "layout": a.readLayout("mine", target.ID),
+		"scope":     map[string]bool{"full": full},
 	})
 }
 
@@ -525,13 +512,24 @@ func (a *API) listGroups(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	groups, err := a.db.ListGroups(u.ID)
+	groups, err := a.db.GroupView(u.ID)
 	if err != nil {
 		fail(w, 500, err)
 		return
 	}
-	site, _ := a.db.ListGroups(model.ScopeSite)
-	writeJSON(w, 200, map[string]any{"groups": groups, "site_groups": site})
+	site, err := a.db.GroupView(model.ScopeSite)
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	out := map[string]any{"groups": groups, "site_groups": site}
+	if u.IsAdmin() {
+		all, err := a.db.AllUserGroups()
+		if err == nil {
+			out["all_user_groups"] = all
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
@@ -544,9 +542,43 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
+	if g.UserID == 0 && !u.IsAdmin() {
+		g.UserID = u.ID
+	}
 	if !a.mayWrite(u, g.UserID) {
 		fail(w, 403, fmt.Errorf("forbidden"))
 		return
+	}
+	if g.Name == "" && g.SourceGroupID <= 0 {
+		fail(w, 400, fmt.Errorf("name is required"))
+		return
+	}
+	groups, _, users, err := a.db.LoadScopeOwners()
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	if g.ParentID > 0 {
+		p, ok := groups[g.ParentID]
+		if !ok || p.UserID != g.UserID {
+			fail(w, 400, fmt.Errorf("invalid parent group"))
+			return
+		}
+	}
+	if g.SourceGroupID > 0 {
+		src, ok := groups[g.SourceGroupID]
+		if !ok {
+			fail(w, 404, fmt.Errorf("source group not found"))
+			return
+		}
+		if err := canMountSource(u, src); err != nil {
+			fail(w, 403, err)
+			return
+		}
+		if a.wouldCreateGroupCycle(groups, 0, g.ParentID, g.SourceGroupID) {
+			fail(w, 400, fmt.Errorf("mount cycle detected"))
+			return
+		}
 	}
 	if !a.quotaCheck(w, u, g.UserID, "groups") {
 		return
@@ -556,8 +588,15 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	_ = a.db.Audit(u.Username, "group.create", g.Name, util.JSON(g), util.ClientIP(r))
-	writeJSON(w, 201, g)
+	var rg model.ResolvedGroup
+	rg.Group = g
+	rg.Resolve(groups, func(id int64) string { return ownerLabelAPI(id, users) })
+	action := "group.create"
+	if g.SourceGroupID > 0 {
+		action = "group.mount"
+	}
+	_ = a.db.Audit(u.Username, action, rg.Name, util.JSON(rg), util.ClientIP(r))
+	writeJSON(w, 201, rg)
 }
 
 func (a *API) updateGroup(w http.ResponseWriter, r *http.Request) {
@@ -565,14 +604,24 @@ func (a *API) updateGroup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	old, err := a.db.ListGroups(u.ID)
-	_ = old
-	_ = err
-	var g model.Group
-	if err := decode(r, &g); err != nil {
+	// Parse the raw body once so we can tell an explicit "source_group_id: 0"
+	// (detach) from the field being omitted (keep the current mount).
+	var fields map[string]any
+	if err := decode(r, &fields); err != nil {
 		fail(w, 400, err)
 		return
 	}
+	g := model.Group{
+		Name:     strField(fields, "name"),
+		ParentID: intField(fields, "parent_id"),
+		Sort:     int(intField(fields, "sort")),
+		Icon:     strField(fields, "icon"),
+	}
+	_, hasSource := fields["source_group_id"]
+	if hasSource {
+		g.SourceGroupID = intField(fields, "source_group_id")
+	}
+
 	g.ID = idParam(r)
 	// owner is read from storage to prevent cross-user reassignment
 	row := a.db.QueryRow("SELECT user_id FROM groups WHERE id=?", g.ID)
@@ -586,11 +635,91 @@ func (a *API) updateGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.UserID = owner
+
+	groups, _, users, err := a.db.LoadScopeOwners()
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	cur := groups[g.ID]
+	// Preserve fields the client did not send; source_group_id uses presence
+	// (so an explicit 0 detaches) while the rest use the usual keep-on-omit.
+	if _, has := fields["name"]; !has {
+		g.Name = cur.Name
+	}
+	if _, has := fields["parent_id"]; !has {
+		g.ParentID = cur.ParentID
+	}
+	if _, has := fields["sort"]; !has {
+		g.Sort = cur.Sort
+	}
+	if _, has := fields["icon"]; !has {
+		g.Icon = cur.Icon
+	}
+	if !hasSource {
+		g.SourceGroupID = cur.SourceGroupID
+	}
+
+	nextSource := g.SourceGroupID
+	if nextSource > 0 {
+		src, ok := groups[nextSource]
+		if !ok {
+			fail(w, 404, fmt.Errorf("source group not found"))
+			return
+		}
+		if owner != 0 && src.UserID != 0 && src.UserID != u.ID && !u.IsAdmin() {
+			fail(w, 403, fmt.Errorf("can only mount public or own groups"))
+			return
+		}
+	}
+	if g.ParentID > 0 {
+		p, ok := groups[g.ParentID]
+		if !ok || p.UserID != g.UserID {
+			fail(w, 400, fmt.Errorf("invalid parent group"))
+			return
+		}
+	}
+	if a.wouldCreateGroupCycle(groups, g.ID, g.ParentID, nextSource) {
+		fail(w, 400, fmt.Errorf("mount cycle detected"))
+		return
+	}
 	if err := a.db.UpdateGroup(&g); err != nil {
 		fail(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, g)
+	var rg model.ResolvedGroup
+	rg.Group = g
+	rg.Resolve(groups, func(id int64) string { return ownerLabelAPI(id, users) })
+	_ = a.db.Audit(u.Username, "group.update", rg.Name, util.JSON(rg), util.ClientIP(r))
+	writeJSON(w, 200, rg)
+}
+
+// strField / intField coerce loosely-decoded JSON fields to string / int64.
+func strField(m map[string]any, key string) string {
+	if v, ok := m[key]; ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func intField(m map[string]any, key string) int64 {
+	if v, ok := m[key]; ok {
+		switch n := v.(type) {
+		case float64:
+			return int64(n)
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		case string:
+			if iv, err := strconv.ParseInt(n, 10, 64); err == nil {
+				return iv
+			}
+		}
+	}
+	return 0
 }
 
 func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
@@ -607,26 +736,35 @@ func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, fmt.Errorf("forbidden"))
 		return
 	}
+	g, _ := a.db.QueryGroupByID(idParam(r))
 	if err := a.db.DeleteGroup(idParam(r), owner); err != nil {
 		fail(w, 500, err)
 		return
 	}
+	action := "group.delete"
+	if g.SourceGroupID > 0 {
+		action = "group.unmount"
+	}
+	_ = a.db.Audit(u.Username, action, g.Name, util.JSON(g), util.ClientIP(r))
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 // ---------- bookmarks ----------
 
 func (a *API) listBookmarks(w http.ResponseWriter, r *http.Request) {
-	u, ok := currentUser(w, r)
-	if !ok {
-		return
+	// Mirrors the TS endpoint: anonymous gets the public site projection, a
+	// signed-in caller gets site + their own (with mounts resolved).
+	var userID int64
+	if u, ok := auth.UserFrom(r); ok {
+		userID = u.ID
+		_ = u
 	}
-	items, err := a.db.ListBookmarks(u.ID, false)
+	proj, err := a.db.ScopeProjection(userID, false)
 	if err != nil {
 		fail(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"bookmarks": items})
+	writeJSON(w, 200, map[string]any{"bookmarks": proj.Bookmarks})
 }
 
 func (a *API) createBookmark(w http.ResponseWriter, r *http.Request) {
@@ -661,96 +799,133 @@ func (a *API) createBookmark(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, b)
 }
 
-// saveBookmark clones an existing bookmark (normally a public navigation entry)
-// into the caller's own collection. It is idempotent on the normalised URL so a
-// double click, or saving the same site from two categories, never duplicates.
+// saveBookmark links an existing bookmark (normally a public navigation entry)
+// into the caller's own collection as a live symlink: the new row points at the
+// source and inherits its URL/title/icon/health. It is idempotent — saving the
+// same canonical entry twice, or saving the same URL in another form, returns
+// the existing link instead of duplicating.
 func (a *API) saveBookmark(w http.ResponseWriter, r *http.Request) {
 	u, ok := currentUser(w, r)
 	if !ok {
 		return
 	}
-	src := idParam(r)
-	var b model.Bookmark
-	err := a.db.QueryRow(`SELECT user_id,url,title,description,icon_url,icon_mime,icon,metadata
-		FROM bookmarks WHERE id=?`, src).
-		Scan(&b.UserID, &b.URL, &b.Title, &b.Description, &b.IconURL, &b.IconMIME, &b.Icon, &b.Metadata)
+	srcID := idParam(r)
+	raw, err := a.db.BookmarkByID(srcID)
 	if err != nil {
-		fail(w, 404, err)
+		fail(w, 404, fmt.Errorf("bookmark not found"))
 		return
 	}
-	if b.UserID == u.ID {
-		fail(w, 409, fmt.Errorf("already in your collection"))
-		return
+	// If the caller pointed at a symlink, resolve it to its canonical source.
+	src := raw
+	if raw.IsSymlink() {
+		if s, e := a.db.BookmarkByID(raw.Source()); e == nil {
+			src = s
+		}
 	}
-	if _, err := util.SafeURL(b.URL); err != nil {
-		fail(w, 400, err)
+	// Visibility: only public entries, your own entries, or (for admins) any.
+	if src.UserID != model.ScopeSite && src.UserID != u.ID && !src.IsPublic && !u.IsAdmin() {
+		fail(w, 404, fmt.Errorf("bookmark not found"))
 		return
 	}
 
-	// Optional {"group": "..."} lets the UI drop the copy into a named folder.
+	// Optional {"group": "..."} or {"group_id": N} lets the UI drop the link
+	// into a named / specific folder.
 	var body struct {
-		Group string `json:"group"`
+		Group   string `json:"group"`
+		GroupID int64  `json:"group_id"`
 	}
 	if r.ContentLength > 0 {
 		_ = decode(r, &body)
 	}
 
-	key := normalizeURL(b.URL)
-	var existing int64
-	if err := a.db.QueryRow(`SELECT id FROM bookmarks WHERE user_id=? AND lower(rtrim(url,'/'))=? LIMIT 1`,
-		u.ID, key).Scan(&existing); err == nil {
-		writeJSON(w, 200, map[string]any{"id": existing, "existed": true})
+	groups, bookmarks, _, err := a.db.LoadScopeOwners()
+	if err != nil {
+		fail(w, 500, err)
 		return
 	}
-
-	// Saving is a create for quota purposes, but only after the idempotency
-	// check: a repeated tap on an already-saved card must stay a cheap 200.
+	key := normalizeURL(src.URL)
+	// Idempotency: if the caller already linked this source, or already saved
+	// an item with the same URL (standalone or as a link), return it.
+	for _, ex := range bookmarks {
+		if ex.UserID != u.ID {
+			continue
+		}
+		if ex.Source() == src.ID {
+			writeJSON(w, 200, map[string]any{"id": ex.ID, "existed": true, "linked": true})
+			return
+		}
+		if normalizeURL(ex.URL) == key {
+			writeJSON(w, 200, map[string]any{"id": ex.ID, "existed": true, "linked": ex.IsSymlink()})
+			return
+		}
+	}
 	if !a.quotaCheck(w, u, u.ID, "bookmarks") {
 		return
 	}
 
-	if name := strings.TrimSpace(body.Group); name != "" {
-		var gid int64
-		if err := a.db.QueryRow(`SELECT id FROM groups WHERE user_id=? AND parent_id=0 AND name=? LIMIT 1`,
-			u.ID, name).Scan(&gid); err != nil {
-			// No folder with that name yet: use the single existing folder when the
-			// account only has one, otherwise create a dedicated one.
-			var only int64
-			var count int
-			_ = a.db.QueryRow(`SELECT COUNT(*) FROM groups WHERE user_id=? AND parent_id=0`, u.ID).Scan(&count)
+	// Resolve the target group: explicit id > named folder > single top-level
+	// > a freshly created "收藏夹" group.
+	var targetGroup int64
+	if body.GroupID > 0 {
+		if g, ok := groups[body.GroupID]; ok && g.UserID == u.ID {
+			targetGroup = g.ID
+		}
+	}
+	if targetGroup == 0 {
+		desired := strings.TrimSpace(body.Group)
+		if desired == "" {
+			desired = "收藏夹"
+		}
+		for _, g := range groups {
+			if g.UserID != u.ID || g.ParentID != 0 {
+				continue
+			}
+			name := g.Name
+			if g.SourceGroupID > 0 && name == "" {
+				if s, ok := groups[g.SourceGroupID]; ok {
+					name = s.Name
+				}
+			}
+			if name == desired {
+				targetGroup = g.ID
+				break
+			}
+		}
+		if targetGroup == 0 {
+			var top []model.Group
+			for _, g := range groups {
+				if g.UserID == u.ID && g.ParentID == 0 && g.SourceGroupID == 0 {
+					top = append(top, g)
+				}
+			}
 			switch {
-			case count == 1:
-				_ = a.db.QueryRow(`SELECT id FROM groups WHERE user_id=? AND parent_id=0 ORDER BY id LIMIT 1`, u.ID).Scan(&only)
-				gid = only
-			case count == 0:
-				g := model.Group{UserID: u.ID, Name: name}
-				if err := a.db.CreateGroup(&g); err == nil {
-					gid = g.ID
+			case len(top) == 1:
+				targetGroup = top[0].ID
+			default:
+				g := model.Group{UserID: u.ID, Name: desired, Sort: len(groups) + 1, Icon: "★"}
+				if e := a.db.CreateGroup(&g); e == nil {
+					targetGroup = g.ID
 				}
 			}
 		}
-		if gid != 0 {
-			b.GroupIDs = []int64{gid}
-		}
 	}
 
-	b.ID = 0
-	b.UserID = u.ID
-	b.IsPublic = true
-	b.ClickCount = 0
-	b.LastStatus = 0
-	b.LastError = ""
-	b.LastChecked = 0
-	if strings.TrimSpace(b.Title) == "" {
-		b.Title = b.URL
+	// Create the live symlink: source_id -> src.ID, no metadata duplicated.
+	s := src.ID
+	sym := model.Bookmark{
+		UserID:   u.ID,
+		SourceID: &s,
+		URL:      src.URL,
+		IsPublic: true,
+		Metadata: "{}",
+		GroupIDs: []int64{targetGroup},
 	}
-	b.Metadata = "{}"
-	if err := a.db.CreateBookmark(&b); err != nil {
+	if err := a.db.CreateBookmark(&sym); err != nil {
 		fail(w, 500, err)
 		return
 	}
-	_ = a.db.Audit(u.Username, "bookmark.save", b.URL, util.JSON(b), util.ClientIP(r))
-	writeJSON(w, 201, map[string]any{"id": b.ID, "existed": false, "bookmark": b})
+	_ = a.db.Audit(u.Username, "bookmark.link", src.Title, util.JSON(sym), util.ClientIP(r))
+	writeJSON(w, 201, map[string]any{"id": sym.ID, "source_id": src.ID, "linked": true, "existed": false})
 }
 
 // normalizeURL keeps duplicate detection stable across trailing slashes and the
@@ -771,31 +946,163 @@ func (a *API) updateBookmark(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var b model.Bookmark
-	if err := decode(r, &b); err != nil {
+	var fields map[string]any
+	if err := decode(r, &fields); err != nil {
 		fail(w, 400, err)
 		return
 	}
-	b.ID = idParam(r)
-	var owner int64
-	if err := a.db.QueryRow("SELECT user_id FROM bookmarks WHERE id=?", b.ID).Scan(&owner); err != nil {
+	b, err := a.db.BookmarkByID(idParam(r))
+	if err != nil {
 		fail(w, 404, err)
 		return
 	}
-	if !a.mayWrite(u, owner) {
+	if !a.mayWrite(u, b.UserID) {
 		fail(w, 403, fmt.Errorf("forbidden"))
 		return
 	}
-	b.UserID = owner
-	if _, err := util.SafeURL(b.URL); err != nil {
-		fail(w, 400, err)
-		return
+	_, hasURL := fields["url"]
+	_, hasTitle := fields["title"]
+	_, hasDesc := fields["description"]
+	_, hasPublic := fields["is_public"]
+	_, hasGroups := fields["group_ids"]
+	_, hasUser := fields["user_id"]
+	detach := boolField(fields, "detach")
+
+	var src model.Bookmark
+	wasSymlink := b.IsSymlink()
+	if wasSymlink {
+		if s, e := a.db.BookmarkByID(b.Source()); e == nil {
+			src = s
+		}
+	}
+	// A URL change that differs from the source (or an explicit detach) turns a
+	// symlink into a standalone copy: materialize the source fields first, then
+	// apply the user's edits to the now-independent bookmark.
+	wantsURLChange := wasSymlink && hasURL && normalizeURL(strField(fields, "url")) != normalizeURL(src.URL)
+	detaching := wasSymlink && (detach || wantsURLChange)
+	if detaching {
+		b.URL = src.URL
+		if b.Title == "" {
+			b.Title = src.Title
+		}
+		if b.Description == "" {
+			b.Description = src.Description
+		}
+		b.IconURL = src.IconURL
+		b.IconMIME = src.IconMIME
+		b.LastStatus = src.LastStatus
+		b.LastError = src.LastError
+		b.LastChecked = src.LastChecked
+	}
+	linked := wasSymlink && !detaching
+	switch {
+	case linked:
+		// Symlink edit: keep the live link. An empty (or source-matching) value
+		// is stored as "" so it keeps inheriting future source updates.
+		if hasTitle {
+			nt := strings.TrimSpace(strField(fields, "title"))
+			if nt != "" && nt != src.Title {
+				b.Title = nt
+			} else {
+				b.Title = ""
+			}
+		}
+		if hasDesc {
+			nd := strField(fields, "description")
+			if nd != src.Description {
+				b.Description = nd
+			} else {
+				b.Description = ""
+			}
+		}
+	default:
+		if hasURL {
+			ru := strings.TrimSpace(strField(fields, "url"))
+			if _, e := util.SafeURL(ru); e != nil {
+				fail(w, 400, fmt.Errorf("valid http/https url is required"))
+				return
+			}
+			b.URL = ru
+		}
+		if hasTitle {
+			b.Title = strings.TrimSpace(strField(fields, "title"))
+			if b.Title == "" {
+				b.Title = b.URL
+			}
+		}
+		if hasDesc {
+			b.Description = strField(fields, "description")
+		}
+		if v, hasIcon := fields["icon_url"]; hasIcon {
+			b.IconURL = fmt.Sprint(v)
+		}
+	}
+	if hasPublic {
+		b.IsPublic = boolField(fields, "is_public")
+	}
+	if hasGroups {
+		if arr, ok := fields["group_ids"].([]any); ok {
+			ids := []int64{}
+			for _, x := range arr {
+				if gid := intFieldFromAny(x); gid > 0 {
+					ids = append(ids, gid)
+				}
+			}
+			b.GroupIDs = ids
+		}
+	}
+	if u.IsAdmin() && hasUser {
+		if intFieldFromAny(fields["user_id"]) == 0 {
+			b.UserID = 0
+		} else {
+			b.UserID = u.ID
+		}
+	}
+	if detaching {
+		zero := int64(0)
+		b.SourceID = &zero
 	}
 	if err := a.db.UpdateBookmark(&b); err != nil {
 		fail(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, b)
+	_, bookmarks, _, _ := a.db.LoadScopeOwners()
+	var rb model.ResolvedBookmark
+	rb.Bookmark = b
+	rb.Resolve(bookmarks)
+	action := "bookmark.update"
+	if detaching {
+		action = "bookmark.detach"
+	}
+	_ = a.db.Audit(u.Username, action, rb.Title, util.JSON(rb), util.ClientIP(r))
+	writeJSON(w, 200, rb)
+}
+
+// boolField coerces a loosely-decoded JSON field to bool.
+func boolField(m map[string]any, key string) bool {
+	if v, ok := m[key]; ok {
+		if b, ok := v.(bool); ok {
+			return b
+		}
+	}
+	return false
+}
+
+// intFieldFromAny coerces a JSON number (or numeric string) to int64.
+func intFieldFromAny(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case string:
+		if iv, err := strconv.ParseInt(n, 10, 64); err == nil {
+			return iv
+		}
+	}
+	return 0
 }
 
 func (a *API) deleteBookmark(w http.ResponseWriter, r *http.Request) {
@@ -803,20 +1110,34 @@ func (a *API) deleteBookmark(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var owner int64
-	if err := a.db.QueryRow("SELECT user_id FROM bookmarks WHERE id=?", idParam(r)).Scan(&owner); err != nil {
-		fail(w, 404, err)
+	b, err := a.db.BookmarkByID(idParam(r))
+	if err != nil {
+		fail(w, 404, fmt.Errorf("bookmark not found"))
 		return
 	}
-	if !a.mayWrite(u, owner) {
+	if !a.mayWrite(u, b.UserID) {
 		fail(w, 403, fmt.Errorf("forbidden"))
 		return
 	}
-	if err := a.db.DeleteBookmark(idParam(r), owner); err != nil {
+	// Materialize any symlinks pointing at this record so users don't silently
+	// lose saved items when the canonical entry goes away.
+	if b.IsSymlink() || hasSymlinksPointing(a.db, b.ID) {
+		_ = a.db.MaterializeSymlinksOf(b.ID)
+	}
+	if err := a.db.DeleteBookmark(b.ID, b.UserID); err != nil {
 		fail(w, 500, err)
 		return
 	}
+	_ = a.db.Audit(u.Username, "bookmark.delete", b.Title, util.JSON(b), util.ClientIP(r))
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// hasSymlinksPointing reports whether any bookmark references the given id as
+// its source (i.e. deleting it would break other users' live links).
+func hasSymlinksPointing(d *data.DB, id int64) bool {
+	var n int
+	_ = d.QueryRow("SELECT COUNT(*) FROM bookmarks WHERE source_id=?", id).Scan(&n)
+	return n > 0
 }
 
 func (a *API) checkBookmark(w http.ResponseWriter, r *http.Request) {
@@ -875,17 +1196,35 @@ func (a *API) refreshBookmark(w http.ResponseWriter, r *http.Request) {
 }
 
 // goLink records analytics then redirects. It is the only tracked entry point.
+// A symlink is resolved to its canonical source so the click and the redirect
+// both attribute to the real entry (the canonical's count drives the badge).
 func (a *API) goLink(w http.ResponseWriter, r *http.Request) {
-	b, err := a.db.BookmarkByID(idParam(r))
+	raw, err := a.db.BookmarkByID(idParam(r))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	if b.UserID != model.ScopeSite && !b.IsPublic {
-		if u, ok := auth.UserFrom(r); !ok || !a.mayWrite(u, b.UserID) {
-			http.NotFound(w, r)
-			return
+	canonical := raw
+	if raw.IsSymlink() {
+		if s, e := a.db.BookmarkByID(raw.Source()); e == nil {
+			canonical = s
 		}
+	}
+	if _, e := util.SafeURL(canonical.URL); e != nil {
+		http.NotFound(w, r)
+		return
+	}
+	caller, logged := auth.UserFrom(r)
+	// An entry is hidden only when BOTH the raw row and its source are private
+	// AND the caller cannot see either of them (not admin, not the owner of the
+	// raw row or the canonical row). This matches the TS privacy rule exactly.
+	visible := raw.IsPublic || canonical.IsPublic
+	if !visible && logged {
+		visible = caller.IsAdmin() || caller.ID == raw.UserID || caller.ID == canonical.UserID
+	}
+	if !visible {
+		http.NotFound(w, r)
+		return
 	}
 	ip := util.ClientIP(r)
 	country, region, city := a.geo.Lookup(ip)
@@ -896,14 +1235,14 @@ func (a *API) goLink(w http.ResponseWriter, r *http.Request) {
 		ip = util.MaskIP(ip)
 	}
 	var uid int64
-	if u, ok := auth.UserFrom(r); ok {
-		uid = u.ID
+	if logged {
+		uid = caller.ID
 	}
 	_ = a.db.RecordClick(&model.Click{
-		BookmarkID: b.ID, UserID: uid, IP: ip, Country: country, Region: region, City: city,
+		BookmarkID: canonical.ID, UserID: uid, IP: ip, Country: country, Region: region, City: city,
 		Referer: r.Header.Get("Referer"), UA: r.UserAgent(), CreatedAt: util.Now(),
 	})
-	http.Redirect(w, r, b.URL, http.StatusFound)
+	http.Redirect(w, r, canonical.URL, http.StatusFound)
 }
 
 // ---------- stats / audit / tasks ----------
@@ -1715,13 +2054,13 @@ func (a *API) mcp(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch req.Method {
 	case "nav.list_bookmarks", "bookmarks/list":
-		items, e := a.db.ListBookmarks(u.ID, false)
-		result, err = items, e
+		proj, e := a.db.ScopeProjection(u.ID, u.IsAdmin())
+		result, err = proj.Bookmarks, e
 	case "nav.search", "bookmarks/search":
 		q := fmt.Sprint(req.Params["query"])
-		items, e := a.db.ListBookmarks(u.ID, false)
-		matched := []model.Bookmark{}
-		for _, b := range items {
+		proj, e := a.db.ScopeProjection(u.ID, u.IsAdmin())
+		matched := []model.ResolvedBookmark{}
+		for _, b := range proj.Bookmarks {
 			if strings.Contains(strings.ToLower(b.Title+b.Description+b.URL), strings.ToLower(q)) {
 				matched = append(matched, b)
 			}
