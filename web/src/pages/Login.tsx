@@ -32,7 +32,7 @@ export function Login({ onDone }: { onDone: (u: User) => void }) {
       setSiteKey(d.settings?.turnstile_site_key || '')
       if (pendingToken) {
         const name = (d.providers || []).find(p => p.name === 'wimotek')
-        setPending({ name: name?.label || 'Unified SSO', email: '', allowSignup: !!d.oauth?.allow_signup })
+        setPending({ name: name?.label || 'wimotek/OAuth', email: '', allowSignup: !!d.oauth?.allow_signup })
       }
     }).catch(() => {})
   }, [pendingToken])
@@ -42,7 +42,7 @@ export function Login({ onDone }: { onDone: (u: User) => void }) {
     api<{ active: boolean; name?: string; email?: string }>(`/api/oauth/wimotek/status?token=${encodeURIComponent(pendingToken)}`)
       .then(d => {
         if (!d.active) { toast.error(t('ssoExpired')); return }
-        setPending(p => p ? { ...p, name: d.name || p.name, email: d.email || '' } : { name: d.name || 'Unified SSO', email: d.email || '', allowSignup: false })
+        setPending(p => p ? { ...p, name: d.name || p.name, email: d.email || '' } : { name: d.name || 'wimotek/OAuth', email: d.email || '', allowSignup: false })
         setRegEmail(d.email || '')
         setMode(d.email ? 'register' : 'bind')
       }).catch(e => toast.error(e.message))
@@ -129,7 +129,7 @@ export function Login({ onDone }: { onDone: (u: User) => void }) {
           <div className="flex flex-wrap justify-center gap-2">
             {providers.map(p => <a key={p.name}
               href={`/auth/social/${p.name}?redirect=${encodeURIComponent(next)}`}
-              className="nav-btn nav-btn-ghost">{t('useSSO')} · {p.label || p.name}</a>)}
+              className="nav-btn nav-btn-ghost">{p.label || p.name}</a>)}
           </div>
           {providers.some(p => p.name === 'wimotek') && <div className="mt-3 text-center">
             <a className="nav-muted text-xs underline"

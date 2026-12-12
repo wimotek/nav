@@ -27,6 +27,11 @@ type Settings struct {
 	OAuthClientSecret string `json:"oauth_client_secret"`
 	OAuthRedirectURI  string `json:"oauth_redirect_uri"`
 	OAuthAllowSignup  bool   `json:"oauth_allow_signup"`
+	// OAuthEnabled is set only after an admin successfully links (probes) the
+	// provider. The SSO button stays hidden until then. See data.Settings for
+	// the backwards-compatible default applied to pre-link installs.
+	OAuthEnabled bool   `json:"oauth_enabled"`
+	Tiers        []Tier `json:"tiers"` // editable plan catalogue (admin console)
 }
 
 // Identity is a linked external login method.

@@ -5,6 +5,7 @@ package data
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -322,6 +323,21 @@ func (d *DB) Settings() model.Settings {
 		OAuthClientSecret: d.Setting("oauth_client_secret"),
 		OAuthRedirectURI:  d.Setting("oauth_redirect_uri"),
 		OAuthAllowSignup:  d.Setting("oauth_allow_signup") != "0",
+	}
+	// Link gating: an explicit flag wins. Installs upgraded from a release
+	// that had no flag but already stored valid coordinates stay linked, so an
+	// upgrade never silently removes a working login method.
+	if raw := d.Setting("oauth_enabled"); raw != "" {
+		s.OAuthEnabled = raw == "1"
+	} else {
+		s.OAuthEnabled = s.OAuthIssuer != "" && s.OAuthClientID != ""
+	}
+	s.Tiers = model.Tiers()
+	if raw := d.Setting("tiers"); raw != "" {
+		var list []model.Tier
+		if json.Unmarshal([]byte(raw), &list) == nil && model.ValidateTiers(list) == nil {
+			s.Tiers = list
+		}
 	}
 	if s.SiteName == "" {
 		s.SiteName = "Nav"

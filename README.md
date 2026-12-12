@@ -33,10 +33,11 @@ docker compose up -d --build
 - 统计：点击来源地区（GeoIP + CF-IPCountry 回退）、来源站点、热门链接、按天趋势，IP 可脱敏。
 - 链接探测：浏览器头 GET（只读响应头）、405/501 回退 HEAD、同域 Cookie 重定向链、CDN 5xx 单次重试、忽略证书、局域网开关、元数据与图标自动抓取（失败生成 SVG）。
 - 审计与滚动存储、计划任务、备份轮转：SQLite 用 `VACUUM INTO`，MySQL 用 `mysqldump --single-transaction` 真备份（密码不进命令行）。
-- 统一身份认证：对接 `wimotek/Oauth`，OIDC Discovery 自动解析全部端点，PKCE S256，首次登录可绑定本地账号或注册（可禁用），支持 SLO 与 `prompt=login` 切换账号。
+- 统一身份认证：对接 `wimotek/OAuth`（面板与登录按钮均显示为 `wimotek/OAuth`，不绑定特定厂商），OIDC Discovery 自动解析全部端点，PKCE S256，首次登录可绑定本地账号或注册（可禁用），支持 SLO 与 `prompt=login` 切换账号。后台需显式 **Link** 并验证 discovery 成功后才启用登录按钮；**Unlink** 只停用、保留配置。
 - API + MCP JSON-RPC webhook + AI 提示词接口。
 - 浏览器书签 HTML / Nav JSON 导入，按时间/地区/链接过滤导出。
-- Cloudflare Turnstile、内置 OIDC Provider、通用 OAuth2/社交登录适配器（GitHub、OIDC、`oauth2`），以及专用 wimotek SSO 适配器。管理后台「统一登录」分区提供 4 参数配置、**连接检测**（实时 discovery + 端点 + 耗时）、回调地址一键填入，以及内置 IdP 的端点清单与客户端管理（`GET|POST /api/oidc/clients`、`DELETE /api/oidc/clients/{id}`）。
+- Cloudflare Turnstile、内置 OIDC Provider、通用 OAuth2/社交登录适配器（GitHub、OIDC、`oauth2`），以及专用 wimotek/OAuth 适配器。管理后台「wimotek/OAuth」分区提供 4 参数配置、**Link**（实时 discovery + 端点 + 耗时，成功才启用登录）、**Unlink**（停用但保留配置）、回调地址一键填入，以及内置 IdP 的端点清单与客户端管理（`GET|POST /api/oidc/clients`、`DELETE /api/oidc/clients/{id}`）。
+- 套餐配额可在后台「站点设置 → 套餐配额」编辑：free / pro / enterprise 三档的收藏、分组、令牌上限与公开主页开关，0 表示不限，保存即生效（见 `PUT /api/admin/settings` 的 `tiers` 字段）。站点图标 `favicon.ico` 随前端内嵌。
 
 ## 配置
 
@@ -58,7 +59,7 @@ docker compose up -d --build
 
 ### wimotek 统一身份认证
 
-管理后台 → **统一登录** → 「统一身份认证 (wimotek)」只需填四项：`OAUTH_ISSUER`、`OAUTH_CLIENT_ID`、`OAUTH_CLIENT_SECRET`、`OAUTH_REDIRECT_URI`（回调地址等于 `<站点地址>/auth/callback`，面板可一键填入/复制，保存前会校验必须以此结尾）。也可用同名环境变量（`NAV_OAUTH_*`）首次启动注入，见 `deploy/.env.example`。授权/令牌/用户信息/JWKS/登出端点全部从 `/.well-known/openid-configuration` 自动发现，面板上的「检测连接」会实时解析并显示端点与耗时；Client Secret 永不下发浏览器（Admin API 读取时脱敏，留空保存表示不变）。首次 SSO 登录进 `user_oauth_identities`，可在用户管理中解绑（最后一个登录方式不可解绑）。同一页面下方还有「内置 OIDC 提供者」区块，用于本站作为 IdP 给 agent/外部系统接入。
+管理后台 → **wimotek/OAuth**（Issuer 支持任意 OIDC 服务，提示为通用示例 `https://auth.example.com`）只需填四项：`OAUTH_ISSUER`、`OAUTH_CLIENT_ID`、`OAUTH_CLIENT_SECRET`、`OAUTH_REDIRECT_URI`（回调地址等于 `<站点地址>/auth/callback`，面板可一键填入/复制，保存前会校验必须以此结尾）。也可用同名环境变量（`NAV_OAUTH_*`）首次启动注入，见 `deploy/.env.example`。授权/令牌/用户信息/JWKS/登出端点全部从 `/.well-known/openid-configuration` 自动发现。保存配置后点 **Link**：实时解析 discovery 并显示端点与耗时，**只有验证成功才会启用登录页的 wimotek/OAuth 按钮**；**Unlink** 停用该登录方式但保留四项配置，可随时重新 Link。修改任意配置会自动失效 Link，需重新验证。Client Secret 永不下发浏览器（Admin API 读取时脱敏，留空保存表示不变）。首次 SSO 登录进 `user_oauth_identities`，可在用户管理中解绑（最后一个登录方式不可解绑）。同一页面下方还有「内置 OIDC 提供者」区块，用于本站作为 IdP 给 agent/外部系统接入。
 
 ### 首页范围与搜索偏好
 
@@ -110,7 +111,9 @@ go run ./cmd/navimport -file seed/nav3-public.json -data /data -reset
 - `GET /api/stats`、`GET /api/audit`、`GET /api/tasks`
 - `POST /api/tasks/run`、`GET|PUT /api/admin/settings`
 - `GET|POST /api/admin/users`、`PUT|DELETE /api/admin/users/{id}`、`GET /api/admin/users/{id}/identities`、`DELETE /api/admin/users/{id}/identities/{provider}/{subject}`
-- `POST /api/admin/oauth/test` — 实时解析 issuer 的 discovery 文档（跳过缓存），返回端点与耗时
+- `POST /api/admin/oauth/test` — 实时解析 issuer 的 discovery 文档（跳过缓存），返回端点与耗时（不改变启用状态）
+- `POST /api/admin/oauth/link` — 保存配置并验证 discovery，成功才启用 SSO 登录（`oauth_enabled=1`）
+- `POST /api/admin/oauth/unlink` — 停用 SSO 登录但保留配置（`oauth_enabled=0`）
 - `GET /api/admin/oidc/provider` — 内置 IdP 端点清单 + 客户端列表 + 已绑定用户数
 - `GET|POST /api/tokens`、`GET|POST /api/oidc/clients`、`DELETE /api/oidc/clients/{id}`
 - `POST /api/mcp/webhook` — JSON-RPC 2.0，方法见 `GET /api/ai/prompt`

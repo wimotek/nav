@@ -160,25 +160,61 @@ export function Admin() {
     catch (e) { toast.error((e as Error).message) }
   }
   const saveSSO = async (patch?: any) => {
-    const body = patch || {
-      oauth_issuer: settings.oauth_issuer || '',
-      oauth_client_id: settings.oauth_client_id || '',
-      oauth_client_secret: settings.oauth_client_secret || '',
-      oauth_redirect_uri: settings.oauth_redirect_uri || '',
-      oauth_allow_signup: !!settings.oauth_allow_signup,
-    }
+    const body = patch || oauthBody()
     try { const s = await put<any>('/api/admin/settings', body); setSettings(s); toast.success(t('saveOK')) }
     catch (e) { toast.error((e as Error).message) }
   }
-  const testSSO = async () => {
+  const oauthBody = () => ({
+    oauth_issuer: settings.oauth_issuer || '',
+    oauth_client_id: settings.oauth_client_id || '',
+    oauth_client_secret: settings.oauth_client_secret || '',
+    oauth_redirect_uri: settings.oauth_redirect_uri || '',
+    oauth_allow_signup: !!settings.oauth_allow_signup,
+  })
+  const linkSSO = async () => {
     const issuer = (settings.oauth_issuer || '').trim()
-    if (!issuer) { toast.warning(t('oauthIssuer') + ' · ' + t('required')); return }
+    if (!issuer || !(settings.oauth_client_id || '').trim()) {
+      toast.warning(t('oauthIssuer') + ' / ' + t('oauthClientId') + ' · ' + t('required')); return
+    }
     setProbing(true); setProbe(null)
     try {
-      const r = await post<any>('/api/admin/oauth/test', { issuer })
+      // Link persists the current form and probes discovery in one step.
+      const r = await post<any>('/api/admin/oauth/link', oauthBody())
       setProbe(r)
-      r.ok ? toast.success(`${t('testOK')} · ${r.ms}ms`) : toast.error(r.error || t('testFail'))
+      if (r.ok) {
+        setSettings((s: any) => ({ ...s, oauth_enabled: true, oauth_client_secret: '' }))
+        toast.success(`${t('ssoLinked')} · ${r.ms}ms`)
+      } else toast.error(r.error || t('testFail'))
     } catch (e) { toast.error((e as Error).message) } finally { setProbing(false) }
+  }
+  const unlinkSSO = async () => {
+    setProbing(true)
+    try {
+      await post('/api/admin/oauth/unlink', {})
+      setSettings((s: any) => ({ ...s, oauth_enabled: false }))
+      setProbe(null)
+      toast.success(t('ssoUnlink'))
+    } catch (e) { toast.error((e as Error).message) } finally { setProbing(false) }
+  }
+  // Edit locally on each keystroke, persist on blur/click so a fast typist
+  // does not fire one request per character (last-write-wins races).
+  const editTier = (level: string, patch: Partial<Tier>) =>
+    setSettings((s: any) => ({
+      ...s,
+      tiers: (s.tiers || []).map((x: Tier) => x.level === level ? { ...x, ...patch } : x),
+    }))
+  const saveTier = async (level: string, patch?: Partial<Tier>) => {
+    const all: Tier[] = (settings.tiers || []).map((x: Tier) => patch && x.level === level ? { ...x, ...patch } : { ...x })
+    if (!all.find(x => x.level === level)) return
+    try {
+      const s = await put<any>('/api/admin/settings', { tiers: all })
+      setSettings(s)
+      setTiers((prev: Tier[]) => {
+        const staff = prev.find(x => x.level === 'staff')
+        return staff ? [staff, ...(s.tiers || [])] : (s.tiers || [])
+      })
+      toast.success(t('saveOK'))
+    } catch (e) { toast.error((e as Error).message) }
   }
   const upload = async () => {
     if (!file) { toast.warning(t('required')); return }
@@ -196,6 +232,7 @@ export function Admin() {
 
   const maxFree = stats?.max_free_users || 99
   const ssoConfigured = !!(settings.oauth_issuer && settings.oauth_client_id)
+  const ssoLinked = !!settings.oauth_enabled
   const callback = `${location.origin}/auth/callback`
 
   return (
@@ -311,12 +348,12 @@ export function Admin() {
         <section className="nav-card p-5">
           <div className="mb-1 flex flex-wrap items-center gap-3">
             <h2 className="font-semibold">{t('ssoSettings')}</h2>
-            <span className={ssoConfigured ? 'nav-chip' : 'nav-chip nav-chip-muted'}>{ssoConfigured ? t('ssoReady') : t('ssoMissing')}</span>
+            <span className={ssoLinked ? 'nav-chip' : 'nav-chip nav-chip-muted'}>{ssoLinked ? t('ssoLinked') : t('ssoNotLinked')}</span>
             {bound > 0 && <span className="nav-muted text-xs">{t('boundUsers')}: {bound}</span>}
           </div>
-          <p className="nav-muted mb-5 text-xs">{t('ssoHint')}</p>
-          <Field label={t('oauthIssuer')} hint="https://auth.wimotek.com">
-            <TextInput value={settings.oauth_issuer || ''} placeholder="https://auth.wimotek.com"
+          <p className="nav-muted mb-5 text-xs">{t('ssoHint')} {t('ssoLinkHint')}</p>
+          <Field label={t('oauthIssuer')} hint={t('oauthIssuerHint')}>
+            <TextInput value={settings.oauth_issuer || ''} placeholder="https://auth.example.com"
               onChange={e => setSettings({ ...settings, oauth_issuer: e.target.value })} />
           </Field>
           <Field label={t('oauthClientId')}>
@@ -339,12 +376,14 @@ export function Admin() {
             onChange={v => setSettings({ ...settings, oauth_allow_signup: v })} label={t('oauthAllowSignup')} /></div>
           <div className="flex flex-wrap items-center gap-3">
             <button className="nav-btn nav-btn-primary" onClick={() => saveSSO()}>{t('save')}</button>
-            <button className="nav-btn nav-btn-ghost" disabled={probing} onClick={testSSO}>{probing ? '…' : t('testConn')}</button>
+            {ssoLinked
+              ? <button className="nav-btn nav-btn-ghost" disabled={probing} onClick={unlinkSSO}>{probing ? '…' : t('ssoUnlink')}</button>
+              : <button className="nav-btn nav-btn-ghost" disabled={probing} onClick={linkSSO}>{probing ? '…' : t('ssoLink')}</button>}
             {!ssoConfigured && <span className="nav-muted text-xs">{t('ssoIncomplete')}</span>}
           </div>
           {probe && <div className={`mt-5 rounded-xl border p-4 text-xs ${probe.ok ? 'border-emerald-300/60' : 'border-rose-300/60'}`}>
             <div className="mb-2 flex flex-wrap items-center gap-2 font-semibold">
-              <span className={probe.ok ? 'text-emerald-600' : 'text-rose-600'}>{probe.ok ? t('testOK') : t('testFail')}</span>
+              <span className={probe.ok ? 'text-emerald-600' : 'text-rose-600'}>{probe.ok ? t('ssoLinked') : t('testFail')}</span>
               <span className="nav-muted font-normal">{t('latency')}: {probe.ms}ms</span>
             </div>
             {probe.ok ? <dl className="grid gap-1.5 sm:grid-cols-[190px_1fr]">
@@ -396,6 +435,31 @@ export function Admin() {
         <p className="nav-muted mb-4 text-xs">{t('ssoHint')}</p>
         <button className="nav-btn nav-btn-primary self-start" onClick={saveSettings}>{t('save')}</button>
         <button className="nav-btn nav-btn-ghost ms-2 self-start" onClick={() => setTab('sso')}>{t('sso')} →</button>
+      </section>}
+
+      {tab === 'settings' && <section className="nav-card mt-4 p-5">
+        <h2 className="mb-1 font-semibold">{t('planSettings')}</h2>
+        <p className="nav-muted mb-4 text-xs">{t('planHint')}</p>
+        <div className="overflow-x-auto"><table className="nav-table w-full text-sm">
+          <thead className="nav-muted text-left text-xs"><tr>
+            <th className="py-2">{t('level')}</th><th>{t('planBookmarks')}</th><th>{t('planGroups')}</th>
+            <th>{t('planTokens')}</th><th>{t('planPublic')}</th>
+          </tr></thead>
+          <tbody>{(settings.tiers || []).filter((x: Tier) => x.level !== 'staff').map((tier: Tier) => <tr key={tier.level} className="border-t nav-line">
+            <td className="py-2 font-medium"><span className="nav-chip">{tier.level}</span></td>
+            {(['bookmarks', 'groups', 'tokens'] as const).map(field => <td key={field}>
+              <input type="number" min={0} className="nav-input !w-24 !py-1" aria-label={`${tier.level} ${field}`}
+                value={tier[field]}
+                onChange={e => editTier(tier.level, { [field]: Math.max(0, Number(e.target.value) || 0) })}
+                onBlur={() => saveTier(tier.level)} />
+            </td>)}
+            <td><button role="switch" aria-checked={tier.public_profile}
+              onClick={() => { editTier(tier.level, { public_profile: !tier.public_profile }); saveTier(tier.level, { public_profile: !tier.public_profile }) }}
+              className={tier.public_profile ? 'text-emerald-600' : 'text-rose-600'}>
+              {tier.public_profile ? t('enable') : t('disabled')}
+            </button></td>
+          </tr>)}</tbody>
+        </table></div>
       </section>}
 
       {tab === 'tokens' && <section className="nav-card p-5"><div className="mb-4 flex justify-between"><h2 className="font-semibold">{t('tokens')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('token')}>+ {t('create')}</button></div>

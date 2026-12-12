@@ -198,8 +198,8 @@ func validReturnTo(s string) string {
 func (m *Manager) wimotekOAuth(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
 	s := m.db.Settings()
-	if s.OAuthIssuer == "" || s.OAuthClientID == "" {
-		http.Error(w, "unified SSO is not configured", 503)
+	if !s.OAuthEnabled || s.OAuthIssuer == "" || s.OAuthClientID == "" {
+		http.Error(w, "wimotek/OAuth is not linked", 503)
 		return
 	}
 	if r.URL.Query().Get("code") == "" {

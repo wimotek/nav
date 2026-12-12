@@ -38,6 +38,9 @@ type API struct {
 }
 
 func New(cfg config.Config, db *data.DB, c *cache.Cache, a *auth.Manager, g *geo.Geo, s *sched.Runner) *API {
+	// Hydrate the runtime plan catalogue from a previous save. Validation is
+	// defensive: a corrupt value is ignored and defaults stay in effect.
+	_ = model.SetTiersFromJSON(db.Setting("tiers"))
 	return &API{cfg: cfg, db: db, cache: c, auth: a, geo: g, sched: s}
 }
 
@@ -83,6 +86,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/settings", a.adminGetSettings)
 	mux.HandleFunc("PUT /api/admin/settings", a.adminSetSettings)
 	mux.HandleFunc("POST /api/admin/oauth/test", a.adminOAuthTest)
+	mux.HandleFunc("POST /api/admin/oauth/link", a.adminOAuthLink)
+	mux.HandleFunc("POST /api/admin/oauth/unlink", a.adminOAuthUnlink)
 	mux.HandleFunc("GET /api/admin/oidc/provider", a.adminOIDCProvider)
 	mux.HandleFunc("GET /api/admin/export", a.export)
 	mux.HandleFunc("POST /api/admin/import", a.importData)
@@ -198,7 +203,8 @@ func (a *API) bootstrap(w http.ResponseWriter, r *http.Request) {
 		"templates":   templates(),
 		"locales":     []string{"zh-CN", "en-US", "ja-JP"},
 		"oauth": map[string]any{
-			"configured": s.OAuthIssuer != "" && s.OAuthClientID != "",
+			"configured": s.OAuthEnabled && s.OAuthIssuer != "" && s.OAuthClientID != "",
+			"linked":     s.OAuthEnabled,
 			"issuer":     s.OAuthIssuer, "allow_signup": s.OAuthAllowSignup,
 		},
 	}
@@ -1664,6 +1670,87 @@ func (a *API) adminOAuthTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "ms": took, "info": info})
 }
 
+// adminOAuthLink persists any submitted coordinates, probes the issuer live and
+// only on success flips oauth_enabled so the login button appears. It replaces
+// the old "test connection" action with an explicit link step.
+func (a *API) adminOAuthLink(w http.ResponseWriter, r *http.Request) {
+	u, ok := adminOnly(w, r)
+	if !ok {
+		return
+	}
+	var raw map[string]any
+	_ = decode(r, &raw)
+	if len(raw) > 0 {
+		if err := validateOAuthSettings(raw); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		for k, v := range raw {
+			if !strings.HasPrefix(k, "oauth_") || k == "oauth_enabled" {
+				continue
+			}
+			if k == "oauth_client_secret" {
+				if str, ok := v.(string); !ok || str == "" {
+					continue
+				}
+			}
+			value := ""
+			switch x := v.(type) {
+			case string:
+				value = x
+			case bool:
+				value = "0"
+				if x {
+					value = "1"
+				}
+			default:
+				value = util.JSON(v)
+			}
+			if err := a.db.SetSetting(k, value); err != nil {
+				fail(w, 500, err)
+				return
+			}
+		}
+	}
+	s := a.db.Settings()
+	issuer := strings.TrimSpace(s.OAuthIssuer)
+	if issuer == "" || s.OAuthClientID == "" {
+		fail(w, 400, fmt.Errorf("issuer and client id are required before linking"))
+		return
+	}
+	info, took, err := a.auth.ProbeDiscovery(issuer)
+	if err != nil {
+		// A failed probe must never leave the provider enabled.
+		_ = a.db.SetSetting("oauth_enabled", "0")
+		a.auth.Reload()
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "ms": took, "linked": false})
+		return
+	}
+	if err := a.db.SetSetting("oauth_enabled", "1"); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	a.auth.Reload()
+	_ = a.db.Audit(u.Username, "sso.link", "wimotek/oauth", issuer, util.ClientIP(r))
+	writeJSON(w, 200, map[string]any{"ok": true, "ms": took, "info": info, "linked": true})
+}
+
+// adminOAuthUnlink disables the SSO login method but keeps the stored config so
+// an admin can re-link without retyping the coordinates.
+func (a *API) adminOAuthUnlink(w http.ResponseWriter, r *http.Request) {
+	u, ok := adminOnly(w, r)
+	if !ok {
+		return
+	}
+	if err := a.db.SetSetting("oauth_enabled", "0"); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	a.auth.Reload()
+	_ = a.db.Audit(u.Username, "sso.unlink.provider", "wimotek/oauth", "", util.ClientIP(r))
+	writeJSON(w, 200, map[string]bool{"ok": true, "linked": false})
+}
+
 // adminOIDCProvider reports the built-in OIDC provider surface. This app can act
 // as an identity provider for agents and external systems, so the console needs
 // the real endpoint list rather than a paragraph of documentation.
@@ -1755,7 +1842,9 @@ func (a *API) adminSetSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
+	old := a.db.Settings()
 	oauthChanged := false
+	oauthConfigChanged := false
 	for k, v := range raw {
 		if strings.HasPrefix(k, "oauth_") {
 			oauthChanged = true
@@ -1766,27 +1855,62 @@ func (a *API) adminSetSettings(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
+		// Plan catalogue is a JSON array, not a scalar setting. Validate before
+		// touching storage so a malformed payload cannot wipe the quotas.
+		if k == "tiers" {
+			b, err := json.Marshal(v)
+			if err != nil {
+				fail(w, 400, fmt.Errorf("invalid tiers payload"))
+				return
+			}
+			var list []model.Tier
+			if err := json.Unmarshal(b, &list); err != nil || model.ValidateTiers(list) != nil {
+				fail(w, 400, fmt.Errorf("tiers must include free/pro/enterprise with non-negative quotas"))
+				return
+			}
+			if err := a.db.SetSetting("tiers", string(b)); err != nil {
+				fail(w, 500, err)
+				return
+			}
+			_ = model.SetTiers(list)
+			continue
+		}
+		value := ""
+		switch x := v.(type) {
+		case string:
+			value = x
+		case bool:
+			value = "0"
+			if x {
+				value = "1"
+			}
+		default:
+			value = util.JSON(v)
+		}
+		// Editing the coordinates invalidates an existing link: the probe was
+		// performed against the previous issuer/credentials.
+		switch k {
+		case "oauth_issuer":
+			oauthConfigChanged = oauthConfigChanged || value != old.OAuthIssuer
+		case "oauth_client_id":
+			oauthConfigChanged = oauthConfigChanged || value != old.OAuthClientID
+		case "oauth_client_secret":
+			oauthConfigChanged = oauthConfigChanged || value != old.OAuthClientSecret
+		case "oauth_redirect_uri":
+			oauthConfigChanged = oauthConfigChanged || value != old.OAuthRedirectURI
+		}
 		switch k {
 		case "site_name", "issuer", "allow_register", "default_public", "turnstile_site_key",
 			"turnstile_secret", "masked_ip", "social_providers", "oauth_issuer", "oauth_client_id",
 			"oauth_client_secret", "oauth_redirect_uri", "oauth_allow_signup":
-			value := ""
-			switch x := v.(type) {
-			case string:
-				value = x
-			case bool:
-				value = "0"
-				if x {
-					value = "1"
-				}
-			default:
-				value = util.JSON(v)
-			}
 			if err := a.db.SetSetting(k, value); err != nil {
 				fail(w, 500, err)
 				return
 			}
 		}
+	}
+	if oauthConfigChanged {
+		_ = a.db.SetSetting("oauth_enabled", "0")
 	}
 	if oauthChanged {
 		a.auth.Reload()

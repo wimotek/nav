@@ -471,7 +471,9 @@ func (m *Manager) Reload() { m.reloadSocial() }
 
 func (m *Manager) reloadSocial() {
 	m.social = map[string]SocialProvider{}
-	if s := m.db.Settings(); s.OAuthIssuer != "" && s.OAuthClientID != "" {
+	// Only expose the wimotek/OAuth button after an admin has linked the
+	// provider successfully. Storing coordinates alone is not enough.
+	if s := m.db.Settings(); s.OAuthEnabled && s.OAuthIssuer != "" && s.OAuthClientID != "" {
 		m.social[wimotekProviderName] = &wimotekProvider{m: m, settings: s}
 	}
 	var list []socialConfig
@@ -505,7 +507,7 @@ func (m *Manager) SocialProviders() []map[string]string {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		label := "Unified SSO"
+		label := "wimotek/OAuth"
 		if name != wimotekProviderName {
 			label = name
 		}
