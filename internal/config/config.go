@@ -21,7 +21,6 @@ type Config struct {
 	RedisPassword   string
 	RedisDB         int
 	LogLevel        string
-	Sim             bool
 	TurnstileSecret string
 	MaxFreeUsers    int
 	BackupKeep      int
@@ -94,7 +93,6 @@ func Load() Config {
 		RedisPassword:     get("NAV_REDIS_PASSWORD", ""),
 		RedisDB:           getInt("NAV_REDIS_DB", 0),
 		LogLevel:          get("NAV_LOG_LEVEL", "info"),
-		Sim:               getBool("NAV_SIM", false),
 		TurnstileSecret:   get("NAV_TURNSTILE_SECRET", ""),
 		MaxFreeUsers:      getInt("NAV_MAX_FREE_USERS", 99),
 		BackupKeep:        getInt("NAV_BACKUP_KEEP", 14),

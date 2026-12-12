@@ -28,7 +28,6 @@ import (
 	"nav/internal/geo"
 	"nav/internal/sched"
 	"nav/internal/setup"
-	"nav/internal/sim"
 	"nav/internal/util"
 )
 
@@ -50,7 +49,6 @@ func New(cfg config.Config, db *data.DB, c *cache.Cache, am *auth.Manager, g *ge
 	a := api.New(cfg, db, c, am, g, s)
 	a.Register(mux)
 	a.RegisterJobs()
-	sim.Register(mux, sim.Deps{DB: db, Auth: am, Cfg: cfg})
 
 	mux.HandleFunc("GET /icon/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := 0
@@ -96,8 +94,8 @@ func New(cfg config.Config, db *data.DB, c *cache.Cache, am *auth.Manager, g *ge
 	}
 	fileServer := http.FileServer(http.FS(dist))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/oauth/") || strings.HasPrefix(r.URL.Path, "/__sim/") {
-			// Unknown API/debug paths must not fall through to the SPA shell.
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/oauth/") {
+			// Unknown API paths must not fall through to the SPA shell.
 			http.NotFound(w, r)
 			return
 		}
@@ -135,11 +133,7 @@ func securityHeaders(next http.Handler, cfg config.Config) http.Handler {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		// Embedded previews need framing in the simulation build; production
-		// keeps clickjacking protection intact.
-		if !(simBuild && cfg.Sim) {
-			w.Header().Set("X-Frame-Options", "DENY")
-		}
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
 		next.ServeHTTP(w, r)
 	})
@@ -162,7 +156,6 @@ func (s *Server) Run() error {
 			_ = http.ListenAndServe(s.cfg.HTTPAddr, mux)
 		}()
 	}
-	simHTTP(s.cfg, s.h)
 	cert, key, err := s.tlsFiles()
 	if err != nil {
 		return err

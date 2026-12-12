@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# 生产环境 Dockerfile：仅构建纯净生产镜像，无任何 sim 模拟路由或调试端点
+# 生产环境 Dockerfile：单一静态二进制，无调试/模拟端点
 
 FROM node:22-alpine AS frontend
 WORKDIR /web

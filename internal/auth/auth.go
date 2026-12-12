@@ -100,10 +100,8 @@ func CheckPassword(hash, p string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(p)) == nil
 }
 
-// secureCookie keeps production sessions HTTPS-only. The simulation preview
-// is served over plain HTTP, so its cookies must not carry the Secure flag.
-// This is gated by NAV_SIM=1 and has no effect on a production deployment.
-func (m *Manager) secureCookie() bool { return !m.cfg.Sim }
+// secureCookie keeps sessions HTTPS-only. Production is always served over TLS.
+func (m *Manager) secureCookie() bool { return true }
 
 func (m *Manager) Login(w http.ResponseWriter, r *http.Request, u model.User) error {
 	sid := util.RandomB64(32)

@@ -12,25 +12,13 @@ make build                 # 先构建前端，再编译后端
 
 首次访问 `https://localhost:8443` 会进入安装向导（SQLite 可一键完成；选 MySQL 需填 DSN 并重启容器以切换后端）。没有挂载证书时自动生成自签证书到 `/data/certs`。
 
-Docker 运行：
+Docker 运行（默认 SQLite，数据持久化到 volume，certs 目录只读挂载）：
 
 ```bash
-# 生产环境（默认 SQLite，数据持久化到 volume，certs 目录只读挂载）
 docker compose up -d --build
-
-# 模拟/调试环境（包含一键登录/种子数据/源码打包下载，端口 8444/8080）
-docker compose -f docker-compose.sim.yml up -d --build
 ```
 
-本地模拟环境（明文预览，无需处理自签证书）：
-
-```bash
-make run-sim   # 同时监听 https://localhost:8443 与 http://localhost:8080
-```
-
-打开 `http://localhost:8080/__sim/` 进入调试控制台：一键登录（管理员 / 演示用户）、注入示例数据、切换拖放布局、打包下载源码，以及首页/后台/公开收藏夹等快捷入口。明文端口由 `NAV_SIM_HTTP_ADDR` 控制，仅在 `-tags sim` 且 `NAV_SIM=1` 时生效；该构建同时放宽 `X-Frame-Options` 并允许非 Secure 会话 Cookie，方便嵌入预览面板。
-
-其他调试入口：`/__sim/login?user=admin`、`POST /__sim/seed`、`GET /__sim/download`、`GET /__sim/info`。**生产二进制不含这些路由，也不会编译明文监听代码**（条件编译 + 环境变量双重开关）。
+本仓库仅包含生产环境，不含任何模拟/调试构建，也不提供一键登录、种子注入或源码打包下载等调试端点。如需本地调试，请在仓库外自行维护独立副本，不要把调试能力引入生产镜像。
 
 ## 核心能力
 
@@ -39,6 +27,9 @@ make run-sim   # 同时监听 https://localhost:8443 与 http://localhost:8080
 - 导航：站点公共导航（管理员/AI 管理）与个人收藏物理分离；六种模板 + 第七种 `canvas` 拖放布局（12 列网格、拖拽移动、右下角缩放、自动避让、持久化，`/:username` 只读展示）；`/:username` 公开收藏夹，未登录只看到 `is_public=1`。首页为分类侧栏 + 卡片网格（分类计数、分组折叠、单组渐进加载 32 条、移动端侧栏转横向 chips），支持上千条收藏仍可流畅浏览。
 - 首页范围：未登录只显示公开站点导航；登录后默认显示个人收藏，可一键切换到公共导航。搜索始终优先「我的收藏」，下方按个人偏好选择是否附带「公共导航」结果；默认范围与附带开关由每个账号自己保存。
 - 收藏：无级分组、一条收藏可属于多个分组、公开性可单独设置。
+- **关联书签（软链接）**：`POST /api/bookmarks/{id}/save` 创建指向源书签的实时软链接（`source_id`），而非复制副本——源标题、URL、图标与健康状态变更会实时继承；`/go/{id}` 解析到源条目并在其上计点击。删除源书签时，所有指向它的链接会自动物化为独立条目，不会变成死链。卡片显示关联徽标，可一键解绑（copy-on-write，解绑后成为独立书签）。
+- **分组合并（挂载）**：分组可通过 `source_group_id` 合并另一分组的内容，把源分组的**公开条目**（严格 `is_public=1`）投影进来，并递归投影子孙分组为虚拟分组；站点分组与个人分组均可挂载（站点分组需管理员）。支持叠加模式：在合并分组内添加自己的收藏，按规范 URL / canonical_id 去重，本地条目覆盖投影条目。带环检测，防止分组互为来源形成死循环。可用别名重命名挂载入口，取消挂载（detach）时保留已继承的名称与图标。
+
 - 统计：点击来源地区（GeoIP + CF-IPCountry 回退）、来源站点、热门链接、按天趋势，IP 可脱敏。
 - 链接探测：浏览器头 GET（只读响应头）、405/501 回退 HEAD、同域 Cookie 重定向链、CDN 5xx 单次重试、忽略证书、局域网开关、元数据与图标自动抓取（失败生成 SVG）。
 - 审计与滚动存储、计划任务、备份轮转：SQLite 用 `VACUUM INTO`，MySQL 用 `mysqldump --single-transaction` 真备份（密码不进命令行）。
@@ -64,7 +55,6 @@ make run-sim   # 同时监听 https://localhost:8443 与 http://localhost:8080
 | `NAV_AUDIT_RETENTION_DAYS` / `NAV_CLICK_RETENTION_DAYS` | `365` / `180` | 滚动保留天数 |
 | `NAV_BACKUP_KEEP` | `14` | 备份保留份数 |
 | `NAV_MYSQLDUMP_PATH` | 自动探测 | `mysqldump` 或 `mariadb-dump` 路径 |
-| `NAV_SIM` | `false` | 仅调试镜像应开启 |
 
 ### wimotek 统一身份认证
 
@@ -87,7 +77,7 @@ make run-sim   # 同时监听 https://localhost:8443 与 http://localhost:8080
 
 - 首页不再放模板切换条，7 种模板（grid / cards / compact / magazine / terminal / focus / canvas）统一在「个人偏好」里选，选定后首页立即生效。
 - 每张卡片底部是常驻工具条：登录访客在公共导航上看到「★ 收藏到我的收藏夹 / 复制链接 / 分享」，自己的收藏则是「复制 / 分享 / 编辑 / 删除」。触屏设备没有 hover，工具条同样常驻，点击区域放大到 30px。
-- 点星标调用 `POST /api/bookmarks/{id}/save`：按规范化 URL 去重（scheme/host 大小写、结尾斜杠都不算新条目），已收藏的卡片显示实心星并禁用。目标分组规则是「同名分组 → 账号唯一的顶级分组 → 新建『收藏夹』」，保证点完能立刻在自己的收藏里找到。
+- 点星标调用 `POST /api/bookmarks/{id}/save`：创建指向源书签的**实时软链接**（按规范化 URL 去重，scheme/host 大小写、结尾斜杠都不算新条目），已收藏的卡片显示实心星并禁用。目标分组规则是「同名分组 → 账号唯一的顶级分组 → 新建『收藏夹』」，保证点完能立刻在自己的收藏里找到。对该链接的编辑会触发 copy-on-write（解绑为独立书签），删除源书签时链接自动物化，不会失效。
 
 可选：把 MaxMind `GeoLite2-City.mmdb` 放到 `/data` 启用城市级统计。
 
@@ -111,9 +101,11 @@ go run ./cmd/navimport -file seed/nav3-public.json -data /data -reset
 - `PUT /api/me` — `template` / `locale` / `theme` / `default_scope` / `search_include_site`
 - `GET /api/u/{username}` — 公开收藏夹
 - `POST /api/bookmarks`、`PUT|DELETE /api/bookmarks/{id}`
-- `POST /api/bookmarks/{id}/save` — 登录后把公共导航里的条目一键复制到自己的收藏夹（按规范化 URL 幂等，可带 `{"group":"收藏夹"}`）
+- `POST /api/bookmarks/{id}/save` — 登录后把公共导航里的条目一键收藏（创建实时软链接，按规范化 URL 幂等，可带 `{"group":"收藏夹"}` 或 `{"group_ids":[…]}`）
 - `POST /api/bookmarks/{id}/check|/refresh`
-- `GET /go/{id}` — 记录点击后跳转
+- `GET /go/{id}` — 解析软链接到源条目，记录点击后跳转
+- `POST /api/groups/{id}/mount` — 把分组合并到指定范围（公开/自己的分组，站点分组需管理员），可带 `target_scope` / `parent_id` / `name` 别名；只投影 `is_public=1` 的条目
+- `POST /api/groups/{id}/detach` — 取消挂载，保留继承来的名称与图标
 - `GET|PUT /api/layout` — 拖放布局读写（`scope=site|mine`）
 - `GET /api/stats`、`GET /api/audit`、`GET /api/tasks`
 - `POST /api/tasks/run`、`GET|PUT /api/admin/settings`
