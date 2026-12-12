@@ -149,8 +149,8 @@ func (h *Handler) finish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	if strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Email) == "" || len(req.Password) < 10 {
-		writeJSON(w, 400, map[string]any{"error": "username, email and password (min 10 chars) are required"})
+	if strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Email) == "" || len(req.Password) < 8 {
+		writeJSON(w, 400, map[string]any{"error": "username, email and password (min 8 chars) are required"})
 		return
 	}
 	if req.DBMode == "" {

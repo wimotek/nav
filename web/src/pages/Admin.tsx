@@ -5,10 +5,11 @@ import { Dialog } from '../components/Dialog'
 import { Field, Switch, TextInput } from '../components/Field'
 import { useToast } from '../components/Toast'
 
-type Tab = 'users' | 'groups' | 'analytics' | 'audit' | 'tasks' | 'sso' | 'settings' | 'tokens' | 'io'
-// Order matters: users first (daily work), sso next to settings (identity is a
-// site-level concern), import/export last (rare maintenance).
-const TABS: Tab[] = ['users', 'groups', 'analytics', 'audit', 'tasks', 'sso', 'settings', 'tokens', 'io']
+type Tab = 'users' | 'groups' | 'public' | 'analytics' | 'audit' | 'tasks' | 'sso' | 'settings' | 'tokens' | 'io'
+// Order matters: users first (daily work), public nav next (staff-managed
+// content), sso next to settings (identity is a site-level concern),
+// import/export last (rare maintenance).
+const TABS: Tab[] = ['users', 'groups', 'public', 'analytics', 'audit', 'tasks', 'sso', 'settings', 'tokens', 'io']
 
 type Tier = { level: string; bookmarks: number; groups: number; tokens: number; public_profile: boolean }
 type Usage = { bookmarks: number; groups: number; tokens: number }
@@ -26,6 +27,8 @@ export function Admin() {
   const [meID, setMeID] = useState(0)
   const [groups, setGroups] = useState<Group[]>([])
   const [allUserGroups, setAllUserGroups] = useState<Group[]>([])
+  const [pubBookmarks, setPubBookmarks] = useState<any[]>([])
+  const [pubGroup, setPubGroup] = useState<number>(0)
   const [settings, setSettings] = useState<any>({})
   const [stats, setStats] = useState<any>(null)
   const [audit, setAudit] = useState<any[]>([])
@@ -54,6 +57,11 @@ export function Admin() {
       const g = await api<any>('/api/groups')
       setGroups([...(g.site_groups || []), ...(g.groups || [])])
       setAllUserGroups(g.all_user_groups || g.groups || [])
+      // Public-nav management view: the full site scope (user_id=0) incl.
+      // non-public entries. Only admins reach this tab, and the backend
+      // enforces admin on ?owner=.
+      const pb = await api<any>('/api/bookmarks?owner=0').catch(() => ({ bookmarks: [] }))
+      setPubBookmarks(pb.bookmarks || [])
     } catch (e) { toast.error((e as Error).message) }
   }
   const loadProvider = async () => {
@@ -95,10 +103,16 @@ export function Admin() {
     } else if (kind === 'mount') {
       const firstPersonal = allUserGroups.find(g => !g.source_group_id) || allUserGroups[0]
       setForm({ source_group_id: firstPersonal?.id || 0, parent_id: 0, name: '' })
+    } else if (kind === 'pubbookmark') {
+      // Public-nav (user_id=0) bookmark editor. Group options are the site
+      // groups; empty group_ids means "root".
+      setForm(row
+        ? { url: row.url, title: row.title, description: row.description || '', icon_url: row.icon_url || '', group_ids: row.group_ids || [], is_public: !!row.is_public }
+        : { url: '', title: '', description: '', icon_url: '', group_ids: [], is_public: true })
     } else if (kind === 'client') {
       setForm({ id: '', name: '', redirect_uris: JSON.stringify([`${location.origin}/auth/callback`]), grant_types: 'authorization_code,refresh_token' })
     } else {
-      setForm({ name: 'agent', scopes: 'read,write' })
+      setForm({ name: 'agent', scopes: ['read', 'write'] })
     }
   }
 
@@ -126,8 +140,23 @@ export function Admin() {
           name: String(form.name || '').trim(),
         })
         res.existed ? toast.info(t('mountExists')) : toast.success(t('mountOK'))
+      } else if (dialog === 'pubbookmark') {
+        const body: any = {
+          url: String(form.url || '').trim(),
+          title: String(form.title || '').trim(),
+          description: String(form.description || ''),
+          icon_url: String(form.icon_url || ''),
+          group_ids: form.group_ids || [],
+          is_public: !!form.is_public,
+          user_id: 0,
+        }
+        editing
+          ? await put(`/api/bookmarks/${editing.id}`, body)
+          : await post('/api/bookmarks', body)
+        toast.success(editing ? t('saveOK') : t('createOK'))
       } else if (dialog === 'token') {
-        const res = await post<{ token: string }>('/api/tokens', form)
+        const scopes = Array.isArray(form.scopes) ? form.scopes.join(',') : (form.scopes || 'read,write')
+        const res = await post<{ token: string }>('/api/tokens', { name: form.name, scopes })
         toast.success(`${t('createOK')} · ${res.token.slice(0, 12)}…`)
         navigator.clipboard?.writeText(res.token).then(() => toast.info(t('copied'))).catch(() => {})
       } else if (dialog === 'client') {
@@ -240,7 +269,7 @@ export function Admin() {
       <h1 className="nav-hero-title mb-6 text-3xl font-bold">{t('admin')}</h1>
       <nav className="nav-tabs mb-6" aria-label={t('admin')}>
         {TABS.map(x => <button key={x} onClick={() => setTab(x)} data-active={tab === x}
-          aria-current={tab === x ? 'page' : undefined}>{t(x === 'io' ? 'importExport' : x)}</button>)}
+          aria-current={tab === x ? 'page' : undefined}>{t(x === 'io' ? 'importExport' : x === 'public' ? 'publicNavManage' : x)}</button>)}
       </nav>
 
       {tab === 'users' && <section className="nav-card p-5">
@@ -314,6 +343,61 @@ export function Admin() {
               </button>
             </li>)}</ul>
         </>}
+      </section>}
+
+      {tab === 'public' && <section className="nav-card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-semibold">{t('publicNavManage')}</h2>
+            <p className="nav-muted mt-1 text-xs">{t('publicNavHint')}</p>
+          </div>
+          <button className="nav-btn nav-btn-primary" onClick={() => openDialog('pubbookmark')}>+ {t('publicNavAdd')}</button>
+        </div>
+        <div className="mb-3 flex flex-wrap items-center gap-3 text-xs">
+          <span className="nav-muted">{t('groupFilter')}:</span>
+          <select className="nav-select !w-auto !py-1 !text-xs" value={pubGroup} onChange={e => setPubGroup(Number(e.target.value) || 0)}>
+            <option value={0}>{t('allGroups')}</option>
+            {groups.filter(g => !g.user_id).map(g => (
+              <option key={g.id} value={g.id}>{g.parent_id ? `⤷ ${g.name}` : g.name}</option>
+            ))}
+          </select>
+          <span className="nav-muted">{pubBookmarks.length} {t('statsLinks')} · {t('publicScopeNote')}</span>
+        </div>
+        {pubBookmarks.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> :
+          <div className="max-h-[58vh] overflow-auto"><table className="w-full text-sm">
+            <thead className="nav-muted sticky top-0 bg-white text-left text-xs dark:bg-[var(--nav-card)]"><tr>
+              <th className="py-2 font-medium">{t('title')}</th><th>{t('url')}</th><th>{t('groups')}</th>
+              <th>{t('visibility')}</th><th />
+            </tr></thead>
+            <tbody>{pubBookmarks
+              .filter((b: any) => pubGroup === 0 || (b.group_ids || []).includes(pubGroup))
+              .map((b: any) => <tr key={b.id} className="border-t nav-line align-top">
+                <td className="max-w-[240px] py-2 pr-3">
+                  <div className="flex items-center gap-2">
+                    <img src={b.icon ? `/icon/${b.id}` : `/icon-fallback.svg`} alt="" className="h-4 w-4 shrink-0 rounded" />
+                    <span className="truncate font-medium" title={b.title}>{b.title || b.url}</span>
+                    {b.linked && <span className="nav-chip shrink-0 !text-[10px]">{t('linkedBadge')}</span>}
+                  </div>
+                  {b.description && <p className="nav-muted mt-1 line-clamp-2 text-xs">{b.description}</p>}
+                </td>
+                <td className="nav-muted max-w-[220px] truncate pr-3 text-xs" title={b.url}>{b.url}</td>
+                <td className="nav-muted pr-3 text-xs">{(b.group_ids || []).map((gid: number) => {
+                  const g = groups.find(x => x.id === gid)
+                  return <span key={gid} className="mr-1 inline-block rounded bg-black/5 px-1.5 py-0.5 text-[11px] dark:bg-white/10">{g?.name || `#${gid}`}</span>
+                })}</td>
+                <td>
+                  <button role="switch" aria-checked={!!b.is_public}
+                    onClick={async () => { try { await put(`/api/bookmarks/${b.id}`, { is_public: !b.is_public }); load() } catch (e) { toast.error((e as Error).message) } }}
+                    className={b.is_public ? 'text-emerald-600' : 'text-rose-600'}>
+                    {b.is_public ? t('enable') : t('disabled')}
+                  </button>
+                </td>
+                <td className="whitespace-nowrap text-end text-xs">
+                  <button onClick={() => openDialog('pubbookmark', b)}>{t('edit')}</button>
+                  <button onClick={() => remove(`/api/bookmarks/${b.id}`)} className="ms-3 text-rose-500">{t('remove')}</button>
+                </td>
+              </tr>)}</tbody>
+          </table></div>}
       </section>}
 
       {tab === 'analytics' && <section className="grid gap-4 md:grid-cols-3">
@@ -432,9 +516,19 @@ export function Admin() {
         </div>
         <Field label="Turnstile site key"><TextInput value={settings.turnstile_site_key || ''} onChange={e => setSettings({ ...settings, turnstile_site_key: e.target.value })} /></Field>
         <Field label="Turnstile secret"><TextInput type="password" value={settings.turnstile_secret || ''} onChange={e => setSettings({ ...settings, turnstile_secret: e.target.value })} /></Field>
-        <p className="nav-muted mb-4 text-xs">{t('ssoHint')}</p>
-        <button className="nav-btn nav-btn-primary self-start" onClick={saveSettings}>{t('save')}</button>
-        <button className="nav-btn nav-btn-ghost ms-2 self-start" onClick={() => setTab('sso')}>{t('sso')} →</button>
+        <div className="mt-6">
+          <button className="nav-btn nav-btn-primary" onClick={saveSettings}>{t('save')}</button>
+        </div>
+
+        <div className="mt-6 rounded-xl border border-dashed p-4 nav-line">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold">{t('sso')}</h3>
+              <p className="nav-muted mt-1 text-xs">{t('ssoHint')}</p>
+            </div>
+            <button className="nav-btn nav-btn-ghost shrink-0" onClick={() => setTab('sso')}>{t('sso')} →</button>
+          </div>
+        </div>
       </section>}
 
       {tab === 'settings' && <section className="nav-card mt-4 p-5">
@@ -462,9 +556,17 @@ export function Admin() {
         </table></div>
       </section>}
 
-      {tab === 'tokens' && <section className="nav-card p-5"><div className="mb-4 flex justify-between"><h2 className="font-semibold">{t('tokens')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('token')}>+ {t('create')}</button></div>
+      {tab === 'tokens' && <section className="nav-card p-5"><div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">{t('tokens')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('token')}>+ {t('create')}</button></div>
         {tokens.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> :
-          <ul className="divide-y nav-line">{tokens.map(x => <li key={x.id} className="flex items-center gap-3 py-2 text-sm"><span className="flex-1">{x.name}</span><code className="nav-muted text-xs">{x.scopes}</code><button onClick={() => remove(`/api/tokens/${x.id}`)} className="text-xs text-rose-500">{t('remove')}</button></li>)}</ul>}
+          <ul className="divide-y nav-line">{tokens.map(x => <li key={x.id} className="flex flex-wrap items-center gap-3 py-2 text-sm"><span className="flex-1">{x.name}</span><code className="nav-muted text-xs">{x.scopes}</code><span className="nav-muted text-xs">{x.created_at ? new Date(x.created_at * 1000).toLocaleDateString() : ''}</span><button onClick={() => remove(`/api/tokens/${x.id}`)} className="text-xs text-rose-500">{t('remove')}</button></li>)}</ul>}
+        <div className="mt-6 rounded-xl border border-dashed p-4 nav-line">
+          <h3 className="text-sm font-semibold">{t('mcpTitle')}</h3>
+          <p className="nav-muted mt-1 text-xs">{t('mcpHint')}</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={() => copy(`${location.origin}/api/mcp/webhook`)}>{t('copyLink')}</button>
+            <button className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={async () => { try { const p = await api<any>('/api/ai/prompt'); await navigator.clipboard.writeText(p.system_prompt || JSON.stringify(p)); toast.info(t('copied')) } catch (e) { toast.error((e as Error).message) } }}>{t('copy')} AI Prompt</button>
+          </div>
+        </div>
       </section>}
 
       {tab === 'io' && <section className="nav-card p-5"><h2 className="mb-4 font-semibold">{t('importExport')}</h2>
@@ -480,7 +582,7 @@ export function Admin() {
       </section>}
 
       <Dialog open={!!dialog} onClose={() => setDialog(null)}
-        title={dialog === 'mount' ? t('mountTitlePublic') : `${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
+        title={dialog === 'mount' ? t('mountTitlePublic') : dialog === 'pubbookmark' ? (editing ? t('publicNavEdit') : t('publicNavAdd')) : `${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
         footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setDialog(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={submit}>{t('save')}</button></>}>
         {dialog === 'user' && <>
           <Field label={t('username')}><TextInput value={editing ? editing.username : (form.username || '')} onChange={e => setForm({ ...form, username: e.target.value })} disabled={!!editing} /></Field>
@@ -526,6 +628,25 @@ export function Admin() {
           </Field>
           <Field label="Owner (0 = public)"><TextInput type="number" value={form.user_id || 0} onChange={e => setForm({ ...form, user_id: Number(e.target.value), parent_id: 0 })} /></Field>
         </>}
+        {dialog === 'pubbookmark' && <>
+          <Field label={t('url')} hint="https://…"><TextInput value={form.url || ''} placeholder="https://example.com" onChange={e => setForm({ ...form, url: e.target.value })} disabled={!!editing && !!editing.linked} /></Field>
+          <Field label={t('title')}><TextInput value={form.title || ''} onChange={e => setForm({ ...form, title: e.target.value })} /></Field>
+          <Field label={t('description')}><TextInput value={form.description || ''} onChange={e => setForm({ ...form, description: e.target.value })} /></Field>
+          <Field label="Icon URL" hint="留空自动抓取站点图标"><TextInput value={form.icon_url || ''} onChange={e => setForm({ ...form, icon_url: e.target.value })} /></Field>
+          <Field label={t('groups')}>
+            <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border p-2 nav-line">
+              {groups.filter(g => !g.user_id).length === 0 && <p className="nav-muted text-xs">{t('adminEmpty')}</p>}
+              {groups.filter(g => !g.user_id).map(g => (
+                <label key={g.id} className="flex cursor-pointer items-center gap-2 text-xs">
+                  <input type="checkbox" checked={(form.group_ids || []).includes(g.id)}
+                    onChange={e => setForm({ ...form, group_ids: e.target.checked ? [...(form.group_ids || []), g.id] : (form.group_ids || []).filter((x: number) => x !== g.id) })} />
+                  <span>{g.parent_id ? `⤷ ` : ''}{g.name}</span>
+                </label>
+              ))}
+            </div>
+          </Field>
+          <Switch checked={!!form.is_public} onChange={v => setForm({ ...form, is_public: v })} label={t('visibility')} />
+        </>}
         {dialog === 'mount' && <>
           <p className="nav-muted mb-4 text-xs leading-relaxed">{t('mountHintPublic')}</p>
           <Field label={t('selectPersonalGroup')}>
@@ -549,7 +670,20 @@ export function Admin() {
             <TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} />
           </Field>
         </>}
-        {dialog === 'token' && <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>}
+        {dialog === 'token' && <>
+          <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>
+          <Field label={t('tokenScope')} hint={t('tokenScopeHint')}>
+            <div className="flex flex-wrap gap-4 text-xs">
+              {['read', 'write'].map(s => (
+                <label key={s} className="flex cursor-pointer items-center gap-1.5">
+                  <input type="checkbox" checked={(form.scopes || []).includes(s)}
+                    onChange={e => setForm({ ...form, scopes: e.target.checked ? [...(form.scopes || []), s] : (form.scopes || []).filter((x: string) => x !== s) })} />
+                  {s}
+                </label>
+              ))}
+            </div>
+          </Field>
+        </>}
         {dialog === 'client' && <>
           <Field label={t('clientId')}><TextInput value={form.id || ''} placeholder="agent-local" onChange={e => setForm({ ...form, id: e.target.value })} /></Field>
           <Field label={t('clientName')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>

@@ -760,17 +760,51 @@ func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
 func (a *API) listBookmarks(w http.ResponseWriter, r *http.Request) {
 	// Mirrors the TS endpoint: anonymous gets the public site projection, a
 	// signed-in caller gets site + their own (with mounts resolved).
+	//
+	// Admins can pin the projection to a single owner via ?owner=N (owner=0 is
+	// the site/public scope). This is what the admin console's public-nav
+	// management view uses: it needs the site bookmarks as a flat, complete
+	// list (incl. non-public entries), which the merged personal projection
+	// does not give.
 	var userID int64
+	isAdmin := false
 	if u, ok := auth.UserFrom(r); ok {
 		userID = u.ID
-		_ = u
+		isAdmin = u.IsAdmin()
 	}
-	proj, err := a.db.ScopeProjection(userID, false)
-	if err != nil {
-		fail(w, 500, err)
-		return
+	ownerParam := r.URL.Query().Get("owner")
+	switch {
+	case isAdmin && ownerParam == "0":
+		proj, err := a.db.ScopeProjection(0, false)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"bookmarks": proj.Bookmarks, "owner": int64(0)})
+	case isAdmin && ownerParam != "" && ownerParam != "0":
+		oid, err := strconv.ParseInt(ownerParam, 10, 64)
+		if err != nil || oid <= 0 || oid == userID {
+			fail(w, 400, fmt.Errorf("invalid owner"))
+			return
+		}
+		proj, err := a.db.UserScopeProjection(oid, true)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"bookmarks": proj.Bookmarks, "owner": oid})
+	default:
+		// Preserve the original behaviour exactly: the merged personal list
+		// always shows the site scope public-only, so an admin's everyday
+		// browsing never surfaces non-public site entries. (Owner-pinned views
+		// above are the explicit way to see a full scope.)
+		proj, err := a.db.ScopeProjection(userID, false)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"bookmarks": proj.Bookmarks})
 	}
-	writeJSON(w, 200, map[string]any{"bookmarks": proj.Bookmarks})
 }
 
 func (a *API) createBookmark(w http.ResponseWriter, r *http.Request) {

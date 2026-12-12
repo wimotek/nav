@@ -49,7 +49,7 @@ export function Setup({ onDone }: { onDone: () => void }) {
     const e: Record<string, string> = {}
     if (!form.username.trim()) e.username = t('required')
     if (!form.email.trim()) e.email = t('required')
-    if (form.password.length < 10) e.password = '至少 10 位 / min 10 characters'
+    if (form.password.length < 8) e.password = '至少 8 位 / min 8 characters'
     setErrors(e)
     if (Object.keys(e).length) return
     setBusy(true)
@@ -124,7 +124,7 @@ export function Setup({ onDone }: { onDone: () => void }) {
           <h2 className="mb-4 text-lg font-semibold">{t('setupAdmin')}</h2>
           <Field label={t('username')} error={errors.username}><TextInput value={form.username} onChange={e => set('username', e.target.value)} autoComplete="username" /></Field>
           <Field label={t('email')} error={errors.email}><TextInput type="email" value={form.email} onChange={e => set('email', e.target.value)} autoComplete="email" /></Field>
-          <Field label={t('password')} error={errors.password} hint="至少 10 位"><TextInput type="password" value={form.password} onChange={e => set('password', e.target.value)} autoComplete="new-password" /></Field>
+          <Field label={t('password')} error={errors.password} hint="至少 8 位"><TextInput type="password" value={form.password} onChange={e => set('password', e.target.value)} autoComplete="new-password" /></Field>
           <Field label={t('language')}>
             <select value={form.locale} onChange={e => set('locale', e.target.value)} className="nav-select">
               <option value="zh-CN">简体中文</option><option value="en-US">English</option><option value="ja-JP">日本語</option>

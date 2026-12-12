@@ -78,6 +78,11 @@ const zh: Dict = {
   unmountOK: '已取消挂载', parentGroup: '上级分组', sourceGroup: '挂载源分组（可选）',
   noSourceGroup: '不挂载（普通自建分组）', selectPersonalGroup: '选择要挂载的个人分组',
   publicOnlySync: '仅同步公开', overlayAdd: '叠加添加',
+  publicNavManage: '公共导航管理', publicNavHint: '管理 user_id=0 的公共导航：新增 / 编辑 / 删除书签与分组、设置公开性。这里的改动对匿名用户立即可见。',
+  publicNavBookmarks: '公共书签', publicNavAdd: '新增公共收藏', publicNavEdit: '编辑公共收藏',
+  groupFilter: '按分组筛选', allGroups: '全部分组', publicScopeNote: '归属：公共导航（user_id=0）',
+  tokenScope: '权限范围', tokenScopeHint: '注意：scope 目前仅做记录，服务端尚未强制校验——令牌拥有所属账号的全部权限（含 admin API）。创建前请确认持有方可信；scope 强制校验是规划中的能力。',
+  mcpTitle: 'AI / MCP 接入', mcpHint: 'AI 助手通过 JSON-RPC webhook 调用，Bearer 令牌鉴权。方法：nav.list_bookmarks / nav.search / nav.add_bookmark / nav.check_link / nav.stats / nav.layout_set。完整提示词见 GET /api/ai/prompt。',
 }
 const en: Dict = {
   appName: 'Nav', tagline: 'A home page worth setting as your default',
@@ -154,6 +159,11 @@ const en: Dict = {
   unmountOK: 'Unmounted', parentGroup: 'Parent group', sourceGroup: 'Mounted source group (optional)',
   noSourceGroup: 'None (standalone group)', selectPersonalGroup: 'Select personal group to mount',
   publicOnlySync: 'Public only', overlayAdd: 'Add here',
+  publicNavManage: 'Public navigation', publicNavHint: 'Manage the public navigation (user_id=0): add / edit / delete bookmarks and groups, toggle visibility. Changes are visible to anonymous visitors immediately.',
+  publicNavBookmarks: 'Public bookmarks', publicNavAdd: 'Add public bookmark', publicNavEdit: 'Edit public bookmark',
+  groupFilter: 'Filter by group', allGroups: 'All groups', publicScopeNote: 'Owner: public navigation (user_id=0)',
+  tokenScope: 'Scopes', tokenScopeHint: 'Note: scopes are recorded but not enforced server-side yet — a token carries the full privileges of its account (incl. admin APIs). Only create tokens for trusted parties; enforcement is on the roadmap.',
+  mcpTitle: 'AI / MCP integration', mcpHint: 'AI agents call the JSON-RPC webhook with a Bearer token. Methods: nav.list_bookmarks / nav.search / nav.add_bookmark / nav.check_link / nav.stats / nav.layout_set. Full prompt at GET /api/ai/prompt.',
 }
 const ja: Dict = {
   appName: 'Nav', tagline: 'よく使う入口を、美しいホームページに',
@@ -230,6 +240,11 @@ const ja: Dict = {
   unmountOK: 'マウントを解除しました', parentGroup: '親グループ', sourceGroup: 'マウント元グループ（任意）',
   noSourceGroup: 'なし（通常グループ）', selectPersonalGroup: 'マウントする個人グループを選択',
   publicOnlySync: '公開のみ同期', overlayAdd: 'ここに追加',
+  publicNavManage: '公開ナビ管理', publicNavHint: '公開ナビ（user_id=0）の管理：ブックマーク / グループの追加・編集・削除、公開性の切り替え。変更は非ログインユーザーにも即反映されます。',
+  publicNavBookmarks: '公開ブックマーク', publicNavAdd: '公開ブックマークを追加', publicNavEdit: '公開ブックマークを編集',
+  groupFilter: 'グループで絞り込む', allGroups: 'すべてのグループ', publicScopeNote: '所有者：公開ナビ（user_id=0）',
+  tokenScope: 'スコープ', tokenScopeHint: '注意：スコープは現在記録のみで、サーバー側での強制検証はまだありません。トークンは所属アカウントの全権限（admin API 含む）を持ちます。スコープ強制は今後の予定機能です。',
+  mcpTitle: 'AI / MCP 連携', mcpHint: 'AI エージェントは JSON-RPC webhook を Bearer トークンで呼び出します。メソッド：nav.list_bookmarks / nav.search / nav.add_bookmark / nav.check_link / nav.stats / nav.layout_set。完全なプロンプトは GET /api/ai/prompt。',
 }
 const dicts: Record<Locale, Dict> = { 'zh-CN': zh, 'en-US': en, 'ja-JP': ja }
 
