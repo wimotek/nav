@@ -25,6 +25,7 @@ export function Admin() {
   const [tiers, setTiers] = useState<Tier[]>([])
   const [meID, setMeID] = useState(0)
   const [groups, setGroups] = useState<Group[]>([])
+  const [allUserGroups, setAllUserGroups] = useState<Group[]>([])
   const [settings, setSettings] = useState<any>({})
   const [stats, setStats] = useState<any>(null)
   const [audit, setAudit] = useState<any[]>([])
@@ -50,7 +51,9 @@ export function Admin() {
       setUsers(u.users || []); setUsage(u.usage || {}); setTiers(u.tiers || []); setMeID(u.me || 0)
       setSettings(s); setStats(st); setAudit(a.audit || [])
       setTokens(tk.tokens || []); setTasks(ta.tasks || [])
-      const g = await api<any>('/api/groups'); setGroups([...(g.site_groups || []), ...(g.groups || [])])
+      const g = await api<any>('/api/groups')
+      setGroups([...(g.site_groups || []), ...(g.groups || [])])
+      setAllUserGroups(g.all_user_groups || g.groups || [])
     } catch (e) { toast.error((e as Error).message) }
   }
   const loadProvider = async () => {
@@ -86,7 +89,12 @@ export function Admin() {
         ? { email: row.email, role: row.role, level: row.level, status: row.status, password: '' }
         : { username: '', email: '', password: '', role: 'user', level: 'free' })
     } else if (kind === 'group') {
-      setForm({ name: '', parent_id: 0, user_id: 0, sort: 0, icon: '' })
+      setForm(row
+        ? { name: row.name, parent_id: row.parent_id, user_id: row.user_id, sort: row.sort, icon: row.icon, source_group_id: row.source_group_id || 0 }
+        : { name: '', parent_id: 0, user_id: 0, sort: 0, icon: '', source_group_id: 0 })
+    } else if (kind === 'mount') {
+      const firstPersonal = allUserGroups.find(g => !g.source_group_id) || allUserGroups[0]
+      setForm({ source_group_id: firstPersonal?.id || 0, parent_id: 0, name: '' })
     } else if (kind === 'client') {
       setForm({ id: '', name: '', redirect_uris: JSON.stringify([`${location.origin}/auth/callback`]), grant_types: 'authorization_code,refresh_token' })
     } else {
@@ -110,6 +118,14 @@ export function Admin() {
       } else if (dialog === 'group') {
         editing ? await put(`/api/groups/${editing.id}`, { ...editing, ...form }) : await post('/api/groups', form)
         toast.success(editing ? t('saveOK') : t('createOK'))
+      } else if (dialog === 'mount') {
+        if (!form.source_group_id) { toast.warning(t('required')); return }
+        const res = await post<{ existed?: boolean }>(`/api/groups/${form.source_group_id}/mount`, {
+          target_scope: 'site',
+          parent_id: Number(form.parent_id) || 0,
+          name: String(form.name || '').trim(),
+        })
+        res.existed ? toast.info(t('mountExists')) : toast.success(t('mountOK'))
       } else if (dialog === 'token') {
         const res = await post<{ token: string }>('/api/tokens', form)
         toast.success(`${t('createOK')} · ${res.token.slice(0, 12)}…`)
@@ -230,7 +246,15 @@ export function Admin() {
       </section>}
 
       {tab === 'groups' && <section className="nav-card p-5">
-        <div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">{t('groups')}</h2><button className="nav-btn nav-btn-primary" onClick={() => openDialog('group')}>+ {t('create')}</button></div>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">{t('groups')}</h2>
+          <div className="flex flex-wrap gap-2">
+            {allUserGroups.length > 0 && (
+              <button className="nav-btn nav-btn-ghost" onClick={() => openDialog('mount')}>🔗 {t('mountToPublic')}</button>
+            )}
+            <button className="nav-btn nav-btn-primary" onClick={() => openDialog('group')}>+ {t('create')}</button>
+          </div>
+        </div>
         {groups.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> : <>
           <div className="nav-muted mb-2 flex gap-4 text-xs"><span>{t('publicGroups')}: {groups.filter(g => !g.user_id).length}</span><span>{t('myGroups')}: {groups.filter(g => !!g.user_id).length}</span></div>
           <ul className="nav-line max-h-[55vh] divide-y overflow-y-auto">{groups.map(g =>
@@ -240,10 +264,17 @@ export function Admin() {
               </span>
               <span className={g.parent_id ? 'flex-1 truncate pl-3' : 'flex-1 truncate'}>
                 {g.parent_id ? '⤷ ' : ''}{g.name}
+                {g.source_group_id && g.source_group_id > 0 && (
+                  <span className={`nav-chip ms-2 !text-[10px] ${g.source_missing ? '!bg-rose-500/15 !text-rose-500' : ''}`}>
+                    {g.source_missing ? t('sourceMissing') : `${t('mountedBadge')} · ${g.source_owner || `#${g.source_group_id}`}`}
+                  </span>
+                )}
               </span>
               <span className="nav-muted shrink-0 text-xs">{g.user_id ? `${t('myGroups')} #${g.user_id}` : ''}</span>
               <button onClick={() => openDialog('group', g)} className="shrink-0 text-xs">{t('edit')}</button>
-              <button onClick={() => remove(`/api/groups/${g.id}`)} className="shrink-0 text-xs text-rose-500">{t('remove')}</button>
+              <button onClick={() => remove(`/api/groups/${g.id}`)} className="shrink-0 text-xs text-rose-500">
+                {g.source_group_id ? t('unmount') : t('remove')}
+              </button>
             </li>)}</ul>
         </>}
       </section>}
@@ -385,7 +416,7 @@ export function Admin() {
       </section>}
 
       <Dialog open={!!dialog} onClose={() => setDialog(null)}
-        title={`${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
+        title={dialog === 'mount' ? t('mountTitlePublic') : `${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
         footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setDialog(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={submit}>{t('save')}</button></>}>
         {dialog === 'user' && <>
           <Field label={t('username')}><TextInput value={editing ? editing.username : (form.username || '')} onChange={e => setForm({ ...form, username: e.target.value })} disabled={!!editing} /></Field>
@@ -405,10 +436,54 @@ export function Admin() {
           {editing && <p className="nav-muted text-xs">{t('delUserWarn')}</p>}
         </>}
         {dialog === 'group' && <>
-          <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>
+          <Field label={t('title')} hint={form.source_group_id ? t('mountAliasHint') : undefined}>
+            <TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} />
+          </Field>
           <Field label="Icon"><TextInput value={form.icon || ''} onChange={e => setForm({ ...form, icon: e.target.value })} /></Field>
-          <Field label="Parent ID"><TextInput type="number" value={form.parent_id || 0} onChange={e => setForm({ ...form, parent_id: Number(e.target.value) })} /></Field>
-          <Field label="Owner (0 = public)"><TextInput type="number" value={form.user_id || 0} onChange={e => setForm({ ...form, user_id: Number(e.target.value) })} /></Field>
+          <Field label={t('parentGroup')}>
+            <select className="nav-select" value={form.parent_id || 0} onChange={e => setForm({ ...form, parent_id: Number(e.target.value) })}>
+              <option value={0}>{t('mountRoot')}</option>
+              {groups.filter(g => g.user_id === (form.user_id || 0) && g.id !== editing?.id).map(g => (
+                <option key={g.id} value={g.id}>{g.parent_id ? `⤷ ${g.name}` : g.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label={t('sourceGroup')} hint={t('mountHintPublic')}>
+            <select className="nav-select" value={form.source_group_id || 0} onChange={e => setForm({ ...form, source_group_id: Number(e.target.value) })}>
+              <option value={0}>{t('noSourceGroup')}</option>
+              {[...groups.filter(g => g.user_id === 0), ...allUserGroups]
+                .filter(g => g.id !== editing?.id)
+                .map(g => (
+                  <option key={g.id} value={g.id}>
+                    {g.user_id === 0 ? `[${t('publicNav')}] ` : `[${t('myGroups')} #${g.user_id}] `}{g.name}
+                  </option>
+                ))}
+            </select>
+          </Field>
+          <Field label="Owner (0 = public)"><TextInput type="number" value={form.user_id || 0} onChange={e => setForm({ ...form, user_id: Number(e.target.value), parent_id: 0 })} /></Field>
+        </>}
+        {dialog === 'mount' && <>
+          <p className="nav-muted mb-4 text-xs leading-relaxed">{t('mountHintPublic')}</p>
+          <Field label={t('selectPersonalGroup')}>
+            <select className="nav-select" value={form.source_group_id || 0} onChange={e => setForm({ ...form, source_group_id: Number(e.target.value) })}>
+              {allUserGroups.map(g => (
+                <option key={g.id} value={g.id}>
+                  {g.name} ({users.find(u => u.id === g.user_id)?.username ? `@${users.find(u => u.id === g.user_id)!.username}` : `#${g.user_id}`})
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label={t('mountTargetParent')}>
+            <select className="nav-select" value={form.parent_id || 0} onChange={e => setForm({ ...form, parent_id: Number(e.target.value) })}>
+              <option value={0}>{t('mountRoot')}</option>
+              {groups.filter(g => g.user_id === 0).map(g => (
+                <option key={g.id} value={g.id}>{g.parent_id ? `⤷ ${g.name}` : g.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label={t('mountAlias')} hint={t('mountAliasHint')}>
+            <TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} />
+          </Field>
         </>}
         {dialog === 'token' && <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>}
         {dialog === 'client' && <>

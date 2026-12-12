@@ -38,10 +38,10 @@ export function Profile({ username }: { username: string }) {
   const ungrouped = items.filter(b => !b.group_ids?.length)
   const canvas = data.user.template === 'canvas'
   const renderCard = (b: Bookmark) => (
-    <a href={goURL(b.id)} target="_blank" rel="noopener noreferrer" className="nav-card flex h-full items-stretch">
+    <a href={goURL(b.canonical_id ?? b.id)} target="_blank" rel="noopener noreferrer" className="nav-card flex h-full items-stretch">
       <span className="nav-card-link">
         <span className="nav-icon-box">
-          <img src={iconURL(b.id)} alt="" loading="lazy" decoding="async"
+          <img src={iconURL(b.canonical_id ?? b.id)} alt="" loading="lazy" decoding="async"
             onError={e => { (e.currentTarget as HTMLImageElement).src = '/icon-fallback.svg' }} />
         </span>
         <span className="min-w-0 flex-1">

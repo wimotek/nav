@@ -33,6 +33,8 @@ const ICON_GRID = <><rect x="3" y="3" width="7" height="7" rx="2" /><rect x="14"
 const ICON_PLUS = <><path d="M12 5v14" /><path d="M5 12h14" /></>
 const ICON_COPY = <><rect x="9" y="9" width="11" height="11" rx="2.5" /><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3H6.5A2.5 2.5 0 0 0 4 5.5v6A2.5 2.5 0 0 0 6.5 14" /></>
 const ICON_SHARE = <><circle cx="18" cy="5" r="2.6" /><circle cx="6" cy="12" r="2.6" /><circle cx="18" cy="19" r="2.6" /><path d="m8.4 10.8 7.2-4.2M8.4 13.2l7.2 4.2" /></>
+const ICON_LINK = <><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></>
+const ICON_UNLINK = <><path d="m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="m5.17 11.75-1.71 1.71a5 5 0 1 0 7.07 7.07l1.71-1.71" /><line x1="2" y1="2" x2="22" y2="22" /></>
 
 function hostOf(url: string) {
   try { return new URL(url).host.replace(/^www\./, '') } catch { return url }
@@ -101,10 +103,11 @@ function Mark({ icon, name }: { icon?: string; name: string }) {
 }
 
 /** A single bookmark tile. Shared by the home page and public /:username pages. */
-export function Card({ b, editable, saved, onSave, onEdit, onDelete }: {
+export function Card({ b, editable, deletable, saved, onSave, onEdit, onDelete }: {
   b: Bookmark
   editable: boolean
-  /** Signed-in visitor looking at a site entry: it can be copied into "mine". */
+  deletable?: boolean
+  /** Signed-in visitor looking at a site entry: it can be linked into "mine". */
   saved?: boolean
   onSave?: () => void
   onEdit?: () => void
@@ -113,6 +116,8 @@ export function Card({ b, editable, saved, onSave, onEdit, onDelete }: {
   const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const unhealthy = b.last_status >= 400 || b.last_status === 599
+  const linkId = b.canonical_id ?? b.id
+  const showDelete = deletable !== undefined ? deletable : editable
 
   const copy = async () => {
     if (await copyText(b.url)) {
@@ -130,12 +135,12 @@ export function Card({ b, editable, saved, onSave, onEdit, onDelete }: {
 
   return (
     <article className="nav-card group">
-      <a href={goURL(b.id)} target="_blank" rel="noopener noreferrer" className="nav-card-link"
+      <a href={goURL(linkId)} target="_blank" rel="noopener noreferrer" className="nav-card-link"
         title={`${b.title || b.url}\n${b.url}`}>
         <span className="nav-card-head">
           <span className="nav-icon-box">
             <span className="nav-icon-letter" aria-hidden>{(b.title || b.url).trim().charAt(0).toUpperCase()}</span>
-            <img src={iconURL(b.id)} alt="" loading="lazy" decoding="async"
+            <img src={iconURL(linkId)} alt="" loading="lazy" decoding="async"
               onError={e => { (e.currentTarget as HTMLImageElement).style.opacity = '0' }} />
           </span>
           <span className="min-w-0 flex-1">
@@ -143,6 +148,11 @@ export function Card({ b, editable, saved, onSave, onEdit, onDelete }: {
             <span className="nav-card-host truncate">{hostOf(b.url)}</span>
           </span>
           <span className="flex shrink-0 flex-col items-end gap-1">
+            {b.linked && (
+              <span className="nav-chip !px-1.5 !py-0.5 !text-[10px]" title={t('linkedTip')}>
+                <Svg className="h-2.5 w-2.5">{ICON_LINK}</Svg>
+              </span>
+            )}
             {unhealthy && <span className="nav-status-badge" title={b.last_error}>{t('unreachable')}</span>}
             {b.click_count > 0 && <span className="nav-muted text-[10px] leading-none">↗ {b.click_count}</span>}
           </span>
@@ -156,10 +166,8 @@ export function Card({ b, editable, saved, onSave, onEdit, onDelete }: {
           )}
           <IconButton icon={copied ? ICON_CHECK : ICON_COPY} on={copied} title={copied ? t('copied') : t('copyLink')} onClick={copy} />
           <IconButton icon={ICON_SHARE} title={t('share')} onClick={share} />
-          {editable && <>
-            <IconButton icon={ICON_EDIT} title={t('edit')} onClick={() => onEdit?.()} />
-            <IconButton icon={ICON_REMOVE} title={t('remove')} onClick={() => onDelete?.()} danger />
-          </>}
+          {editable && <IconButton icon={ICON_EDIT} title={t('edit')} onClick={() => onEdit?.()} />}
+          {showDelete && <IconButton icon={ICON_REMOVE} title={t('remove')} onClick={() => onDelete?.()} danger />}
       </span>
     </article>
   )
@@ -170,6 +178,13 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   const toast = useToast()
   const [query, setQuery] = useState('')
   const [form, setForm] = useState<Bookmark | null>(null)
+  const [groupForm, setGroupForm] = useState<{ name: string; parent_id: number; icon: string } | null>(null)
+  const [mountDraft, setMountDraft] = useState<{
+    group: Group
+    targetScope: 'mine' | 'site'
+    parentId: number
+    alias: string
+  } | null>(null)
   // Anonymous visitors always land on the public navigation. Signed-in users
   // land on their own favourites unless the account preference says otherwise.
   const [scope, setScope] = useState<'site' | 'mine'>(() =>
@@ -221,7 +236,8 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const allGroups = useMemo(() => [...(data.site_groups || []), ...(data.groups || [])], [data])
+  const siteRealGroups = useMemo(() => (data.site_groups || []).filter(g => !g.projected && g.id > 0), [data.site_groups])
+  const myRealGroups = useMemo(() => (data.groups || []).filter(g => !g.projected && g.id > 0), [data.groups])
   const matched = useMemo(() => (data.bookmarks || []).filter(b => {
     if (!query.trim()) return true
     const q = query.toLowerCase()
@@ -234,7 +250,12 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   const includeSiteInSearch = !user || user.search_include_site !== false
 
   const isAdmin = user?.role === 'owner' || user?.role === 'admin'
-  const canEdit = (b: Bookmark) => !!user && (isAdmin || user.id === b.user_id)
+  const canEdit = (b: Bookmark) => {
+    if (!user) return false
+    if (b.projected) return isAdmin || b.source_user_id === user.id
+    return isAdmin || user.id === b.user_id
+  }
+  const canDelete = (b: Bookmark) => !!user && !b.projected && (isAdmin || user.id === b.user_id)
   const canEditLayout = template === 'canvas' && !!user && (scope === 'site' ? isAdmin : true)
   const activeItems = scope === 'site' ? siteItems : myItems
   const activeGroups = scope === 'site' ? (data.site_groups || []) : (data.groups || [])
@@ -272,11 +293,27 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   // Sidebar selection is scoped to the current mode; switching scope resets it.
   const currentCat = categories.some(c => c.id === activeCat) ? activeCat : 0
 
-  const openNew = () => setForm({
-    id: 0, user_id: scope === 'site' && user?.role !== 'user' ? 0 : (user?.id || 0),
-    url: '', title: '', description: '', icon_url: '', icon_mime: '', is_public: data.settings?.default_public ?? true,
-    click_count: 0, last_status: 0, last_error: '', last_checked_at: 0, metadata: '{}', group_ids: [],
-  } as Bookmark)
+  const openNew = (presetGroupId?: number, presetOwnerId?: number) => {
+    const owner = presetOwnerId !== undefined
+      ? presetOwnerId
+      : (scope === 'site' && user?.role !== 'user' ? 0 : (user?.id || 0))
+    setForm({
+      id: 0, user_id: owner,
+      url: '', title: '', description: '', icon_url: '', icon_mime: '', is_public: data.settings?.default_public ?? true,
+      click_count: 0, last_status: 0, last_error: '', last_checked_at: 0, metadata: '{}',
+      group_ids: presetGroupId && presetGroupId > 0 ? [presetGroupId] : [],
+    } as Bookmark)
+  }
+
+  const openEdit = (b: Bookmark) => {
+    if (b.projected && b.canonical_id) {
+      const canonical = (data.bookmarks || []).find(x => x.id === b.canonical_id && !x.projected)
+      if (canonical) { setForm({ ...canonical }); return }
+      setForm({ ...b, id: b.canonical_id, user_id: b.source_user_id ?? b.user_id, projected: false })
+      return
+    }
+    setForm({ ...b })
+  }
 
   const save = async () => {
     if (!form) return
@@ -286,6 +323,49 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
       else await post('/api/bookmarks', form)
       toast.success(form.id ? t('saveOK') : t('createOK'))
       setForm(null)
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const detachBookmark = async () => {
+    if (!form || !form.id) return
+    try {
+      await put(`/api/bookmarks/${form.id}`, { ...form, detach: true })
+      toast.success(t('detachedOK'))
+      setForm(null)
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const createPersonalGroup = async () => {
+    if (!groupForm || !groupForm.name.trim()) { toast.warning(t('required')); return }
+    try {
+      await post('/api/groups', { ...groupForm, user_id: user?.id || 0 })
+      toast.success(t('createOK'))
+      setGroupForm(null)
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const openMount = (group: Group, targetScope: 'mine' | 'site') => {
+    setMountDraft({ group, targetScope, parentId: 0, alias: '' })
+  }
+  const submitMount = async () => {
+    if (!mountDraft) return
+    try {
+      const res = await post<{ existed?: boolean }>(`/api/groups/${mountDraft.group.id}/mount`, {
+        target_scope: mountDraft.targetScope,
+        parent_id: mountDraft.parentId,
+        name: mountDraft.alias.trim(),
+      })
+      res.existed ? toast.info(t('mountExists')) : toast.success(t('mountOK'))
+      setMountDraft(null)
+      onReload()
+    } catch (e) { toast.error((e as Error).message) }
+  }
+  const unmountGroup = async (g: Group) => {
+    if (!window.confirm(t('confirmUnmount'))) return
+    try {
+      await del(`/api/groups/${g.id}`)
+      toast.success(t('unmountOK'))
+      if (activeCat === g.id) setActiveCat(0)
       onReload()
     } catch (e) { toast.error((e as Error).message) }
   }
@@ -316,14 +396,15 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   })
 
   // URLs already present in the personal collection, so a public card can show
-  // "saved" instead of offering the same copy twice.
+  // "saved" instead of offering the same link twice.
   const myKeys = useMemo(
     () => new Set((data.bookmarks || []).filter(b => b.user_id !== 0).map(b => urlKey(b.url))),
     [data.bookmarks])
 
   const saveToMine = async (b: Bookmark) => {
     try {
-      const res = await post<{ id: number; existed: boolean }>(`/api/bookmarks/${b.id}/save`, { group: t('savedGroup') })
+      const targetId = b.canonical_id ?? b.id
+      const res = await post<{ id: number; existed: boolean }>(`/api/bookmarks/${targetId}/save`, { group: t('savedGroup') })
       res.existed ? toast.info(t('alreadySaved')) : toast.success(t('savedToMine'))
       onReload()
     } catch (e) { toast.error((e as Error).message) }
@@ -331,11 +412,49 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
 
   const cardNode = (b: Bookmark) => <Card key={b.id} b={b}
     editable={canEdit(b) && !editingLayout}
+    deletable={canDelete(b) && !editingLayout}
     saved={b.user_id === 0 && !!user && myKeys.has(urlKey(b.url))}
     onSave={user && b.user_id === 0 && !editingLayout ? () => saveToMine(b) : undefined}
-    onEdit={() => setForm({ ...b })} onDelete={() => remove(b)} />
+    onEdit={() => openEdit(b)} onDelete={() => remove(b)} />
 
-  // Section tree for the active category. Sections reveal 48 cards at a time so
+  const groupActions = (g: Group) => {
+    if (!user || g.projected || g.id <= 0) return null
+    const isMount = !!(g.source_group_id && g.source_group_id > 0)
+    return (
+      <span className="flex shrink-0 items-center gap-1">
+        {scope === 'site' && (
+          <button type="button" className="nav-btn nav-btn-ghost !px-2 !py-0.5 !text-[11px]"
+            title={t('mountToMine')} onClick={() => openMount(g, 'mine')}>
+            <Svg className="h-3 w-3">{ICON_LINK}</Svg>
+            <span className="hidden sm:inline">{t('mountToMine')}</span>
+          </button>
+        )}
+        {scope === 'mine' && (
+          <button type="button" className="nav-btn nav-btn-ghost !px-2 !py-0.5 !text-[11px]"
+            title={t('overlayAdd')} onClick={() => openNew(g.id, user.id)}>
+            <Svg className="h-3 w-3">{ICON_PLUS}</Svg>
+            <span className="hidden sm:inline">{t('overlayAdd')}</span>
+          </button>
+        )}
+        {scope === 'mine' && isAdmin && !isMount && (
+          <button type="button" className="nav-btn nav-btn-ghost !px-2 !py-0.5 !text-[11px]"
+            title={t('mountToPublic')} onClick={() => openMount(g, 'site')}>
+            <Svg className="h-3 w-3">{ICON_LINK}</Svg>
+            <span className="hidden sm:inline">{t('mountToPublic')}</span>
+          </button>
+        )}
+        {isMount && (scope === 'mine' || isAdmin) && (
+          <button type="button" className="nav-btn nav-btn-ghost !px-2 !py-0.5 !text-[11px] hover:!text-rose-500"
+            title={t('unmount')} onClick={() => unmountGroup(g)}>
+            <Svg className="h-3 w-3">{ICON_UNLINK}</Svg>
+            <span className="hidden sm:inline">{t('unmount')}</span>
+          </button>
+        )}
+      </span>
+    )
+  }
+
+  // Section tree for the active category. Sections reveal 32 cards at a time so
   // a 400-site category stays responsive; the rest is one click away.
   const renderGroup = (groups: Group[], list: Bookmark[], parent = 0, depth = 0): React.ReactNode[] =>
     (childrenOf.get(parent) || groups.filter(g => g.parent_id === parent))
@@ -343,22 +462,36 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
         const groupKey = `${scope}:${g.id}`
         const children = renderGroup(groups, list, g.id, depth + 1)
         const items = list.filter(b => b.group_ids?.includes(g.id))
-        if (children.length === 0 && items.length === 0) return null
+        const isMount = !!(g.source_group_id && g.source_group_id > 0)
+        // Always show real personal / mounted groups in "mine" so users can overlay into empty groups
+        const keepEmpty = scope === 'mine' && !g.projected
+        if (children.length === 0 && items.length === 0 && !keepEmpty && !isMount) return null
         const isCollapsed = !!collapsed[groupKey]
         const isOpen = !!revealed[groupKey]
         const visible = isOpen ? items : items.slice(0, PAGE_SIZE)
         const total = counts.get(g.id) || items.length
         return (
           <section key={groupKey} className={depth === 0 ? 'mb-8' : 'mb-6'}>
-            <button type="button" className="nav-group-head" onClick={() => toggleGroup(groupKey)} aria-expanded={!isCollapsed}>
-              {isRemoteIcon(g.icon) &&
-                <span className="nav-group-icon"><img src={g.icon} alt="" loading="lazy"
-                  onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} /></span>}
-              <span className={depth === 0 ? 'nav-group-title' : 'text-[0.86rem] font-semibold'}>{g.name}</span>
-              <span className="nav-chip nav-chip-muted">{total}</span>
-              <span className="h-px flex-1" style={{ background: 'var(--nav-line)' }} />
-              <Svg className={`nav-chevron ${isCollapsed ? 'is-collapsed' : ''}`}>{ICON_CHEVRON}</Svg>
-            </button>
+            <div className="nav-group-head">
+              <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-start"
+                onClick={() => toggleGroup(groupKey)} aria-expanded={!isCollapsed}>
+                {isRemoteIcon(g.icon) &&
+                  <span className="nav-group-icon"><img src={g.icon} alt="" loading="lazy"
+                    onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} /></span>}
+                <span className={depth === 0 ? 'nav-group-title truncate' : 'truncate text-[0.86rem] font-semibold'}>{g.name}</span>
+                <span className="nav-chip nav-chip-muted">{total}</span>
+                {isMount && (
+                  <span className={`nav-chip !text-[10px] ${g.source_missing ? '!bg-rose-500/15 !text-rose-500' : ''}`}
+                    title={g.source_missing ? t('sourceMissing') : `${t('mountedFrom')} ${g.source_owner || ''}`}>
+                    <Svg className="h-2.5 w-2.5">{ICON_LINK}</Svg>
+                    {g.source_missing ? t('sourceMissing') : `${t('mountedBadge')}${g.source_owner ? ` · ${g.source_owner}` : ''}`}
+                  </span>
+                )}
+                <span className="h-px flex-1" style={{ background: 'var(--nav-line)' }} />
+                <Svg className={`nav-chevron ${isCollapsed ? 'is-collapsed' : ''}`}>{ICON_CHEVRON}</Svg>
+              </button>
+              {groupActions(g)}
+            </div>
             {!isCollapsed && <>
               {items.length > 0 && <div className="card-grid">{visible.map(cardNode)}</div>}
               {items.length > PAGE_SIZE && !isOpen &&
@@ -380,7 +513,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
       <h3 className="mt-4 text-base font-semibold">{isSearch ? t('noResults') : t('emptyTitle')}</h3>
       <p className="nav-muted mt-1 max-w-sm text-sm">{isSearch ? t('emptySearch') : t('emptyHint')}</p>
       {!isSearch && (user
-        ? <button className="nav-btn nav-btn-primary mt-5" onClick={openNew}>+ {t('addBookmark')}</button>
+        ? <button className="nav-btn nav-btn-primary mt-5" onClick={() => openNew()}>+ {t('addBookmark')}</button>
         : <a className="nav-btn nav-btn-ghost mt-5" href="/login">{t('login')}</a>)}
     </div>
   )
@@ -437,6 +570,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
 
   const scopeView = () => {
     const blocks = activeCategory ? renderGroup(activeGroups, activeItems, activeCategory.id) : []
+    const directActiveItems = activeCategory ? activeItems.filter(b => b.group_ids?.includes(activeCategory.id)) : []
     return (
     <div className="nav-fade">
       {template === 'canvas' ? <>
@@ -454,12 +588,20 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
             <div className="mb-5 flex flex-wrap items-center gap-2">
               <h2 className="text-lg font-bold tracking-tight">{activeCategory.name}</h2>
               <span className="nav-chip">{counts.get(activeCategory.id) || 0}</span>
+              {activeCategory.source_group_id && activeCategory.source_group_id > 0 && (
+                <span className={`nav-chip !text-[10px] ${activeCategory.source_missing ? '!bg-rose-500/15 !text-rose-500' : ''}`}>
+                  <Svg className="h-2.5 w-2.5">{ICON_LINK}</Svg>
+                  {activeCategory.source_missing ? t('sourceMissing') : `${t('mountedBadge')}${activeCategory.source_owner ? ` · ${activeCategory.source_owner}` : ''}`}
+                </span>
+              )}
               {showOverview &&
                 <button type="button" className="nav-btn nav-btn-ghost !px-2.5 !py-1 !text-xs" onClick={() => setActiveCat(0)}>
                   ← {t('all')}
                 </button>}
+              <div className="ms-auto">{groupActions(activeCategory)}</div>
             </div>
-            {blocks.length > 0 ? blocks : emptyState(false)}
+            {directActiveItems.length > 0 && <div className="card-grid mb-7">{directActiveItems.map(cardNode)}</div>}
+            {blocks.length > 0 ? blocks : (directActiveItems.length === 0 ? emptyState(false) : null)}
           </>
         ) : showOverview ? overview : (
           <>
@@ -476,7 +618,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
           <h3 className="nav-section-title mb-3 mt-8">{t('all')}</h3>
           <div className="card-grid">{ungrouped(activeItems).map(cardNode)}</div>
         </>}
-        {activeItems.length === 0 && emptyState(false)}
+        {activeItems.length === 0 && activeGroups.length === 0 && emptyState(false)}
       </>}
     </div>
     )
@@ -505,7 +647,12 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
         <dl><dt>{t('statsLinks')}</dt><dd>{(data.bookmarks || []).length}</dd></dl>
         <dl><dt>{t('statsGroups')}</dt><dd>{activeGroups.length}</dd></dl>
         <dl><dt>{t('statsHealthy')}</dt><dd>{healthyCount}</dd></dl>
-        {user && <button className="nav-btn nav-btn-primary mt-3 w-full !py-1.5 !text-xs" onClick={openNew}>+ {t('addBookmark')}</button>}
+        {user && (
+          <div className="mt-3 flex flex-col gap-1.5">
+            <button className="nav-btn nav-btn-primary w-full !py-1.5 !text-xs" onClick={() => openNew()}>+ {t('addBookmark')}</button>
+            <button className="nav-btn nav-btn-ghost w-full !py-1.5 !text-xs" onClick={() => setGroupForm({ name: '', parent_id: 0, icon: '' })}>+ {t('addGroup')}</button>
+          </div>
+        )}
       </div>
     </aside>
   )
@@ -559,6 +706,16 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
         )}
         {searching && <span className="nav-chip">{resultCount} {t('results')}</span>}
         <div className="ms-auto flex flex-wrap items-center gap-2">
+          {user && !searching && (
+            <>
+              <button className="nav-btn nav-btn-ghost !py-1.5 !text-xs" onClick={() => setGroupForm({ name: '', parent_id: 0, icon: '' })}>
+                + {t('addGroup')}
+              </button>
+              <button className="nav-btn nav-btn-primary !py-1.5 !text-xs" onClick={() => openNew()}>
+                + {t('addBookmark')}
+              </button>
+            </>
+          )}
           {canEditLayout && !searching && (
             <button className="nav-btn nav-btn-ghost !py-1.5 !text-xs" onClick={() => setEditingLayout(v => !v)}>
               {editingLayout ? t('done') : scope === 'site' ? t('editSiteLayout') : t('editMyLayout')}
@@ -581,6 +738,15 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
       <Dialog open={!!form} onClose={() => setForm(null)} title={form?.id ? t('edit') : t('addBookmark')}
         footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setForm(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={save}>{t('save')}</button></>}>
         {form && <>
+          {form.id > 0 && form.linked && !form.projected && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 text-xs"
+              style={{ borderColor: 'var(--nav-line)', background: 'var(--nav-brand-soft)' }}>
+              <span className="flex-1 leading-relaxed">{t('linkedBanner')}</span>
+              <button type="button" className="nav-btn nav-btn-ghost !py-1 !text-xs" onClick={detachBookmark}>
+                <Svg className="h-3 w-3">{ICON_UNLINK}</Svg>{t('detachLink')}
+              </button>
+            </div>
+          )}
           {form.id > 0 && (
             <div className="mb-5 flex flex-wrap items-center gap-2 rounded-xl border p-2"
               style={{ borderColor: 'var(--nav-line)', background: 'var(--nav-panel-soft)' }}>
@@ -598,22 +764,67 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
           <fieldset className="mb-2">
             <legend className="mb-2 text-sm font-medium">{t('groups')}</legend>
             <div className="flex max-h-40 flex-wrap gap-3 overflow-y-auto rounded-xl border nav-line p-3">
-              {allGroups.map(g => (
+              {(form.user_id === 0 ? siteRealGroups : myRealGroups).map(g => (
                 <label key={g.id} className="flex items-center gap-1.5 text-sm">
                   <input type="checkbox" checked={form.group_ids?.includes(g.id) || false} onChange={e => {
                     const ids = form.group_ids || []
                     setForm({ ...form, group_ids: e.target.checked ? [...ids, g.id] : ids.filter(x => x !== g.id) })
-                  }} />{g.name}
+                  }} />
+                  <span>{g.name}</span>
+                  {g.source_group_id && g.source_group_id > 0 && <span className="nav-chip !px-1.5 !py-0 !text-[10px]">{t('mountedBadge')}</span>}
                 </label>
               ))}
             </div>
           </fieldset>
           {user?.role !== 'user' && <Field label="Scope">
-            <select className="nav-select" value={form.user_id} onChange={e => setForm({ ...form, user_id: Number(e.target.value) })}>
+            <select className="nav-select" value={form.user_id} onChange={e => setForm({ ...form, user_id: Number(e.target.value), group_ids: [] })}>
               <option value={0}>{t('publicNav')}</option>
               <option value={user?.id}>{t('myNav')}</option>
             </select>
           </Field>}
+        </>}
+      </Dialog>
+
+      <Dialog open={!!groupForm} onClose={() => setGroupForm(null)} title={t('addGroup')}
+        footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setGroupForm(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={createPersonalGroup}>{t('save')}</button></>}>
+        {groupForm && <>
+          <Field label={t('title')}><TextInput value={groupForm.name} onChange={e => setGroupForm({ ...groupForm, name: e.target.value })} autoFocus /></Field>
+          <Field label={t('parentGroup')}>
+            <select className="nav-select" value={groupForm.parent_id} onChange={e => setGroupForm({ ...groupForm, parent_id: Number(e.target.value) })}>
+              <option value={0}>{t('mountRoot')}</option>
+              {myRealGroups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+            </select>
+          </Field>
+          <Field label="Icon"><TextInput value={groupForm.icon} onChange={e => setGroupForm({ ...groupForm, icon: e.target.value })} placeholder="★ / https://..." /></Field>
+        </>}
+      </Dialog>
+
+      <Dialog open={!!mountDraft} onClose={() => setMountDraft(null)}
+        title={mountDraft?.targetScope === 'site' ? t('mountTitlePublic') : t('mountTitleMine')}
+        footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setMountDraft(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={submitMount}>{t('save')}</button></>}>
+        {mountDraft && <>
+          <div className="mb-4 rounded-xl border p-3 text-xs leading-relaxed"
+            style={{ borderColor: 'var(--nav-line)', background: 'var(--nav-panel-soft)' }}>
+            <div className="mb-1 flex items-center gap-2 font-semibold">
+              <Svg className="h-3.5 w-3.5">{ICON_LINK}</Svg>
+              <span>{mountDraft.group.name}</span>
+              <span className="nav-chip !text-[10px]">{t('publicOnlySync')}</span>
+            </div>
+            <p className="nav-muted">{mountDraft.targetScope === 'site' ? t('mountHintPublic') : t('mountHintMine')}</p>
+          </div>
+          <Field label={t('mountTargetParent')}>
+            <select className="nav-select" value={mountDraft.parentId}
+              onChange={e => setMountDraft({ ...mountDraft, parentId: Number(e.target.value) })}>
+              <option value={0}>{t('mountRoot')}</option>
+              {(mountDraft.targetScope === 'site' ? siteRealGroups : myRealGroups).map(g => (
+                <option key={g.id} value={g.id}>{g.parent_id ? `⤷ ${g.name}` : g.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label={t('mountAlias')} hint={t('mountAliasHint')}>
+            <TextInput value={mountDraft.alias} onChange={e => setMountDraft({ ...mountDraft, alias: e.target.value })}
+              placeholder={mountDraft.group.name} />
+          </Field>
         </>}
       </Dialog>
     </div>
