@@ -28,6 +28,7 @@ const ICON_SEARCH = <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" /
 const ICON_GLOBE = <><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18" /></>
 const ICON_STAR = <path d="m12 3 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.4l6-.9Z" />
 const ICON_CHEVRON = <path d="m6 9 6 6 6-6" />
+const ICON_PIN = <><path d="M12 17v5" /><path d="M9 3h6l-1 6 3 3H7l3-3-1-6Z" /></>
 const ICON_EMPTY = <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 9h18M8 14h8" /></>
 const ICON_GRID = <><rect x="3" y="3" width="7" height="7" rx="2" /><rect x="14" y="3" width="7" height="7" rx="2" /><rect x="3" y="14" width="7" height="7" rx="2" /><rect x="14" y="14" width="7" height="7" rx="2" /></>
 const ICON_PLUS = <><path d="M12 5v14" /><path d="M5 12h14" /></>
@@ -38,6 +39,17 @@ const ICON_UNLINK = <><path d="m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 
 
 function hostOf(url: string) {
   try { return new URL(url).host.replace(/^www\./, '') } catch { return url }
+}
+
+/** Default card ordering: pinned first, then rating desc, then popularity.
+ *  Rating is 0 by default until curated (admin, an agent via MCP, or the
+ *  automatic rating job), so un-rated items fall back to click count. */
+function byRating(a: Bookmark, b: Bookmark) {
+  const pa = a.pinned ? 1 : 0, pb = b.pinned ? 1 : 0
+  if (pa !== pb) return pb - pa
+  const ra = a.rating || 0, rb = b.rating || 0
+  if (ra !== rb) return rb - ra
+  return (b.click_count || 0) - (a.click_count || 0)
 }
 
 function isRemoteIcon(icon?: string) {
@@ -148,11 +160,24 @@ export function Card({ b, editable, deletable, saved, onSave, onEdit, onDelete }
             <span className="nav-card-host truncate">{hostOf(b.url)}</span>
           </span>
           <span className="flex shrink-0 flex-col items-end gap-1">
-            {b.linked && (
-              <span className="nav-chip !px-1.5 !py-0.5 !text-[10px]" title={t('linkedTip')}>
-                <Svg className="h-2.5 w-2.5">{ICON_LINK}</Svg>
+            <span className="flex items-center gap-1">
+              {b.pinned && (
+                <span className="nav-chip !px-1.5 !py-0.5 !text-[10px] !bg-amber-500/15 !text-amber-600" title={t('pinned')}>
+                  <Svg className="h-2.5 w-2.5" filled>{ICON_PIN}</Svg>
+                </span>
+              )}
+              {b.linked && (
+                <span className="nav-chip !px-1.5 !py-0.5 !text-[10px]" title={t('linkedTip')}>
+                  <Svg className="h-2.5 w-2.5">{ICON_LINK}</Svg>
+                </span>
+              )}
+            </span>
+            {b.rating ? (
+              <span className={`nav-rating ${b.rating_manual ? 'is-manual' : ''}`} title={b.rating_manual ? t('ratingManual') : t('ratingAuto')}>
+                <Svg className="h-2.5 w-2.5" filled>{ICON_STAR}</Svg>
+                {b.rating}
               </span>
-            )}
+            ) : null}
             {unhealthy && <span className="nav-status-badge" title={b.last_error}>{t('unreachable')}</span>}
             {b.click_count > 0 && <span className="nav-muted text-[10px] leading-none">↗ {b.click_count}</span>}
           </span>
@@ -198,6 +223,14 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     try { return JSON.parse(localStorage.getItem('nav.collapsed') || '{}') } catch { return {} }
   })
   const [revealed, setRevealed] = useState<Record<string, boolean>>({})
+  // Which directory-tree branches are expanded in the left rail (per scope).
+  // Default-open the top level so the tree is navigable without extra clicks.
+  const [treeOpen, setTreeOpen] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {}
+    for (const g of (data.groups || [])) if (g.parent_id === 0) init[`mine:tree:${g.id}`] = true
+    for (const g of (data.site_groups || [])) if (g.parent_id === 0) init[`site:tree:${g.id}`] = true
+    return init
+  })
 
   useEffect(() => {
     if (!user) {
@@ -242,7 +275,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     if (!query.trim()) return true
     const q = query.toLowerCase()
     return (b.title + b.description + b.url).toLowerCase().includes(q)
-  }), [data.bookmarks, query])
+  }).sort(byRating), [data.bookmarks, query])
   const siteItems = matched.filter(b => b.user_id === 0)
   const myItems = matched.filter(b => b.user_id !== 0)
   const template = user?.template || 'grid'
@@ -291,7 +324,25 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   }, [activeGroups, activeItems])
 
   // Sidebar selection is scoped to the current mode; switching scope resets it.
-  const currentCat = categories.some(c => c.id === activeCat) ? activeCat : 0
+  // Any group in the active tree (not just top-level categories) is selectable.
+  const currentCat = activeGroups.some(g => g.id === activeCat) ? activeCat : 0
+
+  // Auto-expand the branch that contains the selected group so a deep node is
+  // never selected-but-hidden. Runs only when the selection changes.
+  useEffect(() => {
+    if (currentCat === 0) return
+    let gid = currentCat
+    const parentOf = (id: number) => activeGroups.find(g => g.id === id)?.parent_id ?? 0
+    setTreeOpen(prev => {
+      let changed = false
+      const next = { ...prev }
+      while (gid && (gid = parentOf(gid))) {
+        const key = `${scope}:tree:${gid}`
+        if (!next[key]) { next[key] = true; changed = true }
+      }
+      return changed ? next : prev
+    })
+  }, [currentCat, scope, activeGroups])
 
   const openNew = (presetGroupId?: number, presetOwnerId?: number) => {
     const owner = presetOwnerId !== undefined
@@ -532,7 +583,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     </section>
   )
 
-  const activeCategory = categories.find(c => c.id === currentCat)
+  const activeCategory = activeGroups.find(g => g.id === currentCat)
   // A tiny collection (typical personal scope) reads better as plain sections
   // than as a one-tile "category" overview that needs an extra click.
   const showOverview = categories.length >= 4
@@ -571,6 +622,21 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   const scopeView = () => {
     const blocks = activeCategory ? renderGroup(activeGroups, activeItems, activeCategory.id) : []
     const directActiveItems = activeCategory ? activeItems.filter(b => b.group_ids?.includes(activeCategory.id)) : []
+    // Ancestor chain (top → current) for the selected group, so a deep node
+    // shows "分类 › 子分类 › 当前" and each crumb is a quick jump-back.
+    const crumbs: Group[] = []
+    if (activeCategory) {
+      let gid = activeCategory.parent_id
+      const parentOf = (id: number) => activeGroups.find(g => g.id === id)
+      const chain: Group[] = []
+      while (gid && gid > 0) {
+        const g = parentOf(gid)
+        if (!g) break
+        chain.unshift(g)
+        gid = g.parent_id
+      }
+      crumbs.push(...chain, activeCategory)
+    }
     return (
     <div className="nav-fade">
       {template === 'canvas' ? <>
@@ -586,7 +652,18 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
         {activeCategory ? (
           <>
             <div className="mb-5 flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-bold tracking-tight">{activeCategory.name}</h2>
+              {crumbs.length > 1 && (
+                <nav className="nav-crumbs flex flex-wrap items-center gap-1 text-lg font-bold tracking-tight" aria-label="breadcrumb">
+                  {crumbs.slice(0, -1).map(c => (
+                    <span key={c.id} className="flex items-center gap-1">
+                      <button type="button" className="nav-crumb-btn" onClick={() => setActiveCat(c.id)}>{c.name}</button>
+                      <span className="nav-muted text-sm font-normal">›</span>
+                    </span>
+                  ))}
+                  <span style={{ color: 'var(--nav-ink)' }}>{activeCategory.name}</span>
+                </nav>
+              )}
+              {crumbs.length <= 1 && <h2 className="text-lg font-bold tracking-tight">{activeCategory.name}</h2>}
               <span className="nav-chip">{counts.get(activeCategory.id) || 0}</span>
               {activeCategory.source_group_id && activeCategory.source_group_id > 0 && (
                 <span className={`nav-chip !text-[10px] ${activeCategory.source_missing ? '!bg-rose-500/15 !text-rose-500' : ''}`}>
@@ -624,9 +701,33 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     )
   }
 
+  // Recursive directory tree for the left rail: every group level is a
+  // collapsible node; the leaf groups still select their bookmarks on the right.
+  const treeNodes = (parent: number, depth: number): React.ReactNode[] =>
+    (childrenOf.get(parent) || []).map(g => {
+      const kids = childrenOf.get(g.id) || []
+      const key = `${scope}:tree:${g.id}`
+      const open = !!treeOpen[key]
+      return (
+        <div key={g.id}>
+          <button type="button" className="nav-side-item" data-active={currentCat === g.id}
+            data-depth={depth} title={g.name}
+            onClick={() => { setActiveCat(g.id); if (kids.length) setTreeOpen(p => ({ ...p, [key]: !p[key] })) }}>
+            {kids.length > 0
+              ? <span className={`nav-tree-twist ${open ? 'is-open' : ''}`}><Svg className="h-3 w-3">{ICON_CHEVRON}</Svg></span>
+              : <span className="nav-tree-twist" aria-hidden />}
+            {depth === 0 && <Mark icon={g.icon} name={g.name} />}
+            <span className="nav-side-name">{g.name}</span>
+            <span className="nav-side-count">{counts.get(g.id) || 0}</span>
+          </button>
+          {open && kids.length > 0 && <div className="nav-tree-kids">{treeNodes(g.id, depth + 1)}</div>}
+        </div>
+      )
+    })
+
   const rail = (
     <aside className="nav-side" aria-label={t('categories')}>
-      <div className="nav-side-head">{t('categories')}<span>{categories.length}</span></div>
+      <div className="nav-side-head">{t('categories')}<span>{activeGroups.length}</span></div>
       <div className="nav-side-list">
         <button type="button" className="nav-side-item" data-active={currentCat === 0}
           onClick={() => setActiveCat(0)}>
@@ -634,14 +735,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
           <span className="nav-side-name">{scope === 'site' ? t('allSites') : t('all')}</span>
           <span className="nav-side-count">{activeItems.length}</span>
         </button>
-        {categories.map(c => (
-          <button key={c.id} type="button" className="nav-side-item" data-active={currentCat === c.id}
-            onClick={() => setActiveCat(c.id)} title={c.name}>
-            <Mark icon={c.icon} name={c.name} />
-            <span className="nav-side-name">{c.name}</span>
-            <span className="nav-side-count">{counts.get(c.id) || 0}</span>
-          </button>
-        ))}
+        {treeNodes(0, 0)}
       </div>
       <div className="nav-side-card">
         <dl><dt>{t('statsLinks')}</dt><dd>{(data.bookmarks || []).length}</dd></dl>
@@ -659,16 +753,13 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
 
   return (
     <div className={`tpl-${template}`}>
-      <div className="mb-6 flex flex-wrap items-end justify-between gap-5">
-        <div className="min-w-0">
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <span className="nav-chip">{user ? `@${user.username}` : 'PUBLIC'}</span>
-            <span className="nav-muted text-xs">{today}</span>
-          </div>
-          <h1 className="nav-hero-title text-3xl font-bold sm:text-[2.4rem] sm:leading-tight">{data.settings?.site_name || 'Nav'}</h1>
-          <p className="nav-muted mt-1.5 text-sm">{t('tagline')}</p>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex items-baseline gap-2">
+          <h1 className="nav-hero-title text-xl font-bold sm:text-2xl">{data.settings?.site_name || 'Nav'}</h1>
+          <span className="nav-chip max-sm:hidden">{user ? `@${user.username}` : 'PUBLIC'}</span>
+          <span className="nav-muted hidden text-xs sm:inline">{today}</span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 max-sm:hidden">
           <span className="nav-chip nav-chip-muted">{(data.bookmarks || []).length} {t('statsLinks')}</span>
           <span className="nav-chip nav-chip-muted">{activeGroups.length} {t('statsGroups')}</span>
           <span className="nav-chip nav-chip-muted">{healthyCount} {t('statsHealthy')}</span>
@@ -761,6 +852,15 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
           <Field label={t('url')}><TextInput value={form.url} onChange={e => setForm({ ...form, url: e.target.value })} placeholder="https://" /></Field>
           <Field label={t('description')}><TextInput value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></Field>
           <div className="mb-4"><Switch checked={form.is_public} onChange={v => setForm({ ...form, is_public: v })} label={t('visibility')} /></div>
+          <div className="mb-4 flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="number" min={0} max={100} className="nav-select !w-24"
+                value={form.rating ?? 0}
+                onChange={e => setForm({ ...form, rating: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })} />
+              <span className="nav-muted">{t('rating')}</span>
+            </label>
+            <Switch checked={!!form.pinned} onChange={v => setForm({ ...form, pinned: v })} label={t('pinned')} />
+          </div>
           <fieldset className="mb-2">
             <legend className="mb-2 text-sm font-medium">{t('groups')}</legend>
             <div className="flex max-h-40 flex-wrap gap-3 overflow-y-auto rounded-xl border nav-line p-3">

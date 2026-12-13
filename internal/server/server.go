@@ -26,6 +26,7 @@ import (
 	"nav/internal/config"
 	"nav/internal/data"
 	"nav/internal/geo"
+	"nav/internal/model"
 	"nav/internal/sched"
 	"nav/internal/setup"
 	"nav/internal/util"
@@ -71,6 +72,12 @@ func New(cfg config.Config, db *data.DB, c *cache.Cache, am *auth.Manager, g *ge
 	a := api.New(cfg, db, c, am, g, s)
 	a.Register(mux)
 	a.RegisterJobs()
+	// Existing installs (created before auto-rate existed) only get their task
+	// list at setup time, so top up the default catalogue here. SeedTasks is
+	// idempotent and never touches rows that already exist.
+	_ = db.SeedTasks([]model.Task{
+		{Name: "评分自动维护", Kind: "auto-rate", Cron: "10 4 * * *", Enabled: true},
+	})
 
 	mux.HandleFunc("GET /icon/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := 0

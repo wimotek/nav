@@ -218,6 +218,7 @@ func (h *Handler) finish(w http.ResponseWriter, r *http.Request) {
 	_ = h.db.SeedTasks([]model.Task{
 		{Name: "链接有效性检查", Kind: "health-check", Cron: "0 */6 * * *", Enabled: true},
 		{Name: "图标与元数据更新", Kind: "meta-refresh", Cron: "20 3 * * *", Enabled: true},
+		{Name: "评分自动维护", Kind: "auto-rate", Cron: "10 4 * * *", Enabled: true},
 		{Name: "审计与点击滚动清理", Kind: "cleanup", Cron: "30 3 * * *", Enabled: true},
 		{Name: "数据库备份", Kind: "backup", Cron: "0 4 * * *", Enabled: true},
 	})

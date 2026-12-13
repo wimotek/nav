@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
  description VARCHAR(4096) NOT NULL DEFAULT '', icon_url VARCHAR(4096) NOT NULL DEFAULT '',
  icon_mime VARCHAR(128) NOT NULL DEFAULT '', icon BLOB,
  is_public INTEGER NOT NULL DEFAULT 1, click_count INTEGER NOT NULL DEFAULT 0,
+ rating INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, rating_manual INTEGER NOT NULL DEFAULT 0,
  last_status INTEGER NOT NULL DEFAULT 0, last_error VARCHAR(2048) NOT NULL DEFAULT '',
  last_checked_at INTEGER NOT NULL DEFAULT 0, metadata VARCHAR(8192) NOT NULL DEFAULT '{}',
  source_id INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -207,6 +208,9 @@ func (d *DB) Migrate() error {
 	if err := d.ensureMountColumns(); err != nil {
 		return err
 	}
+	if err := d.ensureRatingColumns(); err != nil {
+		return err
+	}
 	if err := exec(indexes); err != nil {
 		return err
 	}
@@ -265,6 +269,26 @@ func (d *DB) ensureMountColumns() error {
 			msg := strings.ToLower(err.Error())
 			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
 				return fmt.Errorf("mount migration %q: %w", stmt, err)
+			}
+		}
+	}
+	return nil
+}
+
+// ensureRatingColumns upgrades databases created before the rating / pinning
+// feature existed. Fresh installs already carry the columns via CREATE TABLE,
+// so the ALTERs are best-effort: both SQLite and MySQL report an existing
+// column in a way we can ignore.
+func (d *DB) ensureRatingColumns() error {
+	for _, stmt := range []string{
+		"ALTER TABLE bookmarks ADD COLUMN rating INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE bookmarks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE bookmarks ADD COLUMN rating_manual INTEGER NOT NULL DEFAULT 0",
+	} {
+		if _, err := d.Exec(stmt); err != nil {
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
+				return fmt.Errorf("rating migration %q: %w", stmt, err)
 			}
 		}
 	}
@@ -620,15 +644,18 @@ func (d *DB) DeleteGroup(id, userID int64) error {
 func scanBookmark(row interface{ Scan(...any) error }) (model.Bookmark, error) {
 	var b model.Bookmark
 	var icon []byte
-	var pub int
+	var pub, pinned, ratingManual int
 	err := row.Scan(&b.ID, &b.UserID, &b.URL, &b.Title, &b.Description, &b.IconURL,
-		&b.IconMIME, &icon, &pub, &b.ClickCount, &b.LastStatus, &b.LastError,
+		&b.IconMIME, &icon, &pub, &b.ClickCount, &b.Rating, &pinned, &ratingManual,
+		&b.LastStatus, &b.LastError,
 		&b.LastChecked, &b.Metadata, &b.SourceID, &b.CreatedAt, &b.UpdatedAt)
 	b.IsPublic = pub == 1
+	b.Pinned = pinned == 1
+	b.RatingManual = ratingManual == 1
 	return b, err
 }
 
-const bookmarkCols = `id,user_id,url,title,description,icon_url,icon_mime,icon,is_public,click_count,last_status,last_error,last_checked_at,metadata,source_id,created_at,updated_at`
+const bookmarkCols = `id,user_id,url,title,description,icon_url,icon_mime,icon,is_public,click_count,rating,pinned,rating_manual,last_status,last_error,last_checked_at,metadata,source_id,created_at,updated_at`
 
 func (d *DB) BookmarkByID(id int64) (model.Bookmark, error) {
 	return scanBookmark(d.QueryRow("SELECT "+bookmarkCols+" FROM bookmarks WHERE id=?", id))
@@ -749,9 +776,17 @@ func (d *DB) CreateBookmark(b *model.Bookmark) error {
 	if b.IsPublic {
 		pub = 1
 	}
+	pinned, rmanual := 0, 0
+	if b.Pinned {
+		pinned = 1
+	}
+	if b.RatingManual {
+		rmanual = 1
+	}
 	res, err := d.Exec(`INSERT INTO bookmarks(user_id,url,title,description,icon_url,icon_mime,icon,is_public,
-		metadata,source_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-		b.UserID, b.URL, b.Title, b.Description, b.IconURL, b.IconMIME, b.Icon, pub, b.Metadata, b.Source(), now, now)
+		metadata,source_id,rating,pinned,rating_manual,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		b.UserID, b.URL, b.Title, b.Description, b.IconURL, b.IconMIME, b.Icon, pub, b.Metadata, b.Source(),
+		b.Rating, pinned, rmanual, now, now)
 	if err != nil {
 		return err
 	}
@@ -778,6 +813,35 @@ func (d *DB) UpdateBookmark(b *model.Bookmark) error {
 	// clobbering it on a plain metadata edit (left nil).
 	if b.SourceID != nil {
 		if _, err := d.Exec("UPDATE bookmarks SET source_id=? WHERE id=?", *b.SourceID, b.ID); err != nil {
+			return err
+		}
+	}
+	// Rating / pinning follow the same pointer pattern: a nil pointer means
+	// "not sent, keep the stored value". Setting a rating always marks it as
+	// manual so the automatic rating job leaves curated values alone.
+	// RatingAutoSet hands the rating back to the automatic job and recomputes
+	// it immediately from the current health / popularity / freshness.
+	if b.RatingSet != nil || b.PinnedSet != nil || b.RatingAutoSet != nil {
+		rating, rmanual, pinned := b.Rating, 0, 0
+		if b.RatingManual {
+			rmanual = 1
+		}
+		if b.RatingSet != nil {
+			rating, rmanual = *b.RatingSet, 1
+		} else if b.RatingAutoSet != nil && *b.RatingAutoSet {
+			rating, rmanual = model.ComputeRating(b.LastStatus, b.ClickCount, b.LastChecked, util.Now()), 0
+		}
+		if b.PinnedSet != nil {
+			if *b.PinnedSet {
+				pinned = 1
+			}
+		} else {
+			if b.Pinned {
+				pinned = 1
+			}
+		}
+		if _, err := d.Exec("UPDATE bookmarks SET rating=?, rating_manual=?, pinned=? WHERE id=?",
+			rating, rmanual, pinned, b.ID); err != nil {
 			return err
 		}
 	}

@@ -1,6 +1,9 @@
 package model
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Scope constants: 0 is the site-wide public navigation managed by admins/AI,
 // any other value is the user id and means personal favourites.
@@ -130,7 +133,20 @@ type Bookmark struct {
 	Icon        []byte  `json:"-"`
 	IsPublic    bool    `json:"is_public"`
 	ClickCount  int64   `json:"click_count"`
-	LastStatus  int     `json:"last_status"`
+	// Rating is the quality score (higher = better). It drives the default
+	// card ordering together with pinned. See model.ComputeRating for the
+	// automatic rule and the manual/agent override (RatingManual).
+	Rating       int    `json:"rating"`
+	Pinned       bool   `json:"pinned"`
+	RatingManual bool   `json:"rating_manual"`
+	// RatingSet / PinnedSet are update-only inputs: a nil pointer means the
+	// client did not send the field, so the stored value is preserved.
+	// Applying RatingSet also marks the rating as manual (admin/agent curation).
+	RatingSet *int  `json:"rating_set,omitempty"`
+	PinnedSet *bool `json:"pinned_set,omitempty"`
+	// RatingAutoSet hands the rating back to the automatic job (rating_manual=0).
+	RatingAutoSet *bool `json:"rating_auto_set,omitempty"`
+	LastStatus   int    `json:"last_status"`
 	LastError   string  `json:"last_error"`
 	LastChecked int64   `json:"last_checked_at"`
 	Metadata    string  `json:"metadata"`
@@ -172,8 +188,10 @@ func (b *ResolvedBookmark) Resolve(bookmarks map[int64]Bookmark) {
 			}
 			b.IconURL = src.IconURL
 			b.IconMIME = src.IconMIME
-			b.ClickCount = src.ClickCount
-			b.LastStatus = src.LastStatus
+		b.ClickCount = src.ClickCount
+		b.Rating = src.Rating
+		b.Pinned = src.Pinned
+		b.LastStatus = src.LastStatus
 			b.LastError = src.LastError
 			b.LastChecked = src.LastChecked
 			b.CanonicalID = src.ID
@@ -197,6 +215,57 @@ func (b Bookmark) Source() int64 {
 
 // IsSymlink reports whether the bookmark references a canonical source.
 func (b Bookmark) IsSymlink() bool { return b.Source() > 0 }
+
+// ComputeRating derives an automatic quality score in [0,100] from signals the
+// system already tracks, so a fresh install needs no manual curation:
+//
+//   - reachability  (last_status)  up to 40 points; an unreachable or unknown
+//     link earns no health points, which keeps broken sites at the bottom.
+//   - popularity    (click_count)  up to 40 points, logarithmic (log10) and
+//     capped so a single viral link cannot outrank an otherwise solid set.
+//   - freshness     (last_checked) up to 20 points, full marks when checked
+//     within the last week, decaying to zero after a month.
+//
+// The result is deliberately independent of any manual rating: callers that
+// store it set RatingManual=false so an admin or agent can still override it
+// later without the scheduled job fighting them for the value.
+func ComputeRating(lastStatus int, clickCount int64, lastCheckedAt, now int64) int {
+	score := 0
+	switch {
+	case lastStatus >= 400 || lastStatus == 599:
+		// unreachable: no health credit
+	case lastStatus == 0:
+		score += 20 // never probed: give neutral credit, not a full pass
+	default:
+		score += 40 // reachable
+	}
+	// popularity: log10(1+clicks) * ~13.3, capped at 40 (≈1000 clicks).
+	if clickCount > 0 {
+		pts := math.Log10(1 + float64(clickCount)) * 40 / 3
+		if pts > 40 {
+			pts = 40
+		}
+		score += int(pts)
+	}
+	// freshness: 20 pts when checked this week, linear decay to 0 over 30 days
+	if lastCheckedAt > 0 && now > lastCheckedAt {
+		ageDays := float64(now-lastCheckedAt) / 86400
+		if ageDays <= 7 {
+			score += 20
+		} else if ageDays >= 30 {
+			// no freshness credit
+		} else {
+			score += int(20 * (30 - ageDays) / 23)
+		}
+	}
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	return score
+}
 
 type Click struct {
 	ID         int64  `json:"id"`

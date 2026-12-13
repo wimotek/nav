@@ -367,7 +367,7 @@ export function Admin() {
           <div className="max-h-[58vh] overflow-auto"><table className="w-full text-sm">
             <thead className="nav-muted sticky top-0 bg-white text-left text-xs dark:bg-[var(--nav-card)]"><tr>
               <th className="py-2 font-medium">{t('title')}</th><th>{t('url')}</th><th>{t('groups')}</th>
-              <th>{t('visibility')}</th><th />
+              <th title={t('sortHint')}>{t('rating')}</th><th>{t('pinned')}</th><th>{t('visibility')}</th><th />
             </tr></thead>
             <tbody>{pubBookmarks
               .filter((b: any) => pubGroup === 0 || (b.group_ids || []).includes(pubGroup))
@@ -385,6 +385,34 @@ export function Admin() {
                   const g = groups.find(x => x.id === gid)
                   return <span key={gid} className="mr-1 inline-block rounded bg-black/5 px-1.5 py-0.5 text-[11px] dark:bg-white/10">{g?.name || `#${gid}`}</span>
                 })}</td>
+                <td className="pr-3 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <input type="number" min={0} max={100} value={b.rating ?? 0}
+                      aria-label={t('rating')}
+                      onChange={e => {
+                        const v = Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                        setPubBookmarks(ps => ps.map(x => x.id === b.id ? { ...x, rating: v } : x))
+                      }}
+                      onBlur={async e => {
+                        const v = Number(e.target.value) || 0
+                        if (v === (b.rating ?? 0)) return
+                        try { await put(`/api/bookmarks/${b.id}`, { rating: v }); load() } catch (err) { toast.error((err as Error).message); load() }
+                      }}
+                      className="w-14 rounded border border-[var(--nav-line)] bg-transparent px-1.5 py-0.5 text-xs tabular-nums" />
+                    <button
+                      onClick={async () => { try { await put(`/api/bookmarks/${b.id}`, { rating: null }); load() } catch (err) { toast.error((err as Error).message) } }}
+                      className="nav-muted text-[11px] hover:text-[var(--nav-ink)]" title={t('ratingAuto')}>
+                      {t('ratingAuto')}
+                    </button>
+                  </div>
+                </td>
+                <td>
+                  <button role="switch" aria-checked={!!b.pinned}
+                    onClick={async () => { try { await put(`/api/bookmarks/${b.id}`, { pinned: !b.pinned }); load() } catch (e) { toast.error((e as Error).message) } }}
+                    className={b.pinned ? 'text-amber-600' : 'nav-muted'}>
+                    {b.pinned ? `📌 ${t('pinned')}` : t('disabled')}
+                  </button>
+                </td>
                 <td>
                   <button role="switch" aria-checked={!!b.is_public}
                     onClick={async () => { try { await put(`/api/bookmarks/${b.id}`, { is_public: !b.is_public }); load() } catch (e) { toast.error((e as Error).message) } }}

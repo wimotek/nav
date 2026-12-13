@@ -219,6 +219,17 @@ body {
   .nav-side-item .nav-side-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .nav-side-item .nav-side-count { font-size: .68rem; color: var(--nav-muted); font-variant-numeric: tabular-nums; }
   .nav-side-item[data-active='true'] .nav-side-count { color: var(--nav-brand-text); opacity: .75; }
+  /* recursive directory tree */
+  .nav-tree-twist { display: grid; place-items: center; width: 16px; height: 16px; flex: none; color: var(--nav-muted); transition: transform .18s ease; }
+  .nav-tree-twist.is-open { transform: rotate(90deg); }
+  .nav-tree-kids { display: flex; flex-direction: column; gap: 2px; margin-left: .85rem; padding-left: .55rem; border-left: 1px solid var(--nav-line); }
+  .nav-side-item[data-depth='1'] { font-size: .78rem; padding-top: .38rem; padding-bottom: .38rem; }
+  .nav-side-item[data-depth='2'] { font-size: .76rem; padding-top: .34rem; padding-bottom: .34rem; }
+
+  /* breadcrumb trail for nested category selection */
+  .nav-crumbs .nav-crumb-btn { background: transparent; border: 0; padding: 0; color: var(--nav-muted); font: inherit; cursor: pointer; }
+  .nav-crumbs .nav-crumb-btn:hover { color: var(--nav-brand-text); text-decoration: underline; }
+  .nav-crumbs .nav-crumb-sep { color: var(--nav-muted); opacity: .55; margin: 0 .3rem; }
   .nav-side-mark {
     display: grid; place-items: center; flex: none; width: 22px; height: 22px;
     border-radius: 7px; overflow: hidden; font-size: .7rem; font-weight: 700;
@@ -292,6 +303,16 @@ body {
     background: var(--nav-brand-soft); color: var(--nav-brand-text);
   }
   .nav-chip-muted { background: color-mix(in srgb, var(--nav-muted) 12%, transparent); color: var(--nav-muted); }
+
+  /* rating badge on cards */
+  .nav-rating {
+    display: inline-flex; align-items: center; gap: .2rem;
+    padding: .08rem .45rem; border-radius: 999px;
+    font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums;
+    background: color-mix(in srgb, var(--nav-brand) 14%, transparent);
+    color: var(--nav-brand-text);
+  }
+  .nav-rating.is-manual { background: color-mix(in srgb, var(--nav-amber, #f59e0b) 18%, transparent); color: #b45309; }
 
   .nav-segmented {
     display: inline-flex; align-items: center; gap: 2px; padding: 4px;

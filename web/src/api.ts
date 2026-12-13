@@ -35,6 +35,9 @@ export interface Bookmark {
   icon_mime: string
   is_public: boolean
   click_count: number
+  rating?: number
+  pinned?: boolean
+  rating_manual?: boolean
   last_status: number
   last_error: string
   last_checked_at: number

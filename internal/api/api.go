@@ -831,6 +831,11 @@ func (a *API) createBookmark(w http.ResponseWriter, r *http.Request) {
 	if b.Title == "" {
 		b.Title = b.URL
 	}
+	// A rating or pin supplied at create time is an explicit curation, so mark
+	// it manual: the automatic rating job must not overwrite it later.
+	if b.Rating > 0 || b.Pinned {
+		b.RatingManual = true
+	}
 	if err := a.db.CreateBookmark(&b); err != nil {
 		fail(w, 500, err)
 		return
@@ -1097,6 +1102,23 @@ func (a *API) updateBookmark(w http.ResponseWriter, r *http.Request) {
 		} else {
 			b.UserID = u.ID
 		}
+	}
+	// Rating / pinning: pointer semantics (absent = keep stored value).
+	// Symlink rating inherits from the source, so only the pin is a local
+	// override on a linked bookmark. An explicit null rating hands the value
+	// back to the automatic job (rating_manual=0).
+	if v, has := fields["rating"]; has && !linked {
+		if v == nil {
+			auto := true
+			b.RatingAutoSet = &auto
+		} else if iv := intFieldFromAny(v); iv >= 0 {
+			ri := int(iv)
+			b.RatingSet = &ri
+		}
+	}
+	if _, has := fields["pinned"]; has {
+		pv := boolField(fields, "pinned")
+		b.PinnedSet = &pv
 	}
 	if detaching {
 		zero := int64(0)
@@ -2197,6 +2219,61 @@ type rpcRequest struct {
 	ID      any            `json:"id"`
 }
 
+// mcpID coerces a JSON param to a bookmark id (0 when absent/invalid).
+func mcpID(v any) int64 { return intFieldFromAny(v) }
+
+// mcpBool coerces a JSON param to bool (true when absent).
+func mcpBool(v any) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return true
+}
+
+// applyRating curation path shared by the REST update and the MCP set_rating
+// method: it writes the rating, marks it manual so the automatic job leaves it
+// alone, and audits the agent/admin action.
+func (a *API) applyRating(w http.ResponseWriter, u model.User, id int64, rating int) (any, error) {
+	if rating < 0 || rating > 100 {
+		return nil, fmt.Errorf("rating must be 0-100")
+	}
+	b, err := a.db.BookmarkByID(id)
+	if err != nil {
+		return nil, fmt.Errorf("bookmark not found")
+	}
+	if !a.mayWrite(u, b.UserID) {
+		return nil, fmt.Errorf("forbidden")
+	}
+	b.Rating = int(rating)
+	b.RatingManual = true
+	if b.RatingSet == nil {
+		r := b.Rating
+		b.RatingSet = &r
+	}
+	if err := a.db.UpdateBookmark(&b); err != nil {
+		return nil, err
+	}
+	_ = a.db.Audit(u.Username, "bookmark.rate", b.Title, util.JSON(map[string]int{"rating": int(rating)}), "")
+	return map[string]any{"ok": true, "id": b.ID, "rating": b.Rating, "pinned": b.Pinned}, nil
+}
+
+func (a *API) applyPin(w http.ResponseWriter, u model.User, id int64, pin bool) (any, error) {
+	b, err := a.db.BookmarkByID(id)
+	if err != nil {
+		return nil, fmt.Errorf("bookmark not found")
+	}
+	if !a.mayWrite(u, b.UserID) {
+		return nil, fmt.Errorf("forbidden")
+	}
+	b.Pinned = pin
+	b.PinnedSet = &pin
+	if err := a.db.UpdateBookmark(&b); err != nil {
+		return nil, err
+	}
+	_ = a.db.Audit(u.Username, "bookmark.pin", b.Title, util.JSON(map[string]bool{"pinned": pin}), "")
+	return map[string]any{"ok": true, "id": b.ID, "rating": b.Rating, "pinned": b.Pinned}, nil
+}
+
 func (a *API) mcp(w http.ResponseWriter, r *http.Request) {
 	u, ok := currentUser(w, r)
 	if !ok {
@@ -2264,6 +2341,55 @@ func (a *API) mcp(w http.ResponseWriter, r *http.Request) {
 	case "nav.check_link", "links/check":
 		res := health.Probe(fmt.Sprint(req.Params["url"]), a.cfg.AllowLANProbe)
 		result = res
+	case "nav.set_rating", "bookmarks/set_rating":
+		// Agent curation: set a manual rating on a bookmark. Manual ratings
+		// are never overwritten by the automatic rating job.
+		id := mcpID(req.Params["id"])
+		rating := int(intFieldFromAny(req.Params["rating"]))
+		res, e := a.applyRating(w, u, id, rating)
+		result, err = res, e
+	case "nav.set_pin", "bookmarks/set_pin":
+		id := mcpID(req.Params["id"])
+		pin := true
+		if v, ok := req.Params["pin"]; ok {
+			pin = mcpBool(v)
+		}
+		res, e := a.applyPin(w, u, id, pin)
+		result, err = res, e
+	case "nav.reorder", "bookmarks/reorder":
+		// Bulk curation: [{id, rating?, pinned?}] in one call so an agent can
+		// maintain a whole section without one round-trip per bookmark.
+		ids := []int64{}
+		if raw, e2 := json.Marshal(req.Params["ids"]); e2 == nil {
+			type patch struct {
+				ID     int64 `json:"id"`
+				Rating *int  `json:"rating"`
+				Pinned *bool `json:"pinned"`
+			}
+			var patches []patch
+			if e2 := json.Unmarshal(raw, &patches); e2 == nil {
+				applied := 0
+				for _, p := range patches {
+					if p.Rating != nil {
+						if _, e3 := a.applyRating(w, u, p.ID, *p.Rating); e3 == nil {
+							applied++
+						}
+						ids = append(ids, p.ID)
+					}
+					if p.Pinned != nil {
+						if _, e3 := a.applyPin(w, u, p.ID, *p.Pinned); e3 == nil {
+							applied++
+						}
+						ids = append(ids, p.ID)
+					}
+				}
+				result = map[string]any{"applied": applied, "ids": ids}
+			} else {
+				err = e2
+			}
+		} else {
+			err = fmt.Errorf("ids must be an array")
+		}
 	case "nav.stats", "stats/summary":
 		clicks, e := a.db.ListClicks(util.Now()-30*86400, 10000, 0)
 		byCountry := map[string]int{}
@@ -2289,7 +2415,7 @@ func (a *API) prompt(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"system_prompt": fmt.Sprintf(`You are the assistant for this Nav instance (%s).
-Capabilities: list/search personal bookmarks, add bookmarks, check link availability and summarise click analytics.
+Capabilities: list/search personal bookmarks, add bookmarks, check link availability, summarise click analytics, and maintain quality ratings / pins.
 Tools: call POST %s/api/mcp/webhook with JSON-RPC 2.0 and one of these methods:
 - nav.list_bookmarks  -> all bookmarks visible to the current token
 - nav.search {query}  -> substring search over title/description/url
@@ -2297,9 +2423,13 @@ Tools: call POST %s/api/mcp/webhook with JSON-RPC 2.0 and one of these methods:
 - nav.check_link {url} -> HTTP probe result, redirect chain and error
 - nav.stats           -> 30-day click totals grouped by country
 - nav.layout_set {scope,items} -> arrange canvas cards (site scope requires admin)
+- nav.set_rating {id,rating} -> set a manual rating 0-100 (never auto-overwritten; cards sort by rating desc within a group)
+- nav.set_pin {id,pin}  -> pin a bookmark to the top of its groups (pin=true/false)
+- nav.reorder {ids:[{id,rating,pinned},...]} -> bulk rate/pin several bookmarks in one call
+Ratings: an automatic job scores unrated bookmarks daily from reachability + popularity + freshness; use set_rating / reorder to override or curate. Pinned items always come first.
 Always confirm before creating or deleting anything. Respect privacy: never expose another user's private bookmarks.`, issuer, issuer),
 		"endpoint": issuer + "/api/mcp/webhook",
-		"methods":  []string{"nav.list_bookmarks", "nav.search", "nav.add_bookmark", "nav.check_link", "nav.stats", "nav.layout_set"},
+		"methods":  []string{"nav.list_bookmarks", "nav.search", "nav.add_bookmark", "nav.check_link", "nav.stats", "nav.layout_set", "nav.set_rating", "nav.set_pin", "nav.reorder"},
 	})
 }
 
@@ -2387,6 +2517,40 @@ func (a *API) RegisterJobs() {
 	a.sched.Register("backup", func() (string, error) {
 		path, err := a.db.Backup()
 		return path, err
+	})
+	a.sched.Register("auto-rate", func() (string, error) {
+		// Refresh the automatic rating for every bookmark nobody curated by
+		// hand. rating_manual=0 means "rule-owned": an admin edit or an agent
+		// MCP call flips it to 1 and the job leaves those values alone.
+		// Symlinks (source_id>0) inherit the source's rating at read time, so
+		// their own rows are never scored.
+		rows, err := a.db.Query("SELECT id, last_status, click_count, last_checked_at, source_id FROM bookmarks WHERE rating_manual=0 AND source_id=0")
+		if err != nil {
+			return "", err
+		}
+		type target struct {
+			id, lastStatus, lastChecked, sourceID int64
+			clicks                                int64
+		}
+		targets := []target{}
+		for rows.Next() {
+			var t target
+			_ = rows.Scan(&t.id, &t.lastStatus, &t.clicks, &t.lastChecked, &t.sourceID)
+			targets = append(targets, t)
+		}
+		rows.Close()
+		now := util.Now()
+		changed, top := 0, 0
+		for _, t := range targets {
+			s := model.ComputeRating(int(t.lastStatus), t.clicks, t.lastChecked, now)
+			if s > top {
+				top = s
+			}
+			if _, err := a.db.Exec("UPDATE bookmarks SET rating=? WHERE id=? AND rating<>?", s, t.id, s); err == nil {
+				changed++
+			}
+		}
+		return fmt.Sprintf("scored=%d changed=%d top=%d", len(targets), changed, top), nil
 	})
 }
 
