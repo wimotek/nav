@@ -223,14 +223,6 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     try { return JSON.parse(localStorage.getItem('nav.collapsed') || '{}') } catch { return {} }
   })
   const [revealed, setRevealed] = useState<Record<string, boolean>>({})
-  // Which directory-tree branches are expanded in the left rail (per scope).
-  // Default-open the top level so the tree is navigable without extra clicks.
-  const [treeOpen, setTreeOpen] = useState<Record<string, boolean>>(() => {
-    const init: Record<string, boolean> = {}
-    for (const g of (data.groups || [])) if (g.parent_id === 0) init[`mine:tree:${g.id}`] = true
-    for (const g of (data.site_groups || [])) if (g.parent_id === 0) init[`site:tree:${g.id}`] = true
-    return init
-  })
 
   useEffect(() => {
     if (!user) {
@@ -294,8 +286,6 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   const activeGroups = scope === 'site' ? (data.site_groups || []) : (data.groups || [])
   const activeLayout = scope === 'site' ? (data.site_layout || []) : (data.layout || [])
   const resultCount = user ? myItems.length + (includeSiteInSearch ? siteItems.length : 0) : siteItems.length
-  const healthyCount = (data.bookmarks || []).filter(b => b.last_status === 0 || b.last_status < 400).length
-  const today = new Date().toLocaleDateString(locale, { weekday: 'long', month: 'long', day: 'numeric' })
 
   // children index + rolled-up counts so the rail can show "category → N sites"
   // without walking the whole tree on every render.
@@ -326,23 +316,6 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
   // Sidebar selection is scoped to the current mode; switching scope resets it.
   // Any group in the active tree (not just top-level categories) is selectable.
   const currentCat = activeGroups.some(g => g.id === activeCat) ? activeCat : 0
-
-  // Auto-expand the branch that contains the selected group so a deep node is
-  // never selected-but-hidden. Runs only when the selection changes.
-  useEffect(() => {
-    if (currentCat === 0) return
-    let gid = currentCat
-    const parentOf = (id: number) => activeGroups.find(g => g.id === id)?.parent_id ?? 0
-    setTreeOpen(prev => {
-      let changed = false
-      const next = { ...prev }
-      while (gid && (gid = parentOf(gid))) {
-        const key = `${scope}:tree:${gid}`
-        if (!next[key]) { next[key] = true; changed = true }
-      }
-      return changed ? next : prev
-    })
-  }, [currentCat, scope, activeGroups])
 
   const openNew = (presetGroupId?: number, presetOwnerId?: number) => {
     const owner = presetOwnerId !== undefined
@@ -701,86 +674,49 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
     )
   }
 
-  // Recursive directory tree for the left rail: every group level is a
-  // collapsible node; the leaf groups still select their bookmarks on the right.
-  const treeNodes = (parent: number, depth: number): React.ReactNode[] =>
-    (childrenOf.get(parent) || []).map(g => {
-      const kids = childrenOf.get(g.id) || []
-      const key = `${scope}:tree:${g.id}`
-      const open = !!treeOpen[key]
-      return (
-        <div key={g.id}>
-          <button type="button" className="nav-side-item" data-active={currentCat === g.id}
-            data-depth={depth} title={g.name}
-            onClick={() => { setActiveCat(g.id); if (kids.length) setTreeOpen(p => ({ ...p, [key]: !p[key] })) }}>
-            {kids.length > 0
-              ? <span className={`nav-tree-twist ${open ? 'is-open' : ''}`}><Svg className="h-3 w-3">{ICON_CHEVRON}</Svg></span>
-              : <span className="nav-tree-twist" aria-hidden />}
-            {depth === 0 && <Mark icon={g.icon} name={g.name} />}
-            <span className="nav-side-name">{g.name}</span>
-            <span className="nav-side-count">{counts.get(g.id) || 0}</span>
-          </button>
-          {open && kids.length > 0 && <div className="nav-tree-kids">{treeNodes(g.id, depth + 1)}</div>}
-        </div>
-      )
-    })
-
-  const rail = (
-    <aside className="nav-side" aria-label={t('categories')}>
-      <div className="nav-side-head">{t('categories')}<span>{activeGroups.length}</span></div>
-      <div className="nav-side-list">
-        <button type="button" className="nav-side-item" data-active={currentCat === 0}
-          onClick={() => setActiveCat(0)}>
-          <span className="nav-side-mark"><Svg className="h-3.5 w-3.5">{ICON_GRID}</Svg></span>
-          <span className="nav-side-name">{scope === 'site' ? t('allSites') : t('all')}</span>
-          <span className="nav-side-count">{activeItems.length}</span>
+  // Top category nav: top-level groups as chips; when one is active its
+  // direct children appear as secondary chips. Replaces the old left rail so
+  // the full content width is available and navigation never needs scrolling.
+  const activeTop = categories.find(c => {
+    if (currentCat === 0) return false
+    let gid = currentCat
+    while (gid > 0) {
+      if (gid === c.id) return true
+      gid = activeGroups.find(g => g.id === gid)?.parent_id ?? 0
+    }
+    return false
+  })
+  const catNav = categories.length >= 2 && (
+    <nav className="nav-catenav" aria-label={t('categories')}>
+      <button type="button" className="nav-catenav-item" data-active={currentCat === 0}
+        onClick={() => setActiveCat(0)}>
+        <Svg className="h-3.5 w-3.5">{ICON_GRID}</Svg>
+        <span>{scope === 'site' ? t('allSites') : t('all')}</span>
+        <span className="nav-catenav-count">{activeItems.length}</span>
+      </button>
+      {categories.map(c => (
+        <button key={c.id} type="button" className="nav-catenav-item" data-active={currentCat === c.id}
+          onClick={() => setActiveCat(c.id)}>
+          <Mark icon={c.icon} name={c.name} />
+          <span>{c.name}</span>
+          <span className="nav-catenav-count">{counts.get(c.id) || 0}</span>
         </button>
-        {treeNodes(0, 0)}
-      </div>
-      <div className="nav-side-card">
-        <dl><dt>{t('statsLinks')}</dt><dd>{(data.bookmarks || []).length}</dd></dl>
-        <dl><dt>{t('statsGroups')}</dt><dd>{activeGroups.length}</dd></dl>
-        <dl><dt>{t('statsHealthy')}</dt><dd>{healthyCount}</dd></dl>
-        {user && (
-          <div className="mt-3 flex flex-col gap-1.5">
-            <button className="nav-btn nav-btn-primary w-full !py-1.5 !text-xs" onClick={() => openNew()}>+ {t('addBookmark')}</button>
-            <button className="nav-btn nav-btn-ghost w-full !py-1.5 !text-xs" onClick={() => setGroupForm({ name: '', parent_id: 0, icon: '' })}>+ {t('addGroup')}</button>
-          </div>
-        )}
-      </div>
-    </aside>
+      ))}
+      {activeTop && (childrenOf.get(activeTop.id) || []).map(c => (
+        <button key={c.id} type="button" className="nav-catenav-sub" data-active={currentCat === c.id}
+          onClick={() => setActiveCat(c.id)}>
+          {c.name}
+          <span className="nav-catenav-count">{counts.get(c.id) || 0}</span>
+        </button>
+      ))}
+    </nav>
   )
 
   return (
     <div className={`tpl-${template}`}>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 flex items-baseline gap-2">
-          <h1 className="nav-hero-title text-xl font-bold sm:text-2xl">{data.settings?.site_name || 'Nav'}</h1>
-          <span className="nav-chip max-sm:hidden">{user ? `@${user.username}` : 'PUBLIC'}</span>
-          <span className="nav-muted hidden text-xs sm:inline">{today}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 max-sm:hidden">
-          <span className="nav-chip nav-chip-muted">{(data.bookmarks || []).length} {t('statsLinks')}</span>
-          <span className="nav-chip nav-chip-muted">{activeGroups.length} {t('statsGroups')}</span>
-          <span className="nav-chip nav-chip-muted">{healthyCount} {t('statsHealthy')}</span>
-        </div>
-      </div>
-
-      <div className="nav-search mb-4">
-        <Svg className="nav-muted h-5 w-5 shrink-0">{ICON_SEARCH}</Svg>
-        <input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)}
-          placeholder={t('search')} aria-label={t('search')} title={t('shortcut')} />
-        {searching && <>
-          <span className="nav-muted hidden whitespace-nowrap text-xs sm:inline">{resultCount} {t('results')}</span>
-          <button type="button" className="nav-icon-btn" title={t('clear')} aria-label={t('clear')}
-            onClick={() => { setQuery(''); searchRef.current?.focus() }}>
-            <Svg>{ICON_REMOVE}</Svg>
-          </button>
-        </>}
-        <kbd className="nav-kbd max-sm:hidden" title={t('shortcut')}>/</kbd>
-      </div>
-
-      <div className="mb-6 flex flex-wrap items-center gap-3">
+      {/* Compact toolbar: scope switch on the left, primary actions on the right.
+          The site brand already lives in the app header, so no redundant hero. */}
+      <div className="mb-4 flex flex-wrap items-center gap-3">
         {user && !searching && (
           <div className="nav-segmented" role="tablist" aria-label={t('scopeHint')}>
             <button type="button" role="tab" aria-selected={scope === 'site'} data-active={scope === 'site'}
@@ -815,6 +751,20 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
         </div>
       </div>
 
+      <div className="nav-search mb-4">
+        <Svg className="nav-muted h-5 w-5 shrink-0">{ICON_SEARCH}</Svg>
+        <input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)}
+          placeholder={t('search')} aria-label={t('search')} title={t('shortcut')} />
+        {searching && <>
+          <span className="nav-muted hidden whitespace-nowrap text-xs sm:inline">{resultCount} {t('results')}</span>
+          <button type="button" className="nav-icon-btn" title={t('clear')} aria-label={t('clear')}
+            onClick={() => { setQuery(''); searchRef.current?.focus() }}>
+            <Svg>{ICON_REMOVE}</Svg>
+          </button>
+        </>}
+        <kbd className="nav-kbd max-sm:hidden" title={t('shortcut')}>/</kbd>
+      </div>
+
       {searching
         ? (resultCount === 0 ? emptyState(true) : <>
             {user && searchSection(t('searchMineResults'), myItems, 'mine')}
@@ -822,9 +772,7 @@ export function Home({ data, user, onReload }: { data: Bootstrap; user: User | n
           </>)
         : (template === 'canvas'
             ? scopeView()
-            : categories.length >= 2
-              ? <div className="nav-home-grid">{rail}<div className="min-w-0">{scopeView()}</div></div>
-              : scopeView())}
+            : <div className="nav-home-grid">{catNav}<div className="min-w-0">{scopeView()}</div></div>)}
 
       <Dialog open={!!form} onClose={() => setForm(null)} title={form?.id ? t('edit') : t('addBookmark')}
         footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setForm(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={save}>{t('save')}</button></>}>

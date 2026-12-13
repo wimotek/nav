@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { api, del, post, put, type Group, type User } from '../api'
 import { useI18n } from '../i18n'
 import { Dialog } from '../components/Dialog'
@@ -109,6 +109,9 @@ export function Admin() {
       setForm(row
         ? { url: row.url, title: row.title, description: row.description || '', icon_url: row.icon_url || '', group_ids: row.group_ids || [], is_public: !!row.is_public }
         : { url: '', title: '', description: '', icon_url: '', group_ids: [], is_public: true })
+    } else if (kind === 'pubgroup') {
+      // Public-nav (user_id=0) group editor. Parent options are the site groups.
+      setForm({ name: '', icon: '', parent_id: 0, user_id: 0, sort: 0, source_group_id: 0 })
     } else if (kind === 'client') {
       setForm({ id: '', name: '', redirect_uris: JSON.stringify([`${location.origin}/auth/callback`]), grant_types: 'authorization_code,refresh_token' })
     } else {
@@ -140,6 +143,9 @@ export function Admin() {
           name: String(form.name || '').trim(),
         })
         res.existed ? toast.info(t('mountExists')) : toast.success(t('mountOK'))
+      } else if (dialog === 'pubgroup') {
+        await post('/api/groups', { name: String(form.name || '').trim(), icon: String(form.icon || ''), parent_id: Number(form.parent_id) || 0, user_id: 0, sort: Number(form.sort) || 0 })
+        toast.success(t('createOK'))
       } else if (dialog === 'pubbookmark') {
         const body: any = {
           url: String(form.url || '').trim(),
@@ -259,6 +265,44 @@ export function Admin() {
     navigator.clipboard?.writeText(text).then(() => toast.info(t('copied'))).catch(() => toast.warning(text))
   }
 
+  // Groups tab: the flat list hid the hierarchy (children only got a 3px
+  // indent). Build a per-owner tree instead: public (user_id=0) first, then
+  // each user's groups under their own section, children nested by depth.
+  const groupChildren = new Map<number, Group[]>()
+  for (const g of groups) {
+    const arr = groupChildren.get(g.parent_id) || []
+    arr.push(g)
+    groupChildren.set(g.parent_id, arr)
+  }
+  for (const arr of groupChildren.values()) arr.sort((a, b) => a.sort - b.sort || a.id - b.id)
+  const groupOwners = [0, ...Array.from(new Set(groups.map(g => g.user_id).filter(id => id !== 0))).sort((a, b) => a - b)]
+  const groupRows = (owner: number, parentId: number, depth: number): ReactNode[] => {
+    const rows: ReactNode[] = []
+    for (const g of (groupChildren.get(parentId) || []).filter(x => x.user_id === owner)) {
+      rows.push(
+        <li key={g.id} className="flex items-center gap-3 py-2 text-sm" style={{ paddingLeft: depth * 18 }}>
+          <span className="nav-muted flex h-5 w-5 shrink-0 items-center justify-center rounded bg-black/5 text-[11px] dark:bg-white/10">
+            {/^https?:\/\//.test(g.icon || '') ? g.name.slice(0, 1) : (g.icon || g.name.slice(0, 1))}
+          </span>
+          <span className="flex-1 truncate">
+            {g.name}
+            {g.source_group_id && g.source_group_id > 0 && (
+              <span className={`nav-chip ms-2 !text-[10px] ${g.source_missing ? '!bg-rose-500/15 !text-rose-500' : ''}`}>
+                {g.source_missing ? t('sourceMissing') : `${t('mountedBadge')} · ${g.source_owner || `#${g.source_group_id}`}`}
+              </span>
+            )}
+          </span>
+          <button onClick={() => openDialog('group', g)} className="shrink-0 text-xs">{t('edit')}</button>
+          <button onClick={() => remove(`/api/groups/${g.id}`)} className="shrink-0 text-xs text-rose-500">
+            {g.source_group_id ? t('unmount') : t('remove')}
+          </button>
+        </li>
+      )
+      rows.push(...groupRows(owner, g.id, depth + 1))
+    }
+    return rows
+  }
+
   const maxFree = stats?.max_free_users || 99
   const ssoConfigured = !!(settings.oauth_issuer && settings.oauth_client_id)
   const ssoLinked = !!settings.oauth_enabled
@@ -323,25 +367,20 @@ export function Admin() {
         </div>
         {groups.length === 0 ? <p className="nav-muted py-6 text-center text-sm">{t('adminEmpty')}</p> : <>
           <div className="nav-muted mb-2 flex gap-4 text-xs"><span>{t('publicGroups')}: {groups.filter(g => !g.user_id).length}</span><span>{t('myGroups')}: {groups.filter(g => !!g.user_id).length}</span></div>
-          <ul className="nav-line max-h-[55vh] divide-y overflow-y-auto">{groups.map(g =>
-            <li key={g.id} className="flex items-center gap-3 py-2 text-sm">
-              <span className="nav-muted flex h-5 w-5 shrink-0 items-center justify-center rounded bg-black/5 text-[11px] dark:bg-white/10">
-                {/^https?:\/\//.test(g.icon || '') ? g.name.slice(0, 1) : (g.icon || g.name.slice(0, 1))}
-              </span>
-              <span className={g.parent_id ? 'flex-1 truncate pl-3' : 'flex-1 truncate'}>
-                {g.parent_id ? '⤷ ' : ''}{g.name}
-                {g.source_group_id && g.source_group_id > 0 && (
-                  <span className={`nav-chip ms-2 !text-[10px] ${g.source_missing ? '!bg-rose-500/15 !text-rose-500' : ''}`}>
-                    {g.source_missing ? t('sourceMissing') : `${t('mountedBadge')} · ${g.source_owner || `#${g.source_group_id}`}`}
-                  </span>
-                )}
-              </span>
-              <span className="nav-muted shrink-0 text-xs">{g.user_id ? `${t('myGroups')} #${g.user_id}` : ''}</span>
-              <button onClick={() => openDialog('group', g)} className="shrink-0 text-xs">{t('edit')}</button>
-              <button onClick={() => remove(`/api/groups/${g.id}`)} className="shrink-0 text-xs text-rose-500">
-                {g.source_group_id ? t('unmount') : t('remove')}
-              </button>
-            </li>)}</ul>
+          <div className="max-h-[55vh] overflow-y-auto">
+            {groupOwners.map(owner => {
+              const roots = (groupChildren.get(0) || []).filter(x => x.user_id === owner)
+              if (roots.length === 0) return null
+              return (
+                <div key={owner} className="mb-3">
+                  <p className="nav-muted mb-1 text-[11px] font-medium uppercase tracking-wide">
+                    {owner === 0 ? t('publicNav') : `${t('myGroups')} #${owner}`}
+                  </p>
+                  <ul className="nav-line divide-y">{groupRows(owner, 0, 0)}</ul>
+                </div>
+              )
+            })}
+          </div>
         </>}
       </section>}
 
@@ -351,7 +390,10 @@ export function Admin() {
             <h2 className="font-semibold">{t('publicNavManage')}</h2>
             <p className="nav-muted mt-1 text-xs">{t('publicNavHint')}</p>
           </div>
-          <button className="nav-btn nav-btn-primary" onClick={() => openDialog('pubbookmark')}>+ {t('publicNavAdd')}</button>
+          <div className="flex flex-wrap gap-2">
+            <button className="nav-btn nav-btn-ghost" onClick={() => openDialog('pubgroup')}>+ {t('publicNavAddGroup')}</button>
+            <button className="nav-btn nav-btn-primary" onClick={() => openDialog('pubbookmark')}>+ {t('publicNavAdd')}</button>
+          </div>
         </div>
         <div className="mb-3 flex flex-wrap items-center gap-3 text-xs">
           <span className="nav-muted">{t('groupFilter')}:</span>
@@ -610,7 +652,7 @@ export function Admin() {
       </section>}
 
       <Dialog open={!!dialog} onClose={() => setDialog(null)}
-        title={dialog === 'mount' ? t('mountTitlePublic') : dialog === 'pubbookmark' ? (editing ? t('publicNavEdit') : t('publicNavAdd')) : `${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
+        title={dialog === 'mount' ? t('mountTitlePublic') : dialog === 'pubgroup' ? (editing ? t('edit') : t('publicNavAddGroup')) : dialog === 'pubbookmark' ? (editing ? t('publicNavEdit') : t('publicNavAdd')) : `${editing ? t('edit') : t('create')} · ${dialog === 'user' ? t('users') : dialog === 'group' ? t('groups') : dialog === 'client' ? t('clients') : t('tokens')}`}
         footer={<><button className="nav-btn nav-btn-ghost" onClick={() => setDialog(null)}>{t('cancel')}</button><button className="nav-btn nav-btn-primary" onClick={submit}>{t('save')}</button></>}>
         {dialog === 'user' && <>
           <Field label={t('username')}><TextInput value={editing ? editing.username : (form.username || '')} onChange={e => setForm({ ...form, username: e.target.value })} disabled={!!editing} /></Field>
@@ -655,6 +697,19 @@ export function Admin() {
             </select>
           </Field>
           <Field label="Owner (0 = public)"><TextInput type="number" value={form.user_id || 0} onChange={e => setForm({ ...form, user_id: Number(e.target.value), parent_id: 0 })} /></Field>
+        </>}
+        {dialog === 'pubgroup' && <>
+          <Field label={t('title')}><TextInput value={form.name || ''} onChange={e => setForm({ ...form, name: e.target.value })} /></Field>
+          <Field label="Icon"><TextInput value={form.icon || ''} onChange={e => setForm({ ...form, icon: e.target.value })} /></Field>
+          <Field label={t('parentGroup')}>
+            <select className="nav-select" value={form.parent_id || 0} onChange={e => setForm({ ...form, parent_id: Number(e.target.value) })}>
+              <option value={0}>{t('mountRoot')}</option>
+              {groups.filter(g => !g.user_id).map(g => (
+                <option key={g.id} value={g.id}>{g.parent_id ? `⤷ ${g.name}` : g.name}</option>
+              ))}
+            </select>
+          </Field>
+          <p className="nav-muted text-xs">{t('publicScopeNote')}</p>
         </>}
         {dialog === 'pubbookmark' && <>
           <Field label={t('url')} hint="https://…"><TextInput value={form.url || ''} placeholder="https://example.com" onChange={e => setForm({ ...form, url: e.target.value })} disabled={!!editing && !!editing.linked} /></Field>
