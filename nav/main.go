@@ -18,6 +18,7 @@ import (
 	"github.com/wimotek/nav/internal/config"
 	"github.com/wimotek/nav/internal/db"
 	"github.com/wimotek/nav/internal/probe"
+	"github.com/wimotek/nav/internal/tlsutil"
 )
 
 //go:embed all:web/dist
@@ -27,6 +28,15 @@ func main() {
 	cfg := config.Load()
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		log.Fatalf("[nav] failed to initialize data dir %s: %v", cfg.DataDir, err)
+	}
+
+	if !cfg.DisableTLS {
+		certFile, keyFile, err := tlsutil.EnsureTLSCertificates(cfg.CertsDir, cfg.DataDir, cfg.TLSCommonName)
+		if err != nil {
+			log.Fatalf("[nav] failed to initialize TLS certificates: %v", err)
+		}
+		cfg.TLSCertFile = certFile
+		cfg.TLSKeyFile = keyFile
 	}
 
 	store, err := db.Open(cfg)

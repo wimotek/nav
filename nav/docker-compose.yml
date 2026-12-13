@@ -24,5 +24,5 @@ services:
     volumes:
       - ./data:/data
       # Mount real TLS certificates read-only (fullchain.pem + privkey.pem or fullchain + prikey).
-      # If left empty or omitted, entrypoint generates a self-signed certificate in /data/certs.
+      # If left empty or omitted, the Go binary automatically generates a self-signed certificate in /data/certs.
       - ./certs:/certs:ro
