@@ -1,49 +1,28 @@
-name: nav
-
-# ==============================================================================
-# 生产环境 Docker Compose
-# ==============================================================================
 services:
   nav:
     build:
       context: .
       dockerfile: Dockerfile
     image: nav:latest
+    container_name: nav
     restart: unless-stopped
+    user: "1000:1000"
     ports:
       - "8443:8443"
-      # - "80:80"                      # 可选：配置 HTTP 明文重定向或监听
     environment:
-      # ---------- 基础配置 ----------
-      NAV_ADDR: ":8443"
-      # 外部访问地址（可选）：安装向导自动取浏览器地址(location.origin)并写入 nav.env，
-      # 仅反向代理等特殊场景才需在后台「站点设置」里修改。
-      # NAV_ISSUER: "https://nav.example.com"
-      NAV_DATA_DIR: "/data"
-      NAV_CERT_DIR: "/certs"
-      NAV_ALLOW_LAN_PROBE: "true"
-
-      # ---------- 可选：数据库模式（默认 sqlite；启用 mysql 请取消注释） ----------
-      # NAV_DB_MODE: "mysql"
-      # NAV_MYSQL_DSN: "nav_user:nav_password@tcp(mysql:3306)/nav?parseTime=true"
-
-      # ---------- 可选：Redis 缓存（留空则自动回退使用内置 SQL Cache） ----------
-      # NAV_REDIS_ADDR: "redis:6379"
-      # NAV_REDIS_PASSWORD: ""
-      # NAV_REDIS_DB: "0"
-
-      # ---------- 可选：Cloudflare Turnstile 防人机 ----------
-      # NAV_TURNSTILE_SECRET: ""
-
-      # ---------- 可选：统一登录（wimotek / OIDC SSO）首次引导注入 ----------
-      # NAV_OAUTH_ISSUER: "https://auth.wimotek.com"
-      # NAV_OAUTH_CLIENT_ID: "wimotek_xxx"
-      # NAV_OAUTH_CLIENT_SECRET: "your_secret"
-      # NAV_OAUTH_REDIRECT_URI: "https://nav.example.com/auth/callback"
+      NAV_DATA_DIR: /data
+      NAV_CERTS_DIR: /certs
+      NAV_DB_DRIVER: sqlite3
+      NAV_DB_DSN: /data/nav.db
+      NAV_ALLOW_LAN_PROBE: "false"
+      APP_URL: "https://nav.example.com"
+      WIMOTEK_ISSUER: "https://auth.wimotek.com"
+      WIMOTEK_CLIENT_ID: "${WIMOTEK_CLIENT_ID:-}"
+      WIMOTEK_CLIENT_SECRET: "${WIMOTEK_CLIENT_SECRET:-}"
+      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
     volumes:
-      - nav-data:/data
-      # 挂载 SSL 证书目录（放入 fullchain.pem 与 privkey.pem；若为空或未挂载则系统自签证书）
+      - ./data:/data
+      # Mount real TLS certificates read-only (fullchain.pem + privkey.pem or fullchain + prikey).
+      # If left empty or omitted, entrypoint generates a self-signed certificate in /data/certs.
       - ./certs:/certs:ro
-
-volumes:
-  nav-data:
