@@ -186,3 +186,179 @@ func Check(ctx context.Context, rawURL string, allowLan bool) Result {
 
 	return Result{OK: false, FinalURL: curURL.String(), MethodUsed: methodUsed, Retried: retried, LatencyMS: time.Since(start).Milliseconds(), Error: "too_many_redirects"}
 }
+
+const MaxEndpointsPerProbe = 12
+
+type EndpointCheckInput struct {
+	ID              int64  `json:"id,omitempty"`
+	URL             string `json:"url"`
+	Label           string `json:"label,omitempty"`
+	IsDefault       bool   `json:"is_default"`
+	SkipHealthCheck bool   `json:"skip_health_check"`
+}
+
+type EndpointCheckResult struct {
+	ID              int64  `json:"id,omitempty"`
+	URL             string `json:"url"`
+	Label           string `json:"label,omitempty"`
+	IsDefault       bool   `json:"is_default"`
+	SkipHealthCheck bool   `json:"skip_health_check"`
+	HealthStatus    string `json:"health_status"` // ok | unreachable | skipped | unknown
+	StatusCode      int    `json:"status_code,omitempty"`
+	FinalURL        string `json:"final_url,omitempty"`
+	MethodUsed      string `json:"method_used,omitempty"`
+	Retried         bool   `json:"retried,omitempty"`
+	LatencyMS       int64  `json:"latency_ms,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+type AggregatedHealth struct {
+	Status             string `json:"status"` // ok | degraded | unreachable | unknown
+	Code               *int   `json:"code"`
+	Error              string `json:"error,omitempty"`
+	Total              int    `json:"total"`
+	OKCount            int    `json:"ok_count"`
+	UnreachableCount   int    `json:"unreachable_count"`
+	SkippedCount       int    `json:"skipped_count"`
+	UnknownCount       int    `json:"unknown_count"`
+	DefaultUnreachable bool   `json:"default_unreachable"`
+}
+
+// AggregateHealth computes the 4-state bookmark health status:
+// - all evaluated ok -> "ok"
+// - mix of ok and unreachable -> "degraded" (4th state)
+// - all evaluated unreachable -> "unreachable"
+// - none evaluated (all skipped/unknown) -> "unknown"
+func AggregateHealth(results []EndpointCheckResult) AggregatedHealth {
+	agg := AggregatedHealth{
+		Status: "unknown",
+		Total:  len(results),
+	}
+	if len(results) == 0 {
+		return agg
+	}
+
+	var defaultEp *EndpointCheckResult
+	var firstErr string
+	var firstCode *int
+
+	for i := range results {
+		ep := &results[i]
+		if ep.IsDefault && defaultEp == nil {
+			defaultEp = ep
+		}
+		if ep.SkipHealthCheck || ep.HealthStatus == "skipped" {
+			agg.SkippedCount++
+			continue
+		}
+		switch ep.HealthStatus {
+		case "ok":
+			agg.OKCount++
+		case "unreachable":
+			agg.UnreachableCount++
+			if ep.IsDefault {
+				agg.DefaultUnreachable = true
+			}
+			if firstErr == "" {
+				if ep.Error != "" {
+					firstErr = ep.Error
+				} else if ep.StatusCode > 0 {
+					firstErr = fmt.Sprintf("HTTP %d", ep.StatusCode)
+				} else {
+					firstErr = "unreachable"
+				}
+			}
+			if firstCode == nil && ep.StatusCode > 0 {
+				c := ep.StatusCode
+				firstCode = &c
+			}
+		default:
+			agg.UnknownCount++
+		}
+	}
+
+	if defaultEp == nil {
+		defaultEp = &results[0]
+	}
+
+	if agg.OKCount > 0 && agg.UnreachableCount > 0 {
+		agg.Status = "degraded"
+		if agg.DefaultUnreachable && defaultEp.StatusCode > 0 {
+			c := defaultEp.StatusCode
+			agg.Code = &c
+		} else {
+			agg.Code = firstCode
+		}
+		if agg.DefaultUnreachable {
+			agg.Error = fmt.Sprintf("默认线路异常（%d/%d 可用）", agg.OKCount, agg.OKCount+agg.UnreachableCount)
+		} else {
+			agg.Error = fmt.Sprintf("部分备用线路异常（%d/%d 可用）", agg.OKCount, agg.OKCount+agg.UnreachableCount)
+		}
+		return agg
+	}
+
+	if agg.OKCount > 0 && agg.UnreachableCount == 0 {
+		agg.Status = "ok"
+		if defaultEp.StatusCode > 0 {
+			c := defaultEp.StatusCode
+			agg.Code = &c
+		}
+		return agg
+	}
+
+	if agg.UnreachableCount > 0 && agg.OKCount == 0 {
+		agg.Status = "unreachable"
+		agg.Code = firstCode
+		agg.Error = firstErr
+		return agg
+	}
+
+	agg.Status = "unknown"
+	return agg
+}
+
+// CheckEndpoints probes up to MaxEndpointsPerProbe URLs, honoring SkipHealthCheck and allowLan,
+// and returns per-endpoint results together with their 4-state aggregated health summary.
+func CheckEndpoints(ctx context.Context, inputs []EndpointCheckInput, allowLan bool) ([]EndpointCheckResult, AggregatedHealth) {
+	limit := len(inputs)
+	if limit > MaxEndpointsPerProbe {
+		limit = MaxEndpointsPerProbe
+	}
+	results := make([]EndpointCheckResult, 0, limit)
+	for i := 0; i < limit; i++ {
+		in := inputs[i]
+		if in.SkipHealthCheck {
+			results = append(results, EndpointCheckResult{
+				ID:              in.ID,
+				URL:             in.URL,
+				Label:           in.Label,
+				IsDefault:       in.IsDefault,
+				SkipHealthCheck: true,
+				HealthStatus:    "skipped",
+				Error:           "skip_health_check",
+			})
+			continue
+		}
+		res := Check(ctx, in.URL, allowLan)
+		status := "unreachable"
+		if res.OK {
+			status = "ok"
+		}
+		results = append(results, EndpointCheckResult{
+			ID:              in.ID,
+			URL:             in.URL,
+			Label:           in.Label,
+			IsDefault:       in.IsDefault,
+			SkipHealthCheck: false,
+			HealthStatus:    status,
+			StatusCode:      res.StatusCode,
+			FinalURL:        res.FinalURL,
+			MethodUsed:      res.MethodUsed,
+			Retried:         res.Retried,
+			LatencyMS:       res.LatencyMS,
+			Error:           res.Error,
+		})
+	}
+	return results, AggregateHealth(results)
+}
+

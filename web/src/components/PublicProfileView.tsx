@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, Lock, User } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, Eye, Globe, LayoutGrid, Lock, LogIn, Search, User } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
 import type { Locale, PublicUser, ResolvedBookmark, ResolvedGroup } from '../types/nav';
@@ -8,13 +8,18 @@ import { useToast } from './ToastProvider';
 
 interface PublicProfileViewProps {
   username: string;
+  customDomain?: string | null;
   viewer: PublicUser | null;
   locale: Locale;
   onBack: () => void;
+  onOpenAuth?: () => void;
+  onEnterDesktop?: () => void;
   onRefreshGlobal: () => Promise<void>;
 }
 
 interface ProfileResponse {
+  matched?: boolean;
+  domain?: string;
   user: {
     id: number;
     username: string;
@@ -29,26 +34,43 @@ interface ProfileResponse {
 
 export function PublicProfileView({
   username,
+  customDomain,
   viewer,
   locale,
   onBack,
+  onOpenAuth,
+  onEnterDesktop,
   onRefreshGlobal,
 }: PublicProfileViewProps) {
   const toast = useToast();
   const [data, setData] = useState<ProfileResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError(null);
-    apiRequest<ProfileResponse>(`/api/profiles/${encodeURIComponent(username)}`)
+    const endpoint = customDomain
+      ? `/api/domain/resolve?domain=${encodeURIComponent(customDomain)}`
+      : `/api/profiles/${encodeURIComponent(username)}`;
+
+    apiRequest<ProfileResponse>(endpoint)
       .then((res) => {
-        if (active) setData(res);
+        if (!active) return;
+        if (customDomain && res.matched === false) {
+          setError(`域名 ${customDomain} 尚未完成绑定或 DNS 解析验证`);
+          setData(null);
+          return;
+        }
+        setData(res);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Profile not found');
+        if (active) {
+          setData(null);
+          setError(err instanceof Error ? err.message : 'Profile not found');
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -56,7 +78,19 @@ export function PublicProfileView({
     return () => {
       active = false;
     };
-  }, [username, viewer?.id]);
+  }, [username, customDomain, viewer?.id]);
+
+  const filteredBookmarks = useMemo(() => {
+    if (!data) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return data.bookmarks;
+    return data.bookmarks.filter(
+      (b) =>
+        b.title.toLowerCase().includes(q) ||
+        b.url.toLowerCase().includes(q) ||
+        (b.description || '').toLowerCase().includes(q),
+    );
+  }, [data, query]);
 
   const handleSaveSoftLink = async (bm: ResolvedBookmark) => {
     try {
@@ -75,9 +109,11 @@ export function PublicProfileView({
     }
   };
 
+  const privateCount = data ? data.bookmarks.filter((b) => !b.is_public).length : 0;
+
   return (
     <div className="max-w-[1200px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <button
           type="button"
           onClick={onBack}
@@ -86,60 +122,120 @@ export function PublicProfileView({
           <ArrowLeft className="w-4 h-4" />
           {t(locale, 'backToPortal')}
         </button>
-        <div className="text-xs text-slate-500 dark:text-slate-400">
-          /{username}
+
+        <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400 font-mono">
+          {customDomain ? (
+            <span className="inline-flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+              <Globe className="w-3.5 h-3.5" />
+              {customDomain}
+            </span>
+          ) : (
+            <span>/{username}</span>
+          )}
         </div>
       </div>
 
       {loading && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-sm text-slate-500">
-          正在加载 /{username} 收藏夹…
+          正在加载 {customDomain ? customDomain : `/${username}`} 收藏页…
         </div>
       )}
 
       {error && (
-        <div className="rounded-2xl border border-red-200 dark:border-red-900 bg-white dark:bg-slate-900 p-8 text-sm text-red-600 dark:text-red-400">
-          {error}
+        <div className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 p-8 space-y-3">
+          <p className="text-sm font-medium text-red-600 dark:text-red-400">{error}</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            请确认域名已在控制台完成绑定并通过 DNS 解析验证（TXT 或 CNAME 记录生效）。
+          </p>
         </div>
       )}
 
       {data && (
         <>
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200">
-                <User className="w-6 h-6" />
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col md:flex-row md:items-center justify-between gap-5">
+            <div className="flex items-center gap-4 min-w-0">
+              <div className="w-12 h-12 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 shrink-0">
+                {customDomain ? <Globe className="w-6 h-6 text-blue-600 dark:text-blue-400" /> : <User className="w-6 h-6" />}
               </div>
-              <div>
-                <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+              <div className="min-w-0">
+                <h1 className="text-lg font-bold text-slate-900 dark:text-white truncate">
                   {data.user.display_name}
+                  {customDomain && (
+                    <span className="ml-2 text-xs font-mono font-normal text-blue-600 dark:text-blue-400">
+                      · {customDomain}
+                    </span>
+                  )}
                 </h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  @{data.user.username} · {data.bookmarks.length} 条可见书签 · {data.groups.length} 个分组
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  @{data.user.username} · {data.bookmarks.length} 条可见书签
+                  {data.can_see_private && privateCount > 0 ? `（含 ${privateCount} 条私有收藏）` : ''} · {data.groups.length} 个分组
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <div className="flex flex-wrap items-center gap-3">
               {data.can_see_private ? (
-                <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
-                  <Eye className="w-3.5 h-3.5" />
-                  本人 / 管理员视图（含私有条目）
-                </span>
+                <>
+                  <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                    <Eye className="w-3.5 h-3.5" />
+                    完整个人收藏页（含私有）
+                  </span>
+                  {onEnterDesktop && viewer?.id === data.user.id && (
+                    <button
+                      type="button"
+                      onClick={onEnterDesktop}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                      进入个人桌面
+                    </button>
+                  )}
+                </>
               ) : (
-                <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                  <Lock className="w-3.5 h-3.5" />
-                  公开访客视图（仅显示 is_public=1 条目）
-                </span>
+                <>
+                  <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                    <Lock className="w-3.5 h-3.5" />
+                    个人公开页（仅展示公开收藏）
+                  </span>
+                  {!viewer && onOpenAuth && (
+                    <button
+                      type="button"
+                      onClick={onOpenAuth}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white whitespace-nowrap"
+                    >
+                      <LogIn className="w-3.5 h-3.5" />
+                      登录查看全部收藏
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </section>
 
-          <p className="text-xs text-slate-500 dark:text-slate-400">{t(locale, 'publicProfileHint')}</p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {customDomain
+                ? data.can_see_private
+                  ? `当前通过自定义域名 ${customDomain} 访问，已识别为本人登录状态，自动呈现全部个人收藏。`
+                  : `当前通过自定义域名 ${customDomain} 访问公开页；域名所有者登录后将自动解锁全部私有收藏。`
+                : t(locale, 'publicProfileHint')}
+            </p>
+            <div className="relative w-full sm:w-64 shrink-0">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="筛选当前页面收藏…"
+                aria-label="Filter collection"
+                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          </div>
 
           <div className="space-y-6">
             {data.groups.map((grp) => {
-              const items = data.bookmarks.filter((b) => b.group_ids.includes(grp.id));
+              const items = filteredBookmarks.filter((b) => b.group_ids.includes(grp.id));
               if (items.length === 0) return null;
               return (
                 <section key={grp.id} className="space-y-3">
@@ -171,6 +267,12 @@ export function PublicProfileView({
                 </section>
               );
             })}
+
+            {filteredBookmarks.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-10 text-center text-sm text-slate-500">
+                当前筛选条件下没有可显示的收藏条目
+              </div>
+            )}
           </div>
         </>
       )}

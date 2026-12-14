@@ -74,6 +74,31 @@ func main() {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 
+	// Multi-endpoint 4-state Health Probe endpoint
+	mux.HandleFunc("/api/probe/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Endpoints []probe.EndpointCheckInput `json:"endpoints"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		if len(req.Endpoints) == 0 || len(req.Endpoints) > probe.MaxEndpointsPerProbe {
+			http.Error(w, "endpoints count must be between 1 and 12", http.StatusBadRequest)
+			return
+		}
+		results, agg := probe.CheckEndpoints(r.Context(), req.Endpoints, cfg.AllowLanProbe)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results":   results,
+			"aggregate": agg,
+		})
+	})
+
 	// Serve embedded SPA frontend
 	distFS, err := fs.Sub(embeddedWebFS, "web/dist")
 	if err == nil {

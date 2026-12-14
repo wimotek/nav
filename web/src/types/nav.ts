@@ -1,9 +1,191 @@
 export type UserRole = 'owner' | 'admin' | 'user';
 export type UserTier = 'free' | 'pro' | 'enterprise';
 export type ScopeType = 'mine' | 'site';
-export type HomepageTemplate = 'command' | 'bento' | 'directory' | 'compact';
+export type HomepageTemplate = 'desktop' | 'command' | 'bento' | 'directory' | 'compact';
 export type Locale = 'zh-CN' | 'en-US' | 'ja-JP';
-export type HealthStatus = 'unknown' | 'ok' | 'unreachable';
+export type HealthStatus = 'unknown' | 'ok' | 'degraded' | 'unreachable';
+export type EndpointHealthStatus = 'unknown' | 'ok' | 'unreachable' | 'skipped';
+export type EndpointIconKey =
+  | 'number'
+  | 'home'
+  | 'globe'
+  | 'cloud'
+  | 'server'
+  | 'shield'
+  | 'terminal'
+  | 'book'
+  | 'git'
+  | 'database'
+  | 'link';
+export type RatingSource = 'none' | 'auto' | 'ai' | 'manual';
+export type PinSource = 'none' | 'auto' | 'ai' | 'manual';
+export type BookmarkSortMode = 'quality' | 'rating' | 'clicks' | 'manual' | 'recent';
+
+export interface BookmarkEndpoint {
+  id: number;
+  bookmark_id: number;
+  url: string;
+  canonical_url: string;
+  label: string;
+  note: string;
+  icon: EndpointIconKey;
+  is_default: boolean;
+  sort_order: number;
+  skip_health_check: boolean;
+  health_status: EndpointHealthStatus;
+  health_code: number | null;
+  health_error: string | null;
+  latency_ms: number | null;
+  last_checked_at: string | null;
+  click_count: number;
+}
+
+export interface BookmarkEndpointInput {
+  id?: number;
+  url: string;
+  label?: string;
+  note?: string;
+  icon?: EndpointIconKey;
+  is_default?: boolean;
+  skip_health_check?: boolean;
+}
+
+export interface DashboardItemEndpoint {
+  id: number;
+  url: string;
+  label: string;
+  note: string;
+  icon: EndpointIconKey;
+  is_default: boolean;
+  sort_order: number;
+  health_status?: EndpointHealthStatus;
+  health_code?: number | null;
+  latency_ms?: number | null;
+  bookmark_link_id?: number;
+}
+
+export type DashboardTileStyle =
+  | 'auto'
+  | 'dark'
+  | 'light'
+  | 'glass'
+  | 'ocean'
+  | 'emerald'
+  | 'amber'
+  | 'violet';
+
+export type DashboardCardPalette =
+  | 'auto'
+  | 'frosted_glass'
+  | 'midnight_slate'
+  | 'porcelain_mist'
+  | 'aurora_tint'
+  | 'warm_sand';
+
+export type WallpaperPreset =
+  | 'system_theme'
+  | 'starlit_ocean'
+  | 'alpine_dusk'
+  | 'nordic_mist'
+  | 'obsidian_carbon'
+  | 'daylight_paper'
+  | 'custom';
+
+export interface DashboardDesktop {
+  id: number;
+  user_id: number;
+  name: string;
+  sort_order: number;
+  is_default: boolean;
+  item_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DashboardItem {
+  id: number;
+  user_id: number;
+  desktop_id: number;
+  bookmark_id: number | null;
+  title: string;
+  url: string;
+  subtitle: string;
+  icon_url: string;
+  tile_style: DashboardTileStyle;
+  sort_order: number;
+  open_in_new_tab: boolean;
+  links?: DashboardItemEndpoint[];
+  health_status?: HealthStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DashboardSettings {
+  wallpaper_preset: WallpaperPreset;
+  wallpaper_url: string;
+  wallpaper_dim: number;
+  wallpaper_blur: number;
+  card_palette: DashboardCardPalette;
+  columns: number;
+  show_search: boolean;
+  show_clock: boolean;
+  card_density: 'comfortable' | 'compact';
+}
+
+export interface DashboardResponse {
+  desktops: DashboardDesktop[];
+  active_desktop_id: number;
+  items: DashboardItem[];
+  settings: DashboardSettings;
+  is_default: boolean;
+  read_only: boolean;
+}
+
+export interface CustomDomainInfo {
+  id: number;
+  domain: string;
+  status: 'pending' | 'verified';
+  verification_token: string;
+  txt_host: string;
+  txt_value: string;
+  cname_host: string;
+  cname_target: string;
+  verified_at: string | null;
+  last_checked_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface SessionDeviceInfo {
+  id: string;
+  device_name: string;
+  ip: string;
+  remember_device: boolean;
+  is_current: boolean;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+}
+
+export interface QualitySummary {
+  total: number;
+  rated_count: number;
+  unrated_count: number;
+  manual_count: number;
+  ai_count: number;
+  auto_count: number;
+  pinned_count: number;
+  manual_pinned_count: number;
+  avg_rating: number;
+  distribution: Record<0 | 1 | 2 | 3 | 4 | 5, number>;
+}
+
+export interface QualityOverviewResponse {
+  summary: QualitySummary;
+  bookmarks: ResolvedBookmark[];
+  groups: ResolvedGroup[];
+  ai_configured: boolean;
+}
 
 export interface TierQuota {
   bookmarks: number;
@@ -31,6 +213,8 @@ export interface PublicUser {
   theme: 'light' | 'dark' | 'system';
   locale: Locale;
   oauth_provider: string | null;
+  custom_domain?: string | null;
+  custom_domain_verified?: boolean;
   created_at: string;
   usage?: {
     bookmarks: number;
@@ -101,6 +285,13 @@ export interface ResolvedBookmark {
   icon_url: string;
   is_public: boolean;
   is_pinned: boolean;
+  pin_source: PinSource;
+  rating: number;
+  rating_source: RatingSource;
+  rating_note: string;
+  rated_at: string | null;
+  rated_by: string | null;
+  rating_inherited?: boolean;
   sort_order: number;
   health_status: HealthStatus;
   health_code: number | null;
@@ -108,6 +299,7 @@ export interface ResolvedBookmark {
   last_checked_at: string | null;
   click_count: number;
   group_ids: number[];
+  links?: BookmarkEndpoint[];
   created_at: string;
   updated_at: string;
 }

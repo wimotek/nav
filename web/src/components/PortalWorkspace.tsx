@@ -1,9 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
+  Check,
   ChevronRight,
   Folder,
   FolderPlus,
   Globe,
+  Home,
+  LayoutDashboard,
   LayoutGrid,
   Link2,
   List,
@@ -11,15 +15,20 @@ import {
   PanelsTopLeft,
   Plus,
   Search,
+  ShieldCheck,
   Sparkles,
   SquareStack,
+  Star,
   Unlink,
+  Unlock,
   User,
   X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
+import { compareBookmarks, getRatingSourceFullLabel } from '../lib/qualitySort';
 import type {
+  BookmarkSortMode,
   HomepageTemplate,
   Locale,
   PublicUser,
@@ -28,20 +37,28 @@ import type {
   ScopeType,
 } from '../types/nav';
 import { BookmarkCard } from './BookmarkCard';
+import { DesktopDashboard } from './DesktopDashboard';
+import { EndpointEditorList, type EndpointEditorItem } from './EndpointIcons';
 import { useToast } from './ToastProvider';
 
 interface PortalWorkspaceProps {
   user: PublicUser | null;
   locale: Locale;
+  isDarkTheme: boolean;
   siteGroups: ResolvedGroup[];
   siteBookmarks: ResolvedBookmark[];
   mineGroups: ResolvedGroup[];
   mineBookmarks: ResolvedBookmark[];
   scope: ScopeType;
   template: HomepageTemplate;
+  defaultTemplate: HomepageTemplate | null;
+  immersiveMode: boolean;
   searchIncludeSite: boolean;
   onChangeScope: (scope: ScopeType) => void;
   onChangeTemplate: (tpl: HomepageTemplate) => void;
+  onSetDefaultTemplate: (tpl: HomepageTemplate) => Promise<void>;
+  onToggleImmersive: () => void;
+  onUserUpdated: (user: PublicUser) => void;
   onToggleSearchIncludeSite: (val: boolean) => void;
   onRefresh: () => Promise<void>;
   onOpenAuth: () => void;
@@ -51,15 +68,21 @@ interface PortalWorkspaceProps {
 export function PortalWorkspace({
   user,
   locale,
+  isDarkTheme,
   siteGroups,
   siteBookmarks,
   mineGroups,
   mineBookmarks,
   scope,
   template,
+  defaultTemplate,
+  immersiveMode,
   searchIncludeSite,
   onChangeScope,
   onChangeTemplate,
+  onSetDefaultTemplate,
+  onToggleImmersive,
+  onUserUpdated,
   onToggleSearchIncludeSite,
   onRefresh,
   onOpenAuth,
@@ -69,6 +92,8 @@ export function PortalWorkspace({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
+  const [sortMode, setSortMode] = useState<BookmarkSortMode>('quality');
+  const [qualityFilter, setQualityFilter] = useState<'all' | 'pinned' | 'high' | 'manual' | 'machine' | 'unrated'>('all');
   const [probingId, setProbingId] = useState<number | null>(null);
   const [draggedId, setDraggedId] = useState<number | null>(null);
 
@@ -76,11 +101,18 @@ export function PortalWorkspace({
   const [bmModalOpen, setBmModalOpen] = useState(false);
   const [editingBm, setEditingBm] = useState<ResolvedBookmark | null>(null);
   const [bmTitle, setBmTitle] = useState('');
-  const [bmUrl, setBmUrl] = useState('');
+  const [bmLinks, setBmLinks] = useState<EndpointEditorItem[]>([
+    { url: '', label: '主入口', note: '', icon: 'number', is_default: true, skip_health_check: false },
+  ]);
+  const [probingLinkId, setProbingLinkId] = useState<number | null>(null);
   const [bmDesc, setBmDesc] = useState('');
   const [bmIcon, setBmIcon] = useState('');
   const [bmPublic, setBmPublic] = useState(true);
   const [bmPinned, setBmPinned] = useState(false);
+  const [bmRating, setBmRating] = useState<number>(0);
+  const [bmRatingNote, setBmRatingNote] = useState('');
+  const [bmRatingTouched, setBmRatingTouched] = useState(false);
+  const [bmUnlocking, setBmUnlocking] = useState(false);
   const [bmGroupIds, setBmGroupIds] = useState<number[]>([]);
   const [bmFetching, setBmFetching] = useState(false);
   const [bmSaving, setBmSaving] = useState(false);
@@ -140,34 +172,60 @@ export function PortalWorkspace({
     return set;
   }, [selectedGroupId, activeGroups]);
 
-  // Filtered bookmarks (honoring search_include_site when searching in 'mine' scope!)
+  // Filtered & sorted bookmarks (honoring search_include_site when searching in 'mine' scope!)
   const visibleBookmarks = useMemo(() => {
     const q = query.trim().toLowerCase();
     const matchesQuery = (b: ResolvedBookmark) =>
       !q ||
       b.title.toLowerCase().includes(q) ||
       b.url.toLowerCase().includes(q) ||
-      b.description.toLowerCase().includes(q);
+      b.description.toLowerCase().includes(q) ||
+      (b.rating_note || '').toLowerCase().includes(q) ||
+      (b.links ?? []).some(
+        (l) =>
+          l.url.toLowerCase().includes(q) ||
+          l.label.toLowerCase().includes(q) ||
+          l.note.toLowerCase().includes(q),
+      );
+
+    const matchesQuality = (b: ResolvedBookmark) => {
+      switch (qualityFilter) {
+        case 'pinned':
+          return b.is_pinned;
+        case 'high':
+          return b.rating >= 4;
+        case 'manual':
+          return b.rating_source === 'manual';
+        case 'machine':
+          return b.rating_source === 'ai' || b.rating_source === 'auto';
+        case 'unrated':
+          return b.rating === 0 || b.rating_source === 'none';
+        default:
+          return true;
+      }
+    };
 
     let list = activeBookmarks.filter((b) => {
       if (selectedGroupTreeIds && !b.group_ids.some((gid) => selectedGroupTreeIds.has(gid))) {
         return false;
       }
-      return matchesQuery(b);
+      return matchesQuery(b) && matchesQuality(b);
     });
 
     if (q && scope === 'mine' && searchIncludeSite) {
       const seenCanon = new Set(list.map((b) => b.canonical_url));
-      const siteHits = siteBookmarks.filter((b) => matchesQuery(b) && !seenCanon.has(b.canonical_url));
+      const siteHits = siteBookmarks.filter(
+        (b) => matchesQuery(b) && matchesQuality(b) && !seenCanon.has(b.canonical_url),
+      );
       list = [...list, ...siteHits];
     }
 
-    return list;
-  }, [activeBookmarks, siteBookmarks, query, scope, searchIncludeSite, selectedGroupTreeIds]);
+    return [...list].sort((a, b) => compareBookmarks(a, b, sortMode));
+  }, [activeBookmarks, siteBookmarks, query, scope, searchIncludeSite, selectedGroupTreeIds, qualityFilter, sortMode]);
 
   const pinnedBookmarks = useMemo(
-    () => (query.trim() ? [] : visibleBookmarks.filter((b) => b.is_pinned)),
-    [visibleBookmarks, query],
+    () => (query.trim() || qualityFilter !== 'all' ? [] : visibleBookmarks.filter((b) => b.is_pinned)),
+    [visibleBookmarks, query, qualityFilter],
   );
 
   // Organize groups into hierarchical flat list with indentation depth
@@ -198,11 +256,16 @@ export function PortalWorkspace({
     }
     setEditingBm(null);
     setBmTitle('');
-    setBmUrl('');
+    setBmLinks([
+      { url: '', label: '主入口', note: '', icon: 'number', is_default: true, skip_health_check: false },
+    ]);
     setBmDesc('');
     setBmIcon('');
     setBmPublic(true);
     setBmPinned(false);
+    setBmRating(0);
+    setBmRatingNote('');
+    setBmRatingTouched(false);
     setBmGroupIds(selectedGroupId && selectedGroupId > 0 ? [selectedGroupId] : []);
     setBmFormError(null);
     setBmModalOpen(true);
@@ -211,19 +274,40 @@ export function PortalWorkspace({
   const openEditBookmark = (bm: ResolvedBookmark) => {
     setEditingBm(bm);
     setBmTitle(bm.title);
-    setBmUrl(bm.url);
+    setBmLinks(
+      bm.links && bm.links.length > 0
+        ? bm.links.map((l) => ({
+            id: l.id,
+            url: l.url,
+            label: l.label,
+            note: l.note,
+            icon: l.icon,
+            is_default: l.is_default,
+            skip_health_check: l.skip_health_check,
+            health_status: l.health_status,
+            health_code: l.health_code,
+            health_error: l.health_error,
+            latency_ms: l.latency_ms,
+          }))
+        : [{ url: bm.url, label: '主入口', note: '', icon: 'number', is_default: true, skip_health_check: false }],
+    );
     setBmDesc(bm.description);
     setBmIcon(bm.icon_url);
     setBmPublic(bm.is_public);
     setBmPinned(bm.is_pinned);
+    setBmRating(bm.rating);
+    setBmRatingNote(bm.rating_note || '');
+    setBmRatingTouched(false);
     setBmGroupIds(bm.group_ids.filter((id) => id > 0));
     setBmFormError(null);
     setBmModalOpen(true);
   };
 
   const handleAutoFetchMeta = async () => {
-    if (!bmUrl.trim()) {
-      setBmFormError('请先输入有效的 http:// 或 https:// 网址');
+    const defaultRow = bmLinks.find((l) => l.is_default) ?? bmLinks[0];
+    const targetUrl = defaultRow?.url?.trim() || '';
+    if (!targetUrl) {
+      setBmFormError('请先在默认连接地址中输入有效的 http:// 或 https:// 网址');
       return;
     }
     setBmFormError(null);
@@ -236,7 +320,7 @@ export function PortalWorkspace({
         usedFallbackIcon: boolean;
       }>('/api/bookmarks/fetch-meta', {
         method: 'POST',
-        body: { url: bmUrl.trim() },
+        body: { url: targetUrl },
       });
       setBmTitle(meta.title);
       if (meta.description) setBmDesc(meta.description);
@@ -249,32 +333,130 @@ export function PortalWorkspace({
     }
   };
 
+  const handleProbeSingleLink = async (linkId: number) => {
+    if (!editingBm) return;
+    setProbingLinkId(linkId);
+    try {
+      const res = await apiRequest<{
+        health_status: string;
+        links: ResolvedBookmark['links'];
+      }>(`/api/bookmarks/${editingBm.id}/probe`, {
+        method: 'POST',
+        body: { link_id: linkId },
+      });
+      if (Array.isArray(res.links)) {
+        const byId = new Map(res.links.map((l) => [l.id, l]));
+        setBmLinks((prev) =>
+          prev.map((row) => {
+            const fresh = row.id ? byId.get(row.id) : undefined;
+            if (!fresh) return row;
+            return {
+              ...row,
+              health_status: fresh.health_status,
+              health_code: fresh.health_code,
+              health_error: fresh.health_error,
+              latency_ms: fresh.latency_ms,
+            };
+          }),
+        );
+        const probed = byId.get(linkId);
+        if (probed?.health_status === 'ok') {
+          toast.success(`线路可达：${probed.label || probed.url}${probed.latency_ms != null ? ` (${probed.latency_ms}ms)` : ''}`);
+        } else if (probed?.health_status === 'skipped') {
+          toast.info(`已跳过检测：${probed.label || probed.url} (${probed.health_error || '内网限制'})`);
+        } else {
+          toast.warning(`线路不可达：${probed?.label || linkId} (${probed?.health_error || probed?.health_code || '连接失败'})`);
+        }
+      }
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '单线路探测失败');
+    } finally {
+      setProbingLinkId(null);
+    }
+  };
+
+  const handleSetDefaultLink = async (bm: ResolvedBookmark, linkId: number) => {
+    if (!user) {
+      onOpenAuth();
+      return;
+    }
+    try {
+      const res = await apiRequest<{ detachedFromSoftLink: boolean; bookmark: ResolvedBookmark }>(
+        `/api/bookmarks/${bm.id}/default-link`,
+        {
+          method: 'PUT',
+          body: { link_id: linkId },
+        },
+      );
+      toast.success(
+        res.detachedFromSoftLink
+          ? `已切换「${bm.title}」默认入口，并触发断链落地（未修改原公共书签）`
+          : `已切换「${bm.title}」的默认连接地址`,
+      );
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换默认地址失败');
+    }
+  };
+
   const handleSubmitBookmark = async (e: React.FormEvent) => {
     e.preventDefault();
     setBmFormError(null);
-    if (!bmUrl.trim().startsWith('http://') && !bmUrl.trim().startsWith('https://')) {
-      setBmFormError('仅支持 http:// 或 https:// 协议网址');
+    const cleanedLinks = bmLinks
+      .map((row) => ({
+        id: row.id,
+        url: row.url.trim(),
+        label: (row.label || '').trim(),
+        note: (row.note || '').trim(),
+        icon: row.icon || 'number',
+        is_default: Boolean(row.is_default),
+        skip_health_check: Boolean(row.skip_health_check),
+      }))
+      .filter((row) => row.url.length > 0);
+
+    if (cleanedLinks.length === 0) {
+      setBmFormError('请至少填写一个有效的 http:// 或 https:// 连接地址');
       return;
     }
+    for (const row of cleanedLinks) {
+      if (!row.url.startsWith('http://') && !row.url.startsWith('https://')) {
+        setBmFormError(`仅支持 http:// 或 https:// 协议网址：${row.url}`);
+        return;
+      }
+    }
+    if (!cleanedLinks.some((r) => r.is_default)) {
+      cleanedLinks[0].is_default = true;
+    }
+    const defaultRow = cleanedLinks.find((r) => r.is_default) ?? cleanedLinks[0];
+
     setBmSaving(true);
     try {
       if (editingBm) {
+        const patchBody: Record<string, unknown> = {
+          title: bmTitle.trim(),
+          url: defaultRow.url,
+          links: cleanedLinks,
+          description: bmDesc.trim(),
+          icon_url: bmIcon.trim(),
+          is_public: bmPublic,
+          is_pinned: bmPinned,
+          group_ids: bmGroupIds,
+        };
+        if (bmRatingTouched) {
+          patchBody['rating'] = bmRating;
+          patchBody['rating_note'] = bmRatingNote.trim();
+        }
         const res = await apiRequest<{ detachedFromSoftLink: boolean }>(`/api/bookmarks/${editingBm.id}`, {
           method: 'PUT',
-          body: {
-            title: bmTitle.trim(),
-            url: bmUrl.trim(),
-            description: bmDesc.trim(),
-            icon_url: bmIcon.trim(),
-            is_public: bmPublic,
-            is_pinned: bmPinned,
-            group_ids: bmGroupIds,
-          },
+          body: patchBody,
         });
         toast.success(
           res.detachedFromSoftLink
-            ? '已保存并触发 Copy-on-Write，解绑为独立书签'
-            : '书签已更新',
+            ? '已保存并触发 Copy-on-Write，解绑为独立书签（原公共记录不受影响）'
+            : bmRatingTouched
+              ? '书签与人工精修评分已保存'
+              : '书签已更新',
         );
       } else {
         await apiRequest('/api/bookmarks', {
@@ -282,11 +464,14 @@ export function PortalWorkspace({
           body: {
             scope,
             title: bmTitle.trim(),
-            url: bmUrl.trim(),
+            url: defaultRow.url,
+            links: cleanedLinks,
             description: bmDesc.trim(),
             icon_url: bmIcon.trim(),
             is_public: bmPublic,
             is_pinned: bmPinned,
+            rating: bmRating > 0 ? bmRating : undefined,
+            rating_note: bmRatingNote.trim() || undefined,
             group_ids: bmGroupIds,
             auto_fetch: !bmTitle.trim() || !bmIcon.trim(),
           },
@@ -299,6 +484,52 @@ export function PortalWorkspace({
       setBmFormError(err instanceof Error ? err.message : '保存失败');
     } finally {
       setBmSaving(false);
+    }
+  };
+
+  const handleQuickRate = async (bm: ResolvedBookmark, rating: number) => {
+    try {
+      await apiRequest(`/api/bookmarks/${bm.id}/rating`, {
+        method: 'PUT',
+        body: { rating, channel: 'manual' },
+      });
+      toast.success(`已人工精修评价「${bm.title}」为 ${rating}★（机器评分将自动跳过）`);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '评分失败');
+    }
+  };
+
+  const handleTogglePin = async (bm: ResolvedBookmark) => {
+    try {
+      const nextPinned = !bm.is_pinned;
+      await apiRequest(`/api/bookmarks/${bm.id}/pin`, {
+        method: 'PUT',
+        body: { is_pinned: nextPinned, channel: 'manual' },
+      });
+      toast.success(nextPinned ? `已人工置顶「${bm.title}」` : `已取消置顶「${bm.title}」`);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新置顶失败');
+    }
+  };
+
+  const handleUnlockEditingRating = async () => {
+    if (!editingBm) return;
+    setBmUnlocking(true);
+    try {
+      const res = await apiRequest<{ bookmark: ResolvedBookmark }>(`/api/bookmarks/${editingBm.id}/rating/lock`, {
+        method: 'DELETE',
+      });
+      setEditingBm(res.bookmark);
+      setBmRating(res.bookmark.rating);
+      setBmRatingTouched(false);
+      toast.success('已解除人工评分锁定，后续允许规则或 AI 自动重新评估');
+      await onRefresh();
+    } catch (err) {
+      setBmFormError(err instanceof Error ? err.message : '解除锁定失败');
+    } finally {
+      setBmUnlocking(false);
     }
   };
 
@@ -331,13 +562,25 @@ export function PortalWorkspace({
     setProbingId(bm.id);
     try {
       const res = await apiRequest<{
-        health_status: string;
-        probe: { ok: boolean; statusCode: number | null; methodUsed: string; latencyMs: number; error: string | null };
+        health_status: 'ok' | 'degraded' | 'unreachable' | 'unknown';
+        aggregated?: {
+          okCount: number;
+          unreachableCount: number;
+          skippedCount: number;
+          error: string;
+          code: number | null;
+        };
+        probe?: { ok: boolean; statusCode: number | null; methodUsed: string; latencyMs: number; error: string | null };
       }>(`/api/bookmarks/${bm.id}/probe`, { method: 'POST' });
-      if (res.probe.ok) {
-        toast.success(`探测可达：${bm.title} (${res.probe.methodUsed} ${res.probe.statusCode}, ${res.probe.latencyMs}ms)`);
+      if (res.health_status === 'ok') {
+        const extra = res.probe?.statusCode ? ` (${res.probe.methodUsed} ${res.probe.statusCode}, ${res.probe.latencyMs}ms)` : '';
+        toast.success(`探测可达：${bm.title}${extra}`);
+      } else if (res.health_status === 'degraded') {
+        toast.warning(`部分线路异常：${bm.title}（${res.aggregated?.error || '存在不可达备用线路'}）`);
+      } else if (res.health_status === 'unknown') {
+        toast.info(`已跳过探测：${bm.title}（全部线路已设为跳过或受内网策略限制）`);
       } else {
-        toast.warning(`探测不可达：${bm.title} (${res.probe.error || res.probe.statusCode})`);
+        toast.warning(`探测不可达：${bm.title} (${res.aggregated?.error || res.probe?.error || res.probe?.statusCode || '连接失败'})`);
       }
       await onRefresh();
     } catch (err) {
@@ -363,6 +606,26 @@ export function PortalWorkspace({
     }
   };
 
+  const handlePinToDashboard = async (bm: ResolvedBookmark) => {
+    if (!user) {
+      onOpenAuth();
+      return;
+    }
+    try {
+      const res = await apiRequest<{ deduplicated: boolean }>('/api/dashboard/items/from-bookmark', {
+        method: 'POST',
+        body: { bookmark_id: bm.id },
+      });
+      toast.success(
+        res.deduplicated
+          ? `「${bm.title}」已在你的默认个人桌面中`
+          : `已将「${bm.title}」加入个人桌面`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加入个人桌面失败');
+    }
+  };
+
   const handleDropReorder = async (targetId: number) => {
     if (!draggedId || draggedId === targetId || !canEditCurrentScope) return;
     const ids = activeBookmarks.filter((b) => !b.is_projected).map((b) => b.id);
@@ -377,7 +640,33 @@ export function PortalWorkspace({
         method: 'POST',
         body: { ordered_ids: ids },
       });
+      setSortMode('manual');
       toast.success('拖拽排序已保存');
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '排序保存失败');
+    }
+  };
+
+  const handleMoveBookmarkStep = async (bm: ResolvedBookmark, delta: number) => {
+    if (!canEditCurrentScope || bm.is_projected) return;
+    const ids = visibleBookmarks.filter((b) => !b.is_projected).map((b) => b.id);
+    const idx = ids.indexOf(bm.id);
+    if (idx < 0) return;
+    const targetIdx = Math.max(0, Math.min(ids.length - 1, idx + delta));
+    if (targetIdx === idx) return;
+    ids.splice(idx, 1);
+    ids.splice(targetIdx, 0, bm.id);
+
+    const remainingIds = activeBookmarks
+      .filter((b) => !b.is_projected && !ids.includes(b.id))
+      .map((b) => b.id);
+    try {
+      await apiRequest('/api/bookmarks/reorder', {
+        method: 'POST',
+        body: { ordered_ids: [...ids, ...remainingIds] },
+      });
+      toast.success(`已调整「${bm.title}」排序`);
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '排序保存失败');
@@ -437,10 +726,20 @@ export function PortalWorkspace({
         </div>
       );
     }
+
+    const showManualArrows = sortMode === 'manual' && canEditCurrentScope;
+
     if (template === 'compact') {
       return (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-          {groupBookmarks.map((bm) => (
+        <div className="rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900">
+          <div className="hidden md:grid grid-cols-[minmax(0,1.5fr)_minmax(130px,0.7fr)_96px_64px_196px] items-center gap-3 px-4 py-2 text-[11px] font-medium text-slate-400 dark:text-slate-500 bg-slate-50/80 dark:bg-slate-950/60 border-b border-slate-200/80 dark:border-slate-800 rounded-t-xl">
+            <span>名称与说明</span>
+            <span>域名</span>
+            <span className="text-right">质量评分</span>
+            <span className="text-right">访问</span>
+            <span className="text-right pr-1">操作</span>
+          </div>
+          {groupBookmarks.map((bm, idx) => (
             <BookmarkCard
               key={`${bm.id}-${bm.is_projected ? 'p' : 'o'}-${bm.group_ids.join('_')}`}
               bookmark={bm}
@@ -448,12 +747,21 @@ export function PortalWorkspace({
               locale={locale}
               canEdit={canEditCurrentScope}
               canSaveToMine={scope === 'site'}
+              canPinToDashboard={Boolean(user)}
               probingId={probingId}
               onSaveSoftLink={handleSaveSoftLink}
+              onPinToDashboard={handlePinToDashboard}
               onProbe={handleProbeBookmark}
               onEdit={openEditBookmark}
               onDelete={handleDeleteBookmark}
+              onQuickRate={handleQuickRate}
+              onTogglePin={handleTogglePin}
+              onSetDefaultLink={handleSetDefaultLink}
               draggable={canEditCurrentScope}
+              showManualMove={showManualArrows}
+              canMovePrev={idx > 0}
+              canMoveNext={idx < groupBookmarks.length - 1}
+              onMoveStep={handleMoveBookmarkStep}
               onDragStart={setDraggedId}
               onDragOver={(e) => e.preventDefault()}
               onDrop={handleDropReorder}
@@ -465,12 +773,14 @@ export function PortalWorkspace({
 
     const gridCols =
       template === 'bento'
-        ? 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4'
-        : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5';
+        ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5'
+        : template === 'directory'
+          ? 'grid-cols-1 xl:grid-cols-2 gap-3'
+          : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4';
 
     return (
       <div className={`grid ${gridCols}`}>
-        {groupBookmarks.map((bm) => (
+        {groupBookmarks.map((bm, idx) => (
           <BookmarkCard
             key={`${bm.id}-${bm.is_projected ? 'p' : 'o'}-${bm.group_ids.join('_')}`}
             bookmark={bm}
@@ -478,12 +788,21 @@ export function PortalWorkspace({
             locale={locale}
             canEdit={canEditCurrentScope}
             canSaveToMine={scope === 'site'}
+            canPinToDashboard={Boolean(user)}
             probingId={probingId}
             onSaveSoftLink={handleSaveSoftLink}
+            onPinToDashboard={handlePinToDashboard}
             onProbe={handleProbeBookmark}
             onEdit={openEditBookmark}
             onDelete={handleDeleteBookmark}
+            onQuickRate={handleQuickRate}
+            onTogglePin={handleTogglePin}
+            onSetDefaultLink={handleSetDefaultLink}
             draggable={canEditCurrentScope}
+            showManualMove={showManualArrows}
+            canMovePrev={idx > 0}
+            canMoveNext={idx < groupBookmarks.length - 1}
+            onMoveStep={handleMoveBookmarkStep}
             onDragStart={setDraggedId}
             onDragOver={(e) => e.preventDefault()}
             onDrop={handleDropReorder}
@@ -493,9 +812,9 @@ export function PortalWorkspace({
     );
   };
 
-  // Sections grouped by category when viewing "All Groups" (for Command / Bento / Directory clarity)
+  // Sections grouped by category when viewing "All Groups"
   const groupedSections = useMemo(() => {
-    if (selectedGroupId !== null || query.trim()) {
+    if (selectedGroupId !== null || query.trim() || qualityFilter !== 'all' || sortMode !== 'quality') {
       return null;
     }
     const sections: Array<{ group: ResolvedGroup; items: ResolvedBookmark[] }> = [];
@@ -530,23 +849,46 @@ export function PortalWorkspace({
       });
     }
     return sections;
-  }, [orderedGroupTree, visibleBookmarks, selectedGroupId, query, scope, user, locale]);
+  }, [orderedGroupTree, visibleBookmarks, selectedGroupId, query, qualityFilter, sortMode, scope, user, locale]);
+
+  // Personal Multi-Desktop View: renders full-bleed edge-to-edge with animated bottom dot switcher
+  if (template === 'desktop') {
+    return (
+      <DesktopDashboard
+        user={user}
+        locale={locale}
+        isDarkTheme={isDarkTheme}
+        siteBookmarks={siteBookmarks}
+        mineBookmarks={mineBookmarks}
+        isDefaultView={defaultTemplate === 'desktop'}
+        immersiveMode={immersiveMode}
+        onToggleImmersive={onToggleImmersive}
+        onChangeTemplate={onChangeTemplate}
+        onUserUpdated={onUserUpdated}
+        onOpenAuth={onOpenAuth}
+      />
+    );
+  }
 
   const templates: Array<{ id: HomepageTemplate; label: string; icon: React.ReactNode }> = [
+    { id: 'desktop', label: t(locale, 'templateDesktop'), icon: <LayoutDashboard className="w-3.5 h-3.5" /> },
     { id: 'command', label: t(locale, 'templateCommand'), icon: <PanelsTopLeft className="w-3.5 h-3.5" /> },
     { id: 'bento', label: t(locale, 'templateBento'), icon: <LayoutGrid className="w-3.5 h-3.5" /> },
     { id: 'directory', label: t(locale, 'templateDirectory'), icon: <SquareStack className="w-3.5 h-3.5" /> },
     { id: 'compact', label: t(locale, 'templateCompact'), icon: <List className="w-3.5 h-3.5" /> },
   ];
 
-  const showSidebarTree = template === 'directory' || orderedGroupTree.length > 0;
+  // Clear layout differentiation: Directory & Compact use a left group tree sidebar; Command & Bento use full-width horizontal group tabs!
+  const showSidebarTree = (template === 'directory' || template === 'compact') && orderedGroupTree.length > 0;
+  const showHorizontalGroupTabs = (template === 'command' || template === 'bento') && orderedGroupTree.length > 0;
+  const isCurrentDefault = Boolean(user && defaultTemplate === template);
 
   return (
-    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-      {/* Workspace Command Bar (Scope switcher + Command Search + Template selector) */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          {/* Scope Segmented Control: Physically distinguishes Company Public Nav (user_id=0) vs Personal Bookmarks */}
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-5 space-y-5">
+      {/* Streamlined 2-Row Workspace Control Header */}
+      <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 space-y-3">
+        {/* Row 1: Scope + 5-Style Switcher + Default Toggle + Primary Actions */}
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="flex items-center flex-wrap gap-3">
             <div
               role="tablist"
@@ -558,7 +900,7 @@ export function PortalWorkspace({
                 role="tab"
                 aria-selected={scope === 'site'}
                 onClick={() => onChangeScope('site')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   scope === 'site'
                     ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -578,7 +920,7 @@ export function PortalWorkspace({
                   }
                   onChangeScope('mine');
                 }}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   scope === 'mine'
                     ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -600,12 +942,11 @@ export function PortalWorkspace({
             )}
           </div>
 
-          {/* Template Switcher + Actions */}
-          <div className="flex items-center flex-wrap gap-2.5">
+          <div className="flex items-center flex-wrap gap-2">
             <div
               role="group"
               aria-label="Homepage Templates"
-              className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90"
+              className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 overflow-x-auto max-w-full"
             >
               {templates.map((tpl) => (
                 <button
@@ -619,10 +960,26 @@ export function PortalWorkspace({
                   }`}
                 >
                   {tpl.icon}
-                  <span className="hidden sm:inline">{tpl.label}</span>
+                  <span>{tpl.label}</span>
                 </button>
               ))}
             </div>
+
+            {user && (
+              <button
+                type="button"
+                onClick={() => void onSetDefaultTemplate(template)}
+                disabled={isCurrentDefault}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                  isCurrentDefault
+                    ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 cursor-default'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                {isCurrentDefault ? <Check className="w-3.5 h-3.5" /> : <Home className="w-3.5 h-3.5" />}
+                {isCurrentDefault ? t(locale, 'isDefaultView') : t(locale, 'setAsDefaultView')}
+              </button>
+            )}
 
             {canEditCurrentScope && (
               <>
@@ -632,7 +989,7 @@ export function PortalWorkspace({
                     setGrpFormError(null);
                     setGrpModalOpen(true);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
                   {t(locale, 'addGroup')}
@@ -640,7 +997,7 @@ export function PortalWorkspace({
                 <button
                   type="button"
                   onClick={openCreateBookmark}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition-colors whitespace-nowrap shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   {t(locale, 'addBookmark')}
@@ -650,57 +1007,154 @@ export function PortalWorkspace({
           </div>
         </div>
 
-        {/* Ergonomic Search Row */}
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-          <div className="relative ergo-input">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              ref={searchInputRef}
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t(locale, 'searchPlaceholder')}
-              aria-label={t(locale, 'searchPlaceholder')}
-              className="w-full pl-10 pr-9 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery('')}
-                aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+        {/* Row 2: Compact Search + Inline Quality Filter + Sort Mode */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+            <div className="relative w-full sm:max-w-sm">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t(locale, 'searchPlaceholder')}
+                aria-label={t(locale, 'searchPlaceholder')}
+                className="w-full pl-9 pr-8 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/30 focus:border-blue-600"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {scope === 'mine' && user && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={searchIncludeSite}
+                  onChange={(e) => onToggleSearchIncludeSite(e.target.checked)}
+                  className="rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-600"
+                />
+                {t(locale, 'includeSiteInSearch')}
+              </label>
             )}
           </div>
 
-          {scope === 'mine' && user && (
-            <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={searchIncludeSite}
-                onChange={(e) => onToggleSearchIncludeSite(e.target.checked)}
-                className="rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-600"
-              />
-              {t(locale, 'includeSiteInSearch')}
-            </label>
-          )}
-
-          {user && user.usage && user.limits && scope === 'mine' && (
-            <div className="sm:ml-auto text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums whitespace-nowrap">
-              {user.tier.toUpperCase()} · {user.usage.bookmarks}/
-              {user.limits.bookmarks === 0 ? '∞' : user.limits.bookmarks} 书签 · {user.usage.groups}/
-              {user.limits.groups === 0 ? '∞' : user.limits.groups} 分组
+          <div className="flex items-center flex-wrap gap-2 justify-between lg:justify-end">
+            <div role="group" aria-label="质量筛选" className="flex items-center flex-wrap gap-1">
+              {(
+                [
+                  { id: 'all', label: t(locale, 'filterAll') },
+                  { id: 'pinned', label: t(locale, 'filterPinned') },
+                  { id: 'high', label: t(locale, 'filterHighRated') },
+                  { id: 'manual', label: t(locale, 'filterManual') },
+                  { id: 'machine', label: t(locale, 'filterMachine') },
+                  { id: 'unrated', label: t(locale, 'filterUnrated') },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setQualityFilter(f.id)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                    qualityFilter === f.id
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
             </div>
-          )}
+
+            <div className="flex items-center gap-1.5 shrink-0 pl-1">
+              <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <select
+                aria-label="排序方式"
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value as BookmarkSortMode)}
+                className="px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+              >
+                <option value="quality">{t(locale, 'sortQuality')}</option>
+                <option value="rating">{t(locale, 'sortRating')}</option>
+                <option value="clicks">{t(locale, 'sortClicks')}</option>
+                <option value="manual">{t(locale, 'sortManual')}</option>
+              </select>
+            </div>
+          </div>
         </div>
       </section>
 
-      {/* Main Split Workspace: Unlimited-Depth Group Tree + Bookmark Grid */}
-      <div className={`grid grid-cols-1 ${showSidebarTree ? 'lg:grid-cols-[248px_minmax(0,1fr)]' : ''} gap-6 items-start`}>
+      {/* Horizontal Category Bar for Sidebar-Free Views (Command & Bento) */}
+      {showHorizontalGroupTabs && (
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200/80 dark:border-slate-800 pb-2.5 overflow-x-auto">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSelectedGroupId(null)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                selectedGroupId === null
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {t(locale, 'allGroups')}
+              <span className="ml-1.5 font-mono tabular-nums opacity-75">{activeBookmarks.length}</span>
+            </button>
+            {orderedGroupTree.map(({ group, depth }) => {
+              const count = activeBookmarks.filter((b) => b.group_ids.includes(group.id)).length;
+              const isSelected = selectedGroupId === group.id;
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  onClick={() => setSelectedGroupId(group.id)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                    isSelected
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {depth > 0 && <ChevronRight className="w-3 h-3 opacity-50" />}
+                  {group.is_mounted && <Link2 className="w-3 h-3 text-indigo-500" />}
+                  <span>{group.effective_name}</span>
+                  <span className="font-mono tabular-nums text-[11px] opacity-60">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {user && user.usage && user.limits && scope === 'mine' && (
+            <span className="hidden md:inline text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap shrink-0">
+              {user.tier.toUpperCase()} · {user.usage.bookmarks}/
+              {user.limits.bookmarks === 0 ? '∞' : user.limits.bookmarks} 书签
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Main Content Layout: Split Sidebar (Directory / Compact) vs Full-Width (Command / Bento) */}
+      <div
+        className={`grid grid-cols-1 ${
+          showSidebarTree
+            ? template === 'compact'
+              ? 'lg:grid-cols-[232px_minmax(0,1fr)]'
+              : 'lg:grid-cols-[260px_minmax(0,1fr)]'
+            : ''
+        } gap-6 items-start`}
+      >
         {showSidebarTree && (
-          <aside className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1 lg:sticky lg:top-20">
+          <aside className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1 lg:sticky lg:top-20">
+            <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">分组目录</span>
+              <span className="text-[11px] font-mono tabular-nums text-slate-400">{orderedGroupTree.length}</span>
+            </div>
             <button
               type="button"
               onClick={() => setSelectedGroupId(null)}
@@ -762,37 +1216,48 @@ export function PortalWorkspace({
           </aside>
         )}
 
-        <main className="space-y-6 min-w-0">
-          {/* Pinned Quick Launch strip */}
-          {pinnedBookmarks.length > 0 && selectedGroupId === null && template !== 'compact' && (
-            <section className="space-y-2.5">
+        <main className="space-y-7 min-w-0">
+          {/* Pinned Quick-Launch Strip (Refined horizontal launcher in Command mode) */}
+          {pinnedBookmarks.length > 0 && selectedGroupId === null && template === 'command' && (
+            <section className="space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wide">
                   {t(locale, 'pinnedSection')}
                 </h2>
-                <span className="text-xs text-slate-400 tabular-nums">{pinnedBookmarks.length}</span>
+                <span className="text-xs text-slate-400 font-mono tabular-nums">{pinnedBookmarks.length}</span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
                 {pinnedBookmarks.map((bm) => (
                   <a
                     key={`pin-${bm.id}`}
                     href={`/go/${bm.id}`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-400 dark:hover:border-blue-600 transition-colors min-w-0"
+                    className="group flex items-center gap-3 p-3 rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-xs transition-all min-w-0"
                   >
-                    <img
-                      src={bm.icon_url}
-                      alt={bm.title}
-                      referrerPolicy="no-referrer"
-                      className="w-7 h-7 rounded-md shrink-0"
-                    />
+                    <div className="w-9 h-9 rounded-lg bg-slate-50 dark:bg-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
+                      <img
+                        src={bm.icon_url}
+                        alt={bm.title}
+                        referrerPolicy="no-referrer"
+                        className="w-6 h-6 rounded object-cover"
+                      />
+                    </div>
                     <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate">
                         {bm.title}
                       </p>
-                      <p className="text-[11px] text-slate-400 truncate font-mono tabular-nums">
-                        {bm.click_count} {t(locale, 'clicks')}
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono tabular-nums flex items-center gap-1.5 mt-0.5">
+                        {bm.rating > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-semibold">
+                            <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-500" />
+                            {bm.rating}
+                          </span>
+                        )}
+                        {bm.rating > 0 && <span aria-hidden="true">·</span>}
+                        <span>
+                          {bm.click_count} {t(locale, 'clicks')}
+                        </span>
                       </p>
                     </div>
                   </a>
@@ -803,10 +1268,10 @@ export function PortalWorkspace({
 
           {/* Grouped View or Filtered Group View */}
           {groupedSections ? (
-            <div className="space-y-7">
+            <div className="space-y-8">
               {groupedSections.map(({ group, items }) => (
-                <section key={`sec-${group.id}`} className="space-y-3">
-                  <div className="flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 pb-2">
+                <section key={`sec-${group.id}`} className="space-y-3.5">
+                  <div className="flex items-center justify-between gap-3 pb-2 border-b border-slate-200/80 dark:border-slate-800">
                     <div className="flex items-center gap-2 min-w-0">
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                         {group.effective_name}
@@ -831,13 +1296,28 @@ export function PortalWorkspace({
               ))}
             </div>
           ) : (
-            <section className="space-y-3">
-              <div className="flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800 pb-2">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  {query.trim()
-                    ? `搜索结果: “${query.trim()}”`
-                    : activeGroups.find((g) => g.id === selectedGroupId)?.effective_name || t(locale, 'allGroups')}
-                </h2>
+            <section className="space-y-3.5">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-200/80 dark:border-slate-800">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {query.trim()
+                      ? `搜索结果: “${query.trim()}”`
+                      : selectedGroupId !== null
+                        ? activeGroups.find((g) => g.id === selectedGroupId)?.effective_name || t(locale, 'allGroups')
+                        : qualityFilter !== 'all'
+                          ? `质量筛选结果`
+                          : sortMode === 'rating'
+                            ? t(locale, 'sortRating')
+                            : sortMode === 'clicks'
+                              ? t(locale, 'sortClicks')
+                              : t(locale, 'sortManual')}
+                  </h2>
+                  {sortMode === 'manual' && canEditCurrentScope && (
+                    <span className="text-xs text-blue-600 dark:text-blue-400">
+                      · 可拖拽卡片或点击上下箭头调整顺序
+                    </span>
+                  )}
+                </div>
                 <span className="text-xs font-mono tabular-nums text-slate-400">{visibleBookmarks.length}</span>
               </div>
               {renderGroupBookmarks(visibleBookmarks)}
@@ -854,8 +1334,8 @@ export function PortalWorkspace({
           aria-label={editingBm ? 'Edit Bookmark' : 'Add Bookmark'}
           className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="w-full max-w-xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 {editingBm ? '编辑书签' : scope === 'site' ? '新增公共导航条目' : '新增个人书签'}
               </h3>
@@ -868,38 +1348,22 @@ export function PortalWorkspace({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSubmitBookmark} className="p-5 space-y-4">
+            <form onSubmit={handleSubmitBookmark} className="p-5 space-y-4 overflow-y-auto">
               {editingBm?.is_soft_link && (
                 <div className="rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/30 px-3.5 py-2.5 text-xs text-blue-800 dark:text-blue-200">
-                  此条目为实时软链接。修改标题、网址或描述将自动触发 Copy-on-Write，解绑为你自己的独立书签。
+                  此条目为实时软链接。修改评分、置顶或分组不会解绑；修改标题、连接地址、备注或切换默认线路时会立即触发 Copy-on-Write 断链落地为独立书签，绝不回写源公共记录。
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                <label htmlFor="bm-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  目标网址 (URL)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    id="bm-url"
-                    type="url"
-                    required
-                    value={bmUrl}
-                    onChange={(e) => setBmUrl(e.target.value)}
-                    placeholder="https://example.com"
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
-                  />
-                  <button
-                    type="button"
-                    disabled={bmFetching}
-                    onClick={handleAutoFetchMeta}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                  >
-                    {bmFetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                    自动抓取
-                  </button>
-                </div>
-              </div>
+              <EndpointEditorList
+                links={bmLinks}
+                onChange={setBmLinks}
+                showSkipHealth={true}
+                onAutoFetchDefault={handleAutoFetchMeta}
+                fetchingMeta={bmFetching}
+                probingLinkId={probingLinkId}
+                onProbeSingleLink={editingBm ? handleProbeSingleLink : undefined}
+              />
 
               <div className="space-y-1.5">
                 <label htmlFor="bm-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -960,6 +1424,75 @@ export function PortalWorkspace({
                 </div>
               </div>
 
+              {/* Content Quality Rating & Provenance Section */}
+              <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    内容质量评分（人工精修优先于机器评分）
+                  </span>
+                  {editingBm && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
+                      {editingBm.rating_source === 'manual' && (
+                        <ShieldCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      )}
+                      {getRatingSourceFullLabel(editingBm.rating_source)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1" role="group" aria-label="选择星级评分">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <button
+                        key={star}
+                        type="button"
+                        onClick={() => {
+                          setBmRating(star);
+                          setBmRatingTouched(true);
+                        }}
+                        aria-label={`设为 ${star} 星`}
+                        className="p-1 rounded-md hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors"
+                      >
+                        <Star
+                          className={`w-5 h-5 ${
+                            star <= bmRating
+                              ? 'fill-amber-400 text-amber-500'
+                              : 'text-slate-300 dark:text-slate-600'
+                          }`}
+                        />
+                      </button>
+                    ))}
+                    <span className="ml-1.5 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                      {bmRating > 0 ? `${bmRating} / 5` : '未评分'}
+                    </span>
+                  </div>
+
+                  {editingBm?.rating_source === 'manual' && (
+                    <button
+                      type="button"
+                      disabled={bmUnlocking}
+                      onClick={handleUnlockEditingRating}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Unlock className="w-3 h-3" />
+                      {bmUnlocking ? '解除中…' : '解除人工锁定'}
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  value={bmRatingNote}
+                  onChange={(e) => {
+                    setBmRatingNote(e.target.value);
+                    setBmRatingTouched(true);
+                  }}
+                  placeholder="评价依据（可选），例如：核心生产平台，团队日均高频访问"
+                  aria-label="评价依据"
+                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                />
+              </div>
+
               <div className="flex items-center gap-6 pt-1">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
@@ -975,7 +1508,7 @@ export function PortalWorkspace({
                     checked={bmPinned}
                     onChange={(e) => setBmPinned(e.target.checked)}
                   />
-                  置顶展示
+                  人工置顶推荐
                 </label>
               </div>
 

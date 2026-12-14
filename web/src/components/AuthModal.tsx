@@ -18,6 +18,7 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberDevice, setRememberDevice] = useState(true);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [oauthConnecting, setOauthConnecting] = useState(false);
@@ -71,22 +72,32 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
     setSubmitting(true);
     try {
       if (mode === 'login') {
-        const res = await apiRequest<{ token: string; user: PublicUser }>('/api/auth/login', {
+        const res = await apiRequest<{ token: string; remember_device: boolean; user: PublicUser }>('/api/auth/login', {
           method: 'POST',
-          body: { username: username.trim(), password, turnstile_token: turnstileToken || undefined },
+          body: {
+            username: username.trim(),
+            password,
+            remember_device: rememberDevice,
+            turnstile_token: turnstileToken || undefined,
+          },
         });
         setAuthToken(res.token);
-        toast.success(`欢迎回来，${res.user.display_name}`);
+        toast.success(
+          res.remember_device
+            ? `欢迎回来，${res.user.display_name}（已记住此设备，下次免登录直达个人桌面）`
+            : `欢迎回来，${res.user.display_name}`,
+        );
         await onAuthenticated(res.user);
         onClose();
       } else {
-        const res = await apiRequest<{ token: string; user: PublicUser }>('/api/auth/register', {
+        const res = await apiRequest<{ token: string; remember_device: boolean; user: PublicUser }>('/api/auth/register', {
           method: 'POST',
           body: {
             username: username.trim(),
             email: email.trim(),
             display_name: displayName.trim() || username.trim(),
             password,
+            remember_device: rememberDevice,
             turnstile_token: turnstileToken || undefined,
           },
         });
@@ -249,6 +260,25 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
               />
             </div>
 
+            <label
+              htmlFor="auth-remember-device"
+              className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none pt-0.5"
+            >
+              <input
+                id="auth-remember-device"
+                type="checkbox"
+                checked={rememberDevice}
+                onChange={(e) => setRememberDevice(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+              />
+              <span>
+                <span className="font-medium text-slate-800 dark:text-slate-200">记住此设备（30 天免登录）</span>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  同设备再次打开自动恢复登录态，直接进入默认个人桌面，可随时在控制台中吊销设备。
+                </span>
+              </span>
+            </label>
+
             {/* Cloudflare Turnstile anti-bot protection block when enabled */}
             {site?.turnstile_enabled && (
               <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 bg-slate-50 dark:bg-slate-950 space-y-1.5">
@@ -298,7 +328,7 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
             ) : (
               <span>管理员已关闭公开注册</span>
             )}
-            <span className="font-mono text-[11px]">Wimotek OIDC Ready</span>
+            <span className="font-mono text-[11px]">HttpOnly Secure Session</span>
           </div>
         </div>
       </div>

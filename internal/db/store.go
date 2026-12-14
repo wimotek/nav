@@ -79,6 +79,11 @@ func Open(cfg config.Config) (*Store, error) {
 		}
 	}
 
+	if err := store.EnsureSchema(); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("initialize schema: %w", err)
+	}
+
 	return store, nil
 }
 

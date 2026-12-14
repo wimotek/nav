@@ -24,6 +24,23 @@ const SAMPLE_NETSCAPE_HTML = `<!DOCTYPE NETSCAPE-Bookmark-file-1>
   </DL><p>
 </DL><p>`;
 
+const SAMPLE_MULTI_LINK_JSON = JSON.stringify(
+  [
+    {
+      title: '容器镜像仓库 Harbor',
+      description: '支持公网主入口与内网高速同步镜像',
+      groups: ['研发参考'],
+      links: [
+        { url: 'https://registry.example.com', label: '公网', note: '外网与 CI 默认入口', icon: 'globe', is_default: true },
+        { url: 'https://harbor.internal.example.com', label: '内网', note: '办公室直连，不走流量', icon: 'home', skip_health_check: true },
+        { url: 'https://registry-dr.example.com', label: '灾备', note: '只读灾备节点', icon: 'number' },
+      ],
+    },
+  ],
+  null,
+  2,
+);
+
 export function ImportExportView({
   user,
   siteGroups,
@@ -46,7 +63,7 @@ export function ImportExportView({
   const [exportScope, setExportScope] = useState<ScopeType>('mine');
   const [exportGroupId, setExportGroupId] = useState('');
   const [exportVisibility, setExportVisibility] = useState<'all' | 'public' | 'private'>('all');
-  const [exportHealth, setExportHealth] = useState<'all' | 'ok' | 'unreachable'>('all');
+  const [exportHealth, setExportHealth] = useState<'all' | 'ok' | 'degraded' | 'unreachable'>('all');
   const [exportFormat, setExportFormat] = useState<'html' | 'json' | 'csv'>('html');
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -126,29 +143,43 @@ export function ImportExportView({
       <div>
         <h1 className="text-xl font-bold text-slate-900 dark:text-white">书签导入与筛选导出</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          兼容 Chrome / Edge / Firefox / Safari 导出的 Netscape HTML 书签文件，支持多维度条件过滤导出。
+          兼容 Chrome / Edge / Firefox / Safari 导出的 Netscape HTML（完整保留多线路 <code className="font-mono text-xs">DATA-NAV-LINKS</code> 元数据）及结构化 JSON，支持多维度条件过滤导出。
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
         {/* Import Card */}
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
               <Upload className="w-4 h-4 text-blue-600" />
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">从浏览器导入</h2>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setImportFormat('html');
-                setImportContent(SAMPLE_NETSCAPE_HTML);
-                toast.info('已填入标准 Chrome/Firefox Netscape HTML 示例');
-              }}
-              className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
-            >
-              填入示例数据
-            </button>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setImportFormat('html');
+                  setImportContent(SAMPLE_NETSCAPE_HTML);
+                  toast.info('已填入标准 Chrome/Firefox Netscape HTML 示例');
+                }}
+                className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                HTML 示例
+              </button>
+              <button
+                type="button"
+                data-testid="fill-multilink-json-btn"
+                onClick={() => {
+                  setImportFormat('json');
+                  setImportContent(SAMPLE_MULTI_LINK_JSON);
+                  toast.info('已填入多线路结构化 JSON 示例');
+                }}
+                className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                多线路 JSON 示例
+              </button>
+            </div>
           </div>
 
           <form onSubmit={handleImport} className="space-y-4">
@@ -305,12 +336,13 @@ export function ImportExportView({
               <select
                 id="exp-health"
                 value={exportHealth}
-                onChange={(e) => setExportHealth(e.target.value as 'all' | 'ok' | 'unreachable')}
+                onChange={(e) => setExportHealth(e.target.value as 'all' | 'ok' | 'degraded' | 'unreachable')}
                 className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               >
                 <option value="all">全部状态</option>
                 <option value="ok">仅正常可达链接</option>
-                <option value="unreachable">仅不可达失效链接（便于排查清理）</option>
+                <option value="degraded">仅部分异常链接（多线路部分不可达）</option>
+                <option value="unreachable">仅全部不可达失效链接（便于排查清理）</option>
               </select>
             </div>
 

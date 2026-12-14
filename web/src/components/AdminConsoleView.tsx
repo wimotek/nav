@@ -2,16 +2,22 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   Bot,
+  CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   FileText,
+  Globe,
   KeyRound,
+  Laptop,
   Play,
   Plus,
+  RefreshCw,
   Send,
   Settings,
   Shield,
   Sliders,
+  Star,
   Trash2,
   UserPlus,
   Users,
@@ -25,30 +31,73 @@ import type {
   ApiTokenInfo,
   AuditLogItem,
   CronJobItem,
+  CustomDomainInfo,
   HomepageTemplate,
   Locale,
   PublicUser,
   ScopeType,
+  SessionDeviceInfo,
   SiteSettings,
   UserRole,
   UserTier,
   WebhookItem,
 } from '../types/nav';
+import { QualityConsolePanel } from './QualityConsolePanel';
 import { useToast } from './ToastProvider';
 
-type AdminTab = 'preferences' | 'users' | 'settings' | 'analytics' | 'cron' | 'audit' | 'mcp';
+type AdminTab =
+  | 'preferences'
+  | 'domains'
+  | 'quality'
+  | 'users'
+  | 'settings'
+  | 'analytics'
+  | 'cron'
+  | 'audit'
+  | 'mcp';
 
 interface AdminConsoleViewProps {
   user: PublicUser;
   locale: Locale;
   onUserUpdated: (user: PublicUser) => void;
+  onThemeChange?: (theme: 'light' | 'dark' | 'system') => void;
+  onVisitCustomDomain?: (domain: string) => void;
   onRefreshNav: () => Promise<void>;
 }
+
+const PUBLIC_MCP_TOOLS: Array<{ name: string; scope: string; desc: string }> = [
+  { name: 'list_site_groups', scope: 'site:read', desc: '获取全站公共导航分组目录' },
+  { name: 'create_site_group', scope: 'site:write (Admin)', desc: '创建企业公共导航新分组' },
+  { name: 'list_site_bookmarks', scope: 'site:read', desc: '按分组/评分/未评分筛选公共书签' },
+  { name: 'create_site_bookmark', scope: 'site:write (Admin)', desc: '新增全站公共书签并关联分组' },
+  { name: 'update_site_bookmark', scope: 'site:write (Admin)', desc: '更新公共书签标题、地址、说明或分组' },
+  { name: 'delete_site_bookmark', scope: 'site:write (Admin)', desc: '删除公共书签条目' },
+  { name: 'get_quality_summary', scope: 'site:read', desc: '获取评分分布、待评估队列与人工锁定统计' },
+  { name: 'rate_site_bookmark', scope: 'site:write (Admin)', desc: '写入 AI 1-5★ 评分与简评（绝不覆盖人工锁定）' },
+  { name: 'batch_rate_site_bookmarks', scope: 'site:write (Admin)', desc: '批量提交多条公共书签质量评分' },
+  { name: 'set_site_bookmark_pin', scope: 'site:write (Admin)', desc: '设置或取消公共条目置顶（支持锁定检查）' },
+  { name: 'probe_link_health', scope: 'mcp', desc: '服务端安全探测目标链接可达性（内置 SSRF 防护）' },
+];
+
+const PERSONAL_MCP_TOOLS: Array<{ name: string; scope: string; desc: string }> = [
+  { name: 'list_my_groups', scope: 'personal:read', desc: '获取当前 Token 所属用户的个人分组' },
+  { name: 'create_my_group', scope: 'personal:write', desc: '在个人收藏夹中新建分组' },
+  { name: 'list_my_bookmarks', scope: 'personal:read', desc: '查询本人公开与私有书签（支持关键词/分组过滤）' },
+  { name: 'create_my_bookmark', scope: 'personal:write', desc: '新增个人书签（可指定 is_public 控制公开页可见性）' },
+  { name: 'update_my_bookmark', scope: 'personal:write', desc: '修改个人书签信息、公开状态或所属分组' },
+  { name: 'delete_my_bookmark', scope: 'personal:write', desc: '删除个人书签条目' },
+  { name: 'search_bookmarks', scope: 'personal:read', desc: '跨个人收藏与公共导航检索匹配条目' },
+  { name: 'list_my_desktops', scope: 'personal:read', desc: '列出全部自定义个人桌面与卡片数量' },
+  { name: 'create_my_desktop', scope: 'personal:write', desc: '创建新个人桌面并自定义名称' },
+  { name: 'add_desktop_card', scope: 'personal:write', desc: '向指定个人桌面直接添加快捷方式卡片' },
+];
 
 export function AdminConsoleView({
   user,
   locale,
   onUserUpdated,
+  onThemeChange,
+  onVisitCustomDomain,
   onRefreshNav,
 }: AdminConsoleViewProps) {
   const toast = useToast();
@@ -60,8 +109,18 @@ export function AdminConsoleView({
   const [prefScope, setPrefScope] = useState<ScopeType>(user.default_scope);
   const [prefSearchSite, setPrefSearchSite] = useState(user.search_include_site);
   const [prefTemplate, setPrefTemplate] = useState<HomepageTemplate>(user.homepage_template);
+  const [prefTheme, setPrefTheme] = useState<'light' | 'dark' | 'system'>(user.theme || 'dark');
   const [prefPassword, setPrefPassword] = useState('');
   const [savingPref, setSavingPref] = useState(false);
+
+  // Remembered devices / sessions
+  const [sessions, setSessions] = useState<SessionDeviceInfo[]>([]);
+
+  // Custom Domain state
+  const [customDomainInfo, setCustomDomainInfo] = useState<CustomDomainInfo | null>(null);
+  const [targetCname, setTargetCname] = useState('nav.example.com');
+  const [domainInput, setDomainInput] = useState('');
+  const [domainBusy, setDomainBusy] = useState(false);
 
   // Admin Users
   const [users, setUsers] = useState<PublicUser[]>([]);
@@ -87,16 +146,38 @@ export function AdminConsoleView({
   const [auditQuery, setAuditQuery] = useState('');
   const [tokens, setTokens] = useState<ApiTokenInfo[]>([]);
   const [newTokenName, setNewTokenName] = useState('');
+  const [newTokenScopes, setNewTokenScopes] = useState(
+    isAdmin
+      ? 'site:read,site:write,personal:read,personal:write,mcp'
+      : 'personal:read,personal:write,mcp',
+  );
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
   const [whEvents, setWhEvents] = useState('bookmark.created,health.failed,user.disabled');
+  const [mcpGuideMode, setMcpGuideMode] = useState<'public' | 'personal'>(isAdmin ? 'public' : 'personal');
   const [mcpTestOutput, setMcpTestOutput] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPrefName(user.display_name);
+    setPrefScope(user.default_scope);
+    setPrefSearchSite(user.search_include_site);
+    setPrefTemplate(user.homepage_template);
+    setPrefTheme(user.theme || 'dark');
+  }, [user]);
 
   const loadTabData = useCallback(async () => {
     try {
-      if (tab === 'users' && isAdmin) {
+      if (tab === 'preferences') {
+        const res = await apiRequest<{ sessions: SessionDeviceInfo[] }>('/api/sessions');
+        setSessions(res.sessions);
+      } else if (tab === 'domains') {
+        const res = await apiRequest<{ domain: CustomDomainInfo | null; target_cname: string }>('/api/domains/me');
+        setCustomDomainInfo(res.domain);
+        setTargetCname(res.target_cname);
+        if (res.domain) setDomainInput(res.domain.domain);
+      } else if (tab === 'users' && isAdmin) {
         const res = await apiRequest<{ users: PublicUser[] }>('/api/admin/users');
         setUsers(res.users);
       } else if (tab === 'settings' && isAdmin) {
@@ -126,7 +207,7 @@ export function AdminConsoleView({
         }
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载管理数据失败');
+      toast.error(err instanceof Error ? err.message : '加载控制台数据失败');
     }
   }, [tab, isAdmin, auditQuery, toast]);
 
@@ -146,16 +227,93 @@ export function AdminConsoleView({
           default_scope: prefScope,
           search_include_site: prefSearchSite,
           homepage_template: prefTemplate,
+          theme: prefTheme,
           password: prefPassword.trim() || undefined,
         },
       });
       onUserUpdated(res.user);
+      onThemeChange?.(prefTheme);
       setPrefPassword('');
       toast.success('个人偏好设置已保存');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
       setSavingPref(false);
+    }
+  };
+
+  // Remembered devices management
+  const handleRevokeSession = async (sessionId: string) => {
+    try {
+      await apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+      toast.success('已吊销该设备的登录会话');
+      await loadTabData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '吊销设备失败');
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    try {
+      const res = await apiRequest<{ revoked: number }>('/api/sessions/others', { method: 'DELETE' });
+      toast.success(`已退出其他 ${res.revoked} 台已登录设备`);
+      await loadTabData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+
+  // Custom Domain handlers
+  const handleBindDomain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!domainInput.trim()) return;
+    setDomainBusy(true);
+    try {
+      const res = await apiRequest<{ domain: CustomDomainInfo }>('/api/domains/me', {
+        method: 'POST',
+        body: { domain: domainInput.trim() },
+      });
+      setCustomDomainInfo(res.domain);
+      setDomainInput(res.domain.domain);
+      toast.success(`已绑定域名 ${res.domain.domain}，请添加 DNS 记录后点击验证`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '绑定域名失败');
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleVerifyDomain = async () => {
+    setDomainBusy(true);
+    try {
+      const res = await apiRequest<{ verified: boolean; method: string | null; domain: CustomDomainInfo }>(
+        '/api/domains/me/verify',
+        { method: 'POST' },
+      );
+      setCustomDomainInfo(res.domain);
+      if (res.verified) {
+        toast.success(`DNS 解析验证通过 (${res.method?.toUpperCase()})，域名已立即生效`);
+      } else {
+        toast.warning('尚未检测到匹配的 TXT 或 CNAME 记录，请等待 DNS 传播后重试');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '验证失败');
+    } finally {
+      setDomainBusy(false);
+    }
+  };
+
+  const handleUnbindDomain = async () => {
+    setDomainBusy(true);
+    try {
+      await apiRequest('/api/domains/me', { method: 'DELETE' });
+      setCustomDomainInfo(null);
+      setDomainInput('');
+      toast.info('已解除自定义域名绑定');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '解绑失败');
+    } finally {
+      setDomainBusy(false);
     }
   };
 
@@ -298,9 +456,9 @@ export function AdminConsoleView({
     e.preventDefault();
     if (!newTokenName.trim()) return;
     try {
-      const res = await apiRequest<{ raw_token: string; name: string }>('/api/tokens', {
+      const res = await apiRequest<{ raw_token: string; name: string; scopes: string }>('/api/tokens', {
         method: 'POST',
-        body: { name: newTokenName.trim() },
+        body: { name: newTokenName.trim(), scopes: newTokenScopes },
       });
       setRevealedToken(res.raw_token);
       setNewTokenName('');
@@ -351,16 +509,16 @@ export function AdminConsoleView({
     }
   };
 
-  const handleTestMcp = async () => {
+  const runMcpRpc = async (payload: Record<string, unknown>, successLabel: string) => {
     try {
       const res = await apiRequest<Record<string, unknown>>('/api/mcp', {
         method: 'POST',
-        body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+        body: { jsonrpc: '2.0', id: Date.now(), ...payload },
       });
       setMcpTestOutput(JSON.stringify(res, null, 2));
-      toast.success('MCP JSON-RPC 2.0 握手与工具列表查询成功');
+      toast.success(successLabel);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'MCP 测试失败');
+      toast.error(err instanceof Error ? err.message : 'MCP 调用失败');
     }
   };
 
@@ -372,25 +530,55 @@ export function AdminConsoleView({
   };
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://nav.example.com';
-  const mcpConfigJson = JSON.stringify(
+
+  const publicMcpConfigJson = JSON.stringify(
     {
       mcpServers: {
-        nav: {
+        'nav-public-curator': {
           url: `${origin}/api/mcp`,
-          headers: { Authorization: 'Bearer <YOUR_NAV_API_TOKEN>' },
+          headers: { Authorization: 'Bearer <ADMIN_SITE_TOKEN>' },
         },
       },
     },
     null,
     2,
   );
-  const aiSystemPrompt = `你是企业内部导航系统 nav 的公共导航维护专员。
-1. 仅通过 MCP 工具 list_site_bookmarks / create_site_bookmark / probe_link_health 管理企业公共导航（user_id=0），严禁访问或修改管理员的个人私有收藏。
-2. 新增公共链接前先调用 probe_link_health 确认可达，确保标题简洁、描述明确、归属合理分组。
-3. 发现不可达（unreachable）链接时，先向运维 Webhook 或管理员报告状态码，不擅自删除仍被团队引用的源条目（删除会自动物化下游软链接）。`;
+
+  const personalMcpConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        'nav-personal': {
+          url: `${origin}/api/mcp`,
+          headers: { Authorization: 'Bearer <YOUR_PERSONAL_TOKEN>' },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const publicAgentPrompt = `你是企业导航系统 nav 的公共收藏夹运营 Agent（连接 MCP 服务 ${origin}/api/mcp）。
+【职责与权限边界】
+1. 仅使用 *_site_* 工具管理企业公共收藏夹（user_id=0），严禁触碰任何用户的个人私有收藏。
+2. 人工精修铁律：严禁覆盖 rating_source="manual" 或 pin_source="manual" 的条目；批量评分前先调用 get_quality_summary 与 list_site_bookmarks(unrated_only=true)。
+【标准作业流 SOP】
+- 新增公共资源：先调用 list_site_groups 确认分类，再调用 probe_link_health(url) 验证可达性，最后调用 create_site_bookmark 写入简洁中文描述。
+- 质量巡检与评分：拉取待评估队列，综合权威性、稳定性与团队实用度，通过 batch_rate_site_bookmarks 写入 1-5★ 评分与 20 字内评语；不可达链接优先评 1★ 并向管理员汇报，不擅自删除被引用条目。
+- 提示词同步：可随时调用 prompts/get(name="manage_public_navigation") 获取最新运营规范。`;
+
+  const personalAgentPrompt = `你是用户的个人收藏夹与多桌面管理助手（通过用户自有 Token 连接 MCP 服务 ${origin}/api/mcp）。
+【身份与数据隔离】
+1. 所有操作均通过用户自有 Token 严格限定在本人账号空间内（*_my_*、list_my_desktops、create_my_desktop、add_desktop_card）。
+2. 隐私默认原则：涉及内部后台、个人笔记、薪资/财务等敏感链接时，调用 create_my_bookmark 务必设置 is_public=false，确保不会出现在用户自定义域名的公开页中；适合分享的公开工具/文档设置 is_public=true。
+【常用操作流程】
+- 整理收藏：先调用 list_my_groups 与 list_my_bookmarks 了解现状，按主题新建分组 (create_my_group) 并用 update_my_bookmark 归类。
+- 多桌面编排：调用 list_my_desktops 查看现有桌面（如“主桌面”“研发运维”），可按场景调用 create_my_desktop 建立专属桌面，再用 add_desktop_card(desktop_id, title, url) 放置高频快捷卡片。
+- 提示词同步：可调用 prompts/get(name="manage_personal_bookmarks") 获取完整个人整理指令。`;
 
   const tabs: Array<{ id: AdminTab; label: string; icon: React.ReactNode; adminOnly?: boolean }> = [
     { id: 'preferences', label: t(locale, 'adminPreferences'), icon: <Sliders className="w-4 h-4" /> },
+    { id: 'domains', label: t(locale, 'adminDomains'), icon: <Globe className="w-4 h-4" /> },
+    { id: 'quality', label: t(locale, 'adminQuality'), icon: <Star className="w-4 h-4" />, adminOnly: true },
     { id: 'users', label: t(locale, 'adminUsers'), icon: <Users className="w-4 h-4" />, adminOnly: true },
     { id: 'settings', label: t(locale, 'adminSettings'), icon: <Settings className="w-4 h-4" />, adminOnly: true },
     { id: 'analytics', label: t(locale, 'adminAnalytics'), icon: <BarChart3 className="w-4 h-4" />, adminOnly: true },
@@ -398,6 +586,10 @@ export function AdminConsoleView({
     { id: 'audit', label: t(locale, 'adminAudit'), icon: <FileText className="w-4 h-4" />, adminOnly: true },
     { id: 'mcp', label: t(locale, 'adminMcp'), icon: <Bot className="w-4 h-4" /> },
   ];
+
+  const activeToolsList = mcpGuideMode === 'public' ? PUBLIC_MCP_TOOLS : PERSONAL_MCP_TOOLS;
+  const activeConfigJson = mcpGuideMode === 'public' ? publicMcpConfigJson : personalMcpConfigJson;
+  const activePrompt = mcpGuideMode === 'public' ? publicAgentPrompt : personalAgentPrompt;
 
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
@@ -431,96 +623,335 @@ export function AdminConsoleView({
 
         {/* Console Content Area */}
         <main className="min-w-0 space-y-6">
-          {/* TAB 1: Personal Preferences (PUT /api/me) */}
+          {/* TAB 1: Personal Preferences & Remembered Devices */}
           {tab === 'preferences' && (
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
-              <div>
-                <h1 className="text-lg font-bold text-slate-900 dark:text-white">账号偏好与首页设置</h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  通过 PUT /api/me 持久化您的默认入口空间、搜索附带公共导航开关与主页模板。
-                </p>
-              </div>
-              <form onSubmit={handleSavePrefs} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="pref-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    显示名称
-                  </label>
-                  <input
-                    id="pref-name"
-                    type="text"
-                    value={prefName}
-                    onChange={(e) => setPrefName(e.target.value)}
-                    className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="pref-scope" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    首页默认视图 (default_scope)
-                  </label>
-                  <select
-                    id="pref-scope"
-                    value={prefScope}
-                    onChange={(e) => setPrefScope(e.target.value as ScopeType)}
-                    className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="site">企业公共导航 (site)</option>
-                    <option value="mine">我的个人收藏 (mine)</option>
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="pref-tpl" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    默认主页模板
-                  </label>
-                  <select
-                    id="pref-tpl"
-                    value={prefTemplate}
-                    onChange={(e) => setPrefTemplate(e.target.value as HomepageTemplate)}
-                    className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="command">工作台 (Command Desk)</option>
-                    <option value="bento">网格卡片 (Bento Grid)</option>
-                    <option value="directory">目录树 (Directory)</option>
-                    <option value="compact">紧凑列表 (Compact List)</option>
-                  </select>
-                </div>
-
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={prefSearchSite}
-                    onChange={(e) => setPrefSearchSite(e.target.checked)}
-                  />
-                  在「我的收藏」搜索时自动附带匹配企业公共导航 (search_include_site)
-                </label>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="pref-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    修改密码（留空则保持不变）
-                  </label>
-                  <input
-                    id="pref-pass"
-                    type="password"
-                    value={prefPassword}
-                    onChange={(e) => setPrefPassword(e.target.value)}
-                    placeholder="输入新密码（至少 6 位）"
-                    className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-
+            <div className="space-y-6">
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
                 <div>
+                  <h1 className="text-lg font-bold text-slate-900 dark:text-white">账号偏好与首页设置</h1>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    自定义默认首页模板、外观主题、入口空间与搜索选项；已记住的设备再次打开将直达您的默认个人桌面。
+                  </p>
+                </div>
+                <form onSubmit={handleSavePrefs} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label htmlFor="pref-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      显示名称
+                    </label>
+                    <input
+                      id="pref-name"
+                      type="text"
+                      value={prefName}
+                      onChange={(e) => setPrefName(e.target.value)}
+                      className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="pref-tpl" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      默认主页模式
+                    </label>
+                    <select
+                      id="pref-tpl"
+                      value={prefTemplate}
+                      onChange={(e) => setPrefTemplate(e.target.value as HomepageTemplate)}
+                      className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="desktop">个人桌面（多桌面切换 + 主题一致搜索）</option>
+                      <option value="command">工作台 (Command Desk)</option>
+                      <option value="bento">网格卡片 (Bento Grid)</option>
+                      <option value="directory">目录树 (Directory)</option>
+                      <option value="compact">紧凑列表 (Compact List)</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="pref-theme" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      系统主题（默认暗色）
+                    </label>
+                    <select
+                      id="pref-theme"
+                      value={prefTheme}
+                      onChange={(e) => setPrefTheme(e.target.value as 'light' | 'dark' | 'system')}
+                      className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="dark">暗色主题（系统默认）</option>
+                      <option value="light">亮色主题</option>
+                      <option value="system">跟随操作系统外观</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="pref-scope" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      导航列表默认视图
+                    </label>
+                    <select
+                      id="pref-scope"
+                      value={prefScope}
+                      onChange={(e) => setPrefScope(e.target.value as ScopeType)}
+                      className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="mine">我的个人收藏 (mine)</option>
+                      <option value="site">企业公共导航 (site)</option>
+                    </select>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={prefSearchSite}
+                      onChange={(e) => setPrefSearchSite(e.target.checked)}
+                    />
+                    在「我的收藏」搜索时自动附带匹配企业公共导航
+                  </label>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="pref-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      修改密码（留空则保持不变）
+                    </label>
+                    <input
+                      id="pref-pass"
+                      type="password"
+                      value={prefPassword}
+                      onChange={(e) => setPrefPassword(e.target.value)}
+                      placeholder="输入新密码（至少 6 位）"
+                      className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div>
+                    <button
+                      type="submit"
+                      disabled={savingPref}
+                      className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                    >
+                      {savingPref ? '保存中…' : '保存个人偏好'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {/* Remembered Devices / Active Sessions */}
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Laptop className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <div>
+                      <h2 className="text-base font-semibold text-slate-900 dark:text-white">已记住的登录设备</h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        勾选「记住此设备」的终端将通过 HttpOnly 安全会话保持 30 天免登录，再次访问直达个人桌面。
+                      </p>
+                    </div>
+                  </div>
+                  {sessions.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleRevokeOtherSessions}
+                      className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    >
+                      退出其他所有设备
+                    </button>
+                  )}
+                </div>
+
+                {sessions.length === 0 ? (
+                  <p className="text-xs text-slate-500">当前无活跃设备记录。</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                    {sessions.map((s) => (
+                      <div key={s.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <p className="font-semibold text-slate-900 dark:text-slate-100">
+                            {s.device_name}
+                            {s.is_current && (
+                              <span className="ml-2 font-normal text-emerald-600 dark:text-emerald-400">· 当前设备</span>
+                            )}
+                            <span className="ml-2 font-normal text-slate-500 dark:text-slate-400">
+                              · {s.remember_device ? '30 天免登录' : '仅本次会话'}
+                            </span>
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            IP {s.ip} · 最近活跃 {s.last_seen_at.slice(0, 19).replace('T', ' ')} · 有效期至{' '}
+                            {s.expires_at.slice(0, 10)}
+                          </p>
+                        </div>
+                        {!s.is_current && (
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeSession(s.id)}
+                            className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline self-start sm:self-center"
+                          >
+                            移除设备
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* TAB 1B: Custom Domain Binding & DNS Verification (All Users) */}
+          {tab === 'domains' && (
+            <div className="space-y-6">
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+                <div>
+                  <h1 className="text-lg font-bold text-slate-900 dark:text-white">自定义域名绑定与解析验证</h1>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    绑定自有域名并完成 DNS 验证后：未登录访客打开该域名将展示您的<strong>个人公开页</strong>；本人登录状态下打开同一域名则直接展示<strong>全部个人收藏（含私有书签）</strong>。
+                  </p>
+                </div>
+
+                <form onSubmit={handleBindDomain} className="flex flex-wrap items-end gap-3">
+                  <div className="space-y-1.5 flex-1 min-w-[240px] max-w-md">
+                    <label htmlFor="custom-domain-input" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      个人专属域名 (FQDN)
+                    </label>
+                    <input
+                      id="custom-domain-input"
+                      type="text"
+                      required
+                      value={domainInput}
+                      onChange={(e) => setDomainInput(e.target.value)}
+                      placeholder="例如 nav.yourdomain.com"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
                   <button
                     type="submit"
-                    disabled={savingPref}
-                    className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                    disabled={domainBusy}
+                    className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap disabled:opacity-60"
                   >
-                    {savingPref ? '保存中…' : '保存个人偏好'}
+                    {customDomainInfo ? '更换并重新绑定' : '绑定域名'}
                   </button>
-                </div>
-              </form>
-            </section>
+                </form>
+
+                {customDomainInfo && (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-5 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                          <span className="text-base font-mono font-semibold text-slate-900 dark:text-white">
+                            {customDomainInfo.domain}
+                          </span>
+                        </div>
+                        <p className="text-xs">
+                          {customDomainInfo.status === 'verified' ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              DNS 验证通过 · 已启用访问
+                              {customDomainInfo.verified_at
+                                ? `（验证于 ${customDomainInfo.verified_at.slice(0, 19).replace('T', ' ')}）`
+                                : ''}
+                            </span>
+                          ) : (
+                            <span className="text-amber-600 dark:text-amber-400 font-medium">
+                              待 DNS 解析验证 · 请在域名服务商添加下方任意一条记录
+                            </span>
+                          )}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {customDomainInfo.status === 'verified' && onVisitCustomDomain && (
+                          <button
+                            type="button"
+                            onClick={() => onVisitCustomDomain(customDomainInfo.domain)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            访问域名页面
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={domainBusy}
+                          onClick={handleVerifyDomain}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${domainBusy ? 'animate-spin' : ''}`} />
+                          验证 DNS 解析
+                        </button>
+                        <button
+                          type="button"
+                          disabled={domainBusy}
+                          onClick={handleUnbindDomain}
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                        >
+                          解除绑定
+                        </button>
+                      </div>
+                    </div>
+
+                    {customDomainInfo.last_error && customDomainInfo.status !== 'verified' && (
+                      <p role="alert" className="text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                        {customDomainInfo.last_error}
+                      </p>
+                    )}
+
+                    {/* DNS Records Configuration Table */}
+                    <div className="overflow-x-auto pt-2">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                            <th className="py-2 pr-3 font-medium">记录类型</th>
+                            <th className="py-2 pr-3 font-medium">主机记录 (Host)</th>
+                            <th className="py-2 pr-3 font-medium">记录值 (Value / Target)</th>
+                            <th className="py-2 text-right font-medium">复制</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70 font-mono">
+                          <tr>
+                            <td className="py-2.5 pr-3 font-semibold text-blue-700 dark:text-blue-400">TXT</td>
+                            <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
+                              {customDomainInfo.txt_host}
+                            </td>
+                            <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
+                              {customDomainInfo.verification_token}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => copyText(customDomainInfo.verification_token, 'TXT 验证值')}
+                                className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-sans"
+                              >
+                                <Copy className="w-3 h-3" />
+                                复制
+                              </button>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="py-2.5 pr-3 font-semibold text-indigo-700 dark:text-indigo-400">CNAME</td>
+                            <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
+                              {customDomainInfo.domain}
+                            </td>
+                            <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
+                              {customDomainInfo.cname_target || targetCname}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => copyText(customDomainInfo.cname_target || targetCname, 'CNAME 目标')}
+                                className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-sans"
+                              >
+                                <Copy className="w-3 h-3" />
+                                复制
+                              </button>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
           )}
+
+          {/* TAB 1C: Content Quality Rating & Pin Console */}
+          {tab === 'quality' && isAdmin && <QualityConsolePanel onRefreshNav={onRefreshNav} />}
 
           {/* TAB 2: Users & RBAC */}
           {tab === 'users' && isAdmin && (
@@ -568,6 +999,7 @@ export function AdminConsoleView({
                             </p>
                             <p className="text-xs text-slate-500 font-mono">
                               @{u.username} · {u.email}
+                              {u.custom_domain ? ` · ${u.custom_domain}` : ''}
                             </p>
                           </td>
                           <td className="py-3 pr-4 text-xs font-mono text-slate-700 dark:text-slate-300">
@@ -770,7 +1202,11 @@ export function AdminConsoleView({
                   { label: '累计跳转点击', value: analytics.summary.total_clicks },
                   { label: '全站书签总量', value: analytics.summary.total_bookmarks },
                   { label: '活跃账号数', value: analytics.summary.active_users },
-                  { label: '当前不可达链接', value: analytics.summary.unreachable_count, danger: analytics.summary.unreachable_count > 0 },
+                  {
+                    label: '当前不可达链接',
+                    value: analytics.summary.unreachable_count,
+                    danger: analytics.summary.unreachable_count > 0,
+                  },
                 ].map((kpi) => (
                   <div
                     key={kpi.label}
@@ -950,27 +1386,66 @@ export function AdminConsoleView({
             </section>
           )}
 
-          {/* TAB 7: API Tokens, MCP Endpoint, Webhooks & AI Prompt */}
+          {/* TAB 7: API Tokens, Dual-Mode MCP Endpoint, Prompts & Webhooks */}
           {tab === 'mcp' && (
             <div className="space-y-6">
               {/* API Token Manager */}
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-                <div className="flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-blue-600" />
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">API / Agent 访问令牌</h2>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                      自有 API / MCP 访问令牌
+                    </h2>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {isAdmin
+                      ? '管理员可按需签发「公共收藏夹管理」「个人收藏夹管理」或「全权限」令牌；非管理员令牌自动锁定为本人空间。'
+                      : '签发个人专属 Token 后，可通过 MCP 协议让 AI Agent 直接整理您的个人分组、收藏书签与多桌面卡片。'}
+                  </p>
                 </div>
-                <form onSubmit={handleCreateToken} className="flex flex-wrap items-center gap-2.5">
+
+                <form onSubmit={handleCreateToken} className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2.5 items-center">
                   <input
                     type="text"
                     required
                     value={newTokenName}
                     onChange={(e) => setNewTokenName(e.target.value)}
-                    placeholder="令牌用途名称，例如 Cursor MCP Agent"
-                    className="ergo-input px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    placeholder="令牌名称，例如 Cursor Personal Agent"
+                    className="px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                   />
+                  <select
+                    aria-label="Token scopes"
+                    value={newTokenScopes}
+                    onChange={(e) => setNewTokenScopes(e.target.value)}
+                    className="px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  >
+                    {isAdmin ? (
+                      <>
+                        <option value="site:read,site:write,personal:read,personal:write,mcp">
+                          公共 + 个人全权限 (site + personal + mcp)
+                        </option>
+                        <option value="site:read,site:write,mcp">
+                          仅公共收藏夹管理 (site:read,site:write,mcp)
+                        </option>
+                        <option value="personal:read,personal:write,mcp">
+                          仅个人收藏夹与桌面 (personal:read,personal:write,mcp)
+                        </option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="personal:read,personal:write,mcp">
+                          个人收藏夹与桌面读写 (personal:read,personal:write,mcp)
+                        </option>
+                        <option value="personal:read,mcp">
+                          个人收藏夹只读 (personal:read,mcp)
+                        </option>
+                      </>
+                    )}
+                  </select>
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     签发令牌
@@ -979,9 +1454,14 @@ export function AdminConsoleView({
 
                 {revealedToken && (
                   <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 flex items-center justify-between gap-3">
-                    <code className="text-xs font-mono text-emerald-900 dark:text-emerald-200 break-all">
-                      {revealedToken}
-                    </code>
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-emerald-800 dark:text-emerald-300 mb-0.5">
+                        仅展示一次，请立即复制到 MCP 客户端配置中：
+                      </p>
+                      <code className="text-xs font-mono text-emerald-950 dark:text-emerald-100 break-all">
+                        {revealedToken}
+                      </code>
+                    </div>
                     <button
                       type="button"
                       onClick={() => copyText(revealedToken, 'API 令牌')}
@@ -995,87 +1475,218 @@ export function AdminConsoleView({
 
                 <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                   {tokens.map((tok) => (
-                    <div key={tok.id} className="py-2.5 flex items-center justify-between gap-3">
-                      <div>
+                    <div key={tok.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="min-w-0">
                         <span className="font-semibold text-slate-800 dark:text-slate-200">{tok.name}</span>
                         <span className="ml-2 font-mono text-slate-400">{tok.token_prefix}…</span>
+                        <span className="ml-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          · {tok.scopes}
+                        </span>
                       </div>
                       <button
                         type="button"
                         onClick={() => handleRevokeToken(tok.id)}
-                        className="text-red-600 dark:text-red-400 hover:underline"
+                        className="text-red-600 dark:text-red-400 hover:underline self-start sm:self-center shrink-0"
                       >
                         吊销
                       </button>
                     </div>
                   ))}
+                  {tokens.length === 0 && (
+                    <p className="py-2 text-slate-500">尚未签发令牌，上方可一键生成用于 MCP Agent 的访问令牌。</p>
+                  )}
                 </div>
               </section>
 
-              {/* MCP Config & AI System Prompt */}
-              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-                <div className="flex items-center justify-between gap-3">
+              {/* MCP Protocol, Tool Reference, Prompts & Interactive Test */}
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <Bot className="w-4 h-4 text-blue-600" />
+                    <Bot className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                     <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                      MCP (Model Context Protocol) 接入与 AI 提示词
+                      MCP (Model Context Protocol) 接口规范与提示词
                     </h2>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleTestMcp}
-                    className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    在线测试 MCP tools/list
-                  </button>
+
+                  {/* Segmented Mode Toggle: Public vs Personal MCP */}
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 p-0.5 bg-slate-50 dark:bg-slate-950 self-start">
+                    <button
+                      type="button"
+                      onClick={() => setMcpGuideMode('public')}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        mcpGuideMode === 'public'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      公共收藏夹 MCP（管理员）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMcpGuideMode('personal')}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        mcpGuideMode === 'personal'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      个人收藏夹 MCP（自有 Token）
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs text-slate-500">
-                      <span>MCP 客户端配置 (Claude Desktop / Cursor)</span>
+                      <span>MCP 客户端配置 (Claude Desktop / Cursor / Windsurf)</span>
                       <button
                         type="button"
-                        onClick={() => copyText(mcpConfigJson, 'MCP 配置')}
+                        onClick={() => copyText(activeConfigJson, 'MCP 客户端配置')}
                         className="text-blue-600 dark:text-blue-400 hover:underline"
                       >
                         复制 JSON
                       </button>
                     </div>
                     <pre className="p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto">
-                      {mcpConfigJson}
+                      {activeConfigJson}
                     </pre>
                   </div>
 
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs text-slate-500">
-                      <span>AI Agent 系统提示词（隔离公共导航与个人收藏）</span>
+                      <span>
+                        {mcpGuideMode === 'public'
+                          ? '公共收藏夹运营 Agent 推荐提示词 (prompts/get)'
+                          : '个人收藏夹与多桌面 Agent 推荐提示词 (prompts/get)'}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => copyText(aiSystemPrompt, 'AI 提示词')}
+                        onClick={() => copyText(activePrompt, 'Agent 提示词')}
                         className="text-blue-600 dark:text-blue-400 hover:underline"
                       >
                         复制提示词
                       </button>
                     </div>
-                    <pre className="p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono whitespace-pre-wrap">
-                      {aiSystemPrompt}
+                    <pre className="p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono whitespace-pre-wrap leading-relaxed">
+                      {activePrompt}
                     </pre>
                   </div>
                 </div>
 
-                {mcpTestOutput && (
-                  <pre className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono overflow-x-auto max-h-56">
-                    {mcpTestOutput}
-                  </pre>
-                )}
+                {/* Structured Tool Reference Table */}
+                <div className="space-y-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    {mcpGuideMode === 'public' ? '公共收藏夹 MCP 工具清单' : '个人收藏夹与多桌面 MCP 工具清单'}
+                  </h3>
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-500">
+                          <th className="py-2 px-3 font-medium">Tool Name</th>
+                          <th className="py-2 px-3 font-medium">所需权限</th>
+                          <th className="py-2 px-3 font-medium">功能说明</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                        {activeToolsList.map((item) => (
+                          <tr key={item.name}>
+                            <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                              {item.name}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                              {item.scope}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700 dark:text-slate-300">{item.desc}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Live Interactive MCP Test Buttons */}
+                <div className="space-y-3 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => runMcpRpc({ method: 'tools/list', params: {} }, 'MCP tools/list 查询成功')}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      在线测试 tools/list
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runMcpRpc({ method: 'prompts/list', params: {} }, 'MCP prompts/list 查询成功')}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      测试 prompts/list
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runMcpRpc(
+                          {
+                            method: 'prompts/get',
+                            params: {
+                              name: mcpGuideMode === 'public' ? 'manage_public_navigation' : 'manage_personal_bookmarks',
+                              arguments: {},
+                            },
+                          },
+                          'MCP prompts/get 获取成功',
+                        )
+                      }
+                      className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      测试 prompts/get
+                    </button>
+                    {mcpGuideMode === 'public' ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runMcpRpc(
+                            {
+                              method: 'tools/call',
+                              params: { name: 'get_quality_summary', arguments: {} },
+                            },
+                            'MCP get_quality_summary 调用成功',
+                          )
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                      >
+                        测试 get_quality_summary
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runMcpRpc(
+                            {
+                              method: 'tools/call',
+                              params: { name: 'list_my_desktops', arguments: {} },
+                            },
+                            'MCP list_my_desktops 调用成功',
+                          )
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                      >
+                        测试 list_my_desktops
+                      </button>
+                    )}
+                  </div>
+
+                  {mcpTestOutput && (
+                    <pre className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono overflow-x-auto max-h-64">
+                      {mcpTestOutput}
+                    </pre>
+                  )}
+                </div>
               </section>
 
               {/* Webhooks (Admin only) */}
               {isAdmin && (
                 <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
                   <div className="flex items-center gap-2">
-                    <Webhook className="w-4 h-4 text-blue-600" />
+                    <Webhook className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                     <h2 className="text-base font-semibold text-slate-900 dark:text-white">事件 Webhook 通知</h2>
                   </div>
                   <form onSubmit={handleCreateWebhook} className="space-y-3">
