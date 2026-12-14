@@ -13,5 +13,5 @@ docker compose up -d
 ```
 
 - Persistent data directory: `/data` (owned by non-root user `nav` uid `1000`).
-- TLS certificate directory: `/certs:ro` (supports `fullchain.pem`/`privkey.pem` or `fullchain`/`prikey`). If empty or unmounted, `entrypoint.sh` automatically generates a self-signed certificate inside `/data/certs`.
+- TLS certificate directory: `/certs:ro` (supports `fullchain.pem`/`privkey.pem` or `fullchain`/`prikey`). If empty or unmounted, the Go server automatically generates a self-signed X.509 certificate inside `/data/certs` (no `entrypoint.sh` or `openssl` required).
 - First-run Setup Wizard activates automatically when `/data` is uninitialized and locks immediately after completion.

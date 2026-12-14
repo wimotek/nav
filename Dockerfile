@@ -16,10 +16,10 @@ RUN npm run build
 FROM golang:1.24-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum* ./
-RUN go mod download || true
 COPY main.go ./
 COPY internal/ ./internal/
 COPY --from=web-builder /src/web/dist ./web/dist
+RUN go mod tidy && go mod download
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -ldflags="-s -w" -o /out/nav .
 
@@ -27,7 +27,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
 # Stage 3: Minimal hardened non-root runtime
 # ==========================================
 FROM alpine:3.21 AS runtime
-RUN apk add --no-cache ca-certificates openssl tzdata && \
+RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -g 1000 nav && \
     adduser -u 1000 -G nav -D -H nav && \
     mkdir -p /data /certs && \
@@ -35,8 +35,7 @@ RUN apk add --no-cache ca-certificates openssl tzdata && \
     chmod 755 /certs
 
 COPY --from=go-builder /out/nav /usr/local/bin/nav
-COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/nav /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/nav
 
 ENV NAV_DATA_DIR=/data \
     NAV_CERTS_DIR=/certs \
@@ -52,4 +51,4 @@ USER nav:nav
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- --no-check-certificate https://127.0.0.1:8443/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/nav"]
