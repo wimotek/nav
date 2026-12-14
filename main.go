@@ -4,20 +4,19 @@ import (
 	"context"
 	"crypto/tls"
 	"embed"
-	"encoding/json"
 	"io/fs"
 	"log"
 	"net/http"
-	"os"
 	"os/signal"
-	"path/filepath"
+	"path"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/wimotek/nav/internal/api"
 	"github.com/wimotek/nav/internal/config"
 	"github.com/wimotek/nav/internal/db"
-	"github.com/wimotek/nav/internal/probe"
+	"github.com/wimotek/nav/internal/sysutil"
 	"github.com/wimotek/nav/internal/tlsutil"
 )
 
@@ -26,97 +25,85 @@ var embeddedWebFS embed.FS
 
 func main() {
 	cfg := config.Load()
-	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
+
+	// Step 1 (while root, if container started as root): ensure /data exists and is owned by PUID:PGID.
+	if err := sysutil.EnsureDirOwnership(cfg.DataDir, cfg.PUID, cfg.PGID); err != nil {
 		log.Fatalf("[nav] failed to initialize data dir %s: %v", cfg.DataDir, err)
 	}
 
+	// Step 2 (while root, if container started as root): load mounted TLS certs (e.g. Baota root:root 0600)
+	// directly into memory, or generate/reuse fallback self-signed cert inside <DataDir>/certs.
+	var certMgr *tlsutil.CertManager
 	if !cfg.DisableTLS {
-		certFile, keyFile, err := tlsutil.EnsureTLSCertificates(cfg.CertsDir, cfg.DataDir, cfg.TLSCommonName)
+		var err error
+		certMgr, err = tlsutil.LoadTLSManager(tlsutil.LoadOptions{
+			ExplicitCertFile: cfg.TLSCertFile,
+			ExplicitKeyFile:  cfg.TLSKeyFile,
+			CertsDir:         cfg.CertsDir,
+			DataDir:          cfg.DataDir,
+			CommonName:       cfg.TLSCommonName,
+		})
 		if err != nil {
 			log.Fatalf("[nav] failed to initialize TLS certificates: %v", err)
 		}
-		cfg.TLSCertFile = certFile
-		cfg.TLSKeyFile = keyFile
+		// Ensure any generated fallback certs in /data/certs are also owned by PUID:PGID.
+		_ = sysutil.EnsureDirOwnership(cfg.DataDir, cfg.PUID, cfg.PGID)
 	}
 
+	// Step 3: Permanently drop root privileges to PUID:PGID (default 1000:1000) unless NAV_KEEP_ROOT=true.
+	if !cfg.KeepRoot {
+		if err := sysutil.DropPrivileges(cfg.PUID, cfg.PGID); err != nil {
+			log.Fatalf("[nav] failed to drop privileges to %d:%d: %v", cfg.PUID, cfg.PGID, err)
+		}
+	}
+
+	// Step 4: Open database & run schema migrations as unprivileged user.
 	store, err := db.Open(cfg)
 	if err != nil {
 		log.Fatalf("[nav] failed to open database (%s): %v", cfg.DBDriver, err)
 	}
 	defer store.Close()
 
+	// Step 5: Register complete REST API & embedded SPA static file server.
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":     "ok",
-			"db_driver":  cfg.DBDriver,
-			"cache_mode": store.CacheMode(),
-			"lan_probe":  cfg.AllowLanProbe,
-		})
-	})
+	apiSrv := api.NewServer(cfg, store)
+	apiSrv.RegisterRoutes(mux)
 
-	// Enterprise Link Health Probe endpoint (authenticated via middleware in full handler set)
-	mux.HandleFunc("/api/probe", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		var req struct {
-			URL string `json:"url"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
-			http.Error(w, "invalid payload", http.StatusBadRequest)
-			return
-		}
-		res := probe.Check(r.Context(), req.URL, cfg.AllowLanProbe)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(res)
-	})
-
-	// Multi-endpoint 4-state Health Probe endpoint
-	mux.HandleFunc("/api/probe/endpoints", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		var req struct {
-			Endpoints []probe.EndpointCheckInput `json:"endpoints"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil {
-			http.Error(w, "invalid payload", http.StatusBadRequest)
-			return
-		}
-		if len(req.Endpoints) == 0 || len(req.Endpoints) > probe.MaxEndpointsPerProbe {
-			http.Error(w, "endpoints count must be between 1 and 12", http.StatusBadRequest)
-			return
-		}
-		results, agg := probe.CheckEndpoints(r.Context(), req.Endpoints, cfg.AllowLanProbe)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"results":   results,
-			"aggregate": agg,
-		})
-	})
-
-	// Serve embedded SPA frontend
 	distFS, err := fs.Sub(embeddedWebFS, "web/dist")
-	if err == nil {
-		fileServer := http.FileServer(http.FS(distFS))
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			clean := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
-			if clean == "" || clean == "." {
-				clean = "index.html"
-			}
-			if _, statErr := fs.Stat(distFS, clean); statErr != nil {
-				r2 := r.Clone(r.Context())
-				r2.URL.Path = "/"
-				fileServer.ServeHTTP(w, r2)
-				return
+	if err != nil {
+		log.Fatalf("[nav] embedded web/dist missing: %v", err)
+	}
+	indexHTML, err := fs.ReadFile(distFS, "index.html")
+	if err != nil {
+		log.Fatalf("[nav] embedded web/dist/index.html missing: %v", err)
+	}
+	fileServer := http.FileServer(http.FS(distFS))
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if clean == "" || clean == "." || clean == "index.html" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = w.Write(indexHTML)
+			return
+		}
+		if st, statErr := fs.Stat(distFS, clean); statErr == nil && !st.IsDir() {
+			if strings.HasPrefix(clean, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			}
 			fileServer.ServeHTTP(w, r)
-		})
-	}
+			return
+		}
+		// Never serve index.html for missing static assets (JS/CSS/images)
+		if strings.HasPrefix(clean, "assets/") || strings.HasPrefix(clean, "src/") || strings.Contains(path.Base(clean), ".") {
+			http.NotFound(w, r)
+			return
+		}
+		// SPA client-side route fallback (/admin, /tools, /setup, /:username)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(indexHTML)
+	})
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -125,16 +112,18 @@ func main() {
 		IdleTimeout:       90 * time.Second,
 	}
 
-	// Start background rolling backup & audit retention scheduler
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	go store.StartMaintenanceLoop(ctx, cfg.BackupRetentionCount)
 
 	go func() {
-		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
-			srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-			log.Printf("[nav] production HTTPS server listening on %s (cert=%s)", cfg.ListenAddr, cfg.TLSCertFile)
-			if err := srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile); err != nil && err != http.ErrServerClosed {
+		if certMgr != nil {
+			srv.TLSConfig = &tls.Config{
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: certMgr.GetCertificate,
+			}
+			log.Printf("[nav] production HTTPS server listening on %s (source=%s, cert=%s)", cfg.ListenAddr, certMgr.Source(), certMgr.CertPath())
+			if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
 				log.Fatalf("[nav] HTTPS server error: %v", err)
 			}
 			return

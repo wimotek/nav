@@ -5,8 +5,9 @@ import (
 	"strings"
 )
 
-// EnsureSchema initializes and migrates all core tables including multi-endpoint
-// bookmark_links, dashboard_item_links, and 4-state bookmark health_status.
+// EnsureSchema initializes and migrates all core tables including users, sessions,
+// api_tokens, custom_domains, groups, bookmarks, multi-endpoint bookmark_links,
+// dashboard desktops/items/links/settings, analytics, audit, crons, webhooks, and cache.
 func (s *Store) EnsureSchema() error {
 	return s.WithWriteLock(func() error {
 		if s.Driver == "mysql" {
@@ -18,31 +19,63 @@ func (s *Store) EnsureSchema() error {
 
 func (s *Store) ensureSQLiteSchema() error {
 	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS settings (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			initialized INTEGER NOT NULL DEFAULT 0,
-			site_name TEXT NOT NULL DEFAULT 'nav',
-			db_driver TEXT NOT NULL DEFAULT 'sqlite3',
-			db_dsn TEXT NOT NULL DEFAULT '',
-			redis_url TEXT NOT NULL DEFAULT '',
-			issuer_url TEXT NOT NULL DEFAULT '',
-			allow_lan_probe INTEGER NOT NULL DEFAULT 0,
-			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+		`CREATE TABLE IF NOT EXISTS site_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS users (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			username TEXT NOT NULL UNIQUE,
-			email TEXT NOT NULL UNIQUE,
-			password_hash TEXT NOT NULL,
+			username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			email TEXT NOT NULL UNIQUE COLLATE NOCASE,
 			display_name TEXT NOT NULL DEFAULT '',
+			password_hash TEXT NOT NULL,
 			role TEXT NOT NULL DEFAULT 'user',
 			tier TEXT NOT NULL DEFAULT 'free',
-			homepage_template TEXT NOT NULL DEFAULT 'desktop',
-			default_scope TEXT NOT NULL DEFAULT 'site',
+			is_active INTEGER NOT NULL DEFAULT 1,
+			default_scope TEXT NOT NULL DEFAULT 'mine',
 			search_include_site INTEGER NOT NULL DEFAULT 1,
+			homepage_template TEXT NOT NULL DEFAULT 'desktop',
+			theme TEXT NOT NULL DEFAULT 'dark',
+			locale TEXT NOT NULL DEFAULT 'zh-CN',
+			oauth_provider TEXT,
+			oauth_sub TEXT,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE TABLE IF NOT EXISTS sessions (
+			token_hash TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			expires_at INTEGER NOT NULL,
+			remember_device INTEGER NOT NULL DEFAULT 0,
+			device_name TEXT NOT NULL DEFAULT '',
+			ip TEXT NOT NULL DEFAULT '',
+			last_seen_at TEXT,
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS api_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			token_prefix TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			scopes TEXT NOT NULL DEFAULT 'personal:read,personal:write,mcp',
+			last_used_at TEXT,
+			expires_at TEXT,
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS custom_domains (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+			domain TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			verification_token TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			verified_at TEXT,
+			last_checked_at TEXT,
+			last_error TEXT,
+			created_at TEXT NOT NULL DEFAULT (datetime('now')),
+			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_custom_domains_domain ON custom_domains(domain)`,
 		`CREATE TABLE IF NOT EXISTS groups (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			user_id INTEGER NOT NULL DEFAULT 0,
@@ -52,10 +85,12 @@ func (s *Store) ensureSQLiteSchema() error {
 			description TEXT NOT NULL DEFAULT '',
 			icon TEXT NOT NULL DEFAULT 'folder',
 			sort_order INTEGER NOT NULL DEFAULT 0,
+			alias_name TEXT,
 			is_public INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE INDEX IF NOT EXISTS idx_groups_user ON groups(user_id, parent_id)`,
 		`CREATE TABLE IF NOT EXISTS bookmarks (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			user_id INTEGER NOT NULL DEFAULT 0,
@@ -72,7 +107,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			rating_source TEXT NOT NULL DEFAULT 'none',
 			rating_note TEXT NOT NULL DEFAULT '',
 			rated_at TEXT,
-			rated_by INTEGER,
+			rated_by TEXT,
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			health_status TEXT NOT NULL DEFAULT 'unknown' CHECK (health_status IN ('unknown','ok','degraded','unreachable')),
 			health_code INTEGER,
@@ -82,6 +117,8 @@ func (s *Store) ensureSQLiteSchema() error {
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON bookmarks(user_id, canonical_url)`,
+		`CREATE INDEX IF NOT EXISTS idx_bookmarks_source ON bookmarks(source_id)`,
 		`CREATE TABLE IF NOT EXISTS bookmark_groups (
 			bookmark_id INTEGER NOT NULL,
 			group_id INTEGER NOT NULL,
@@ -114,9 +151,11 @@ func (s *Store) ensureSQLiteSchema() error {
 			user_id INTEGER NOT NULL,
 			name TEXT NOT NULL,
 			sort_order INTEGER NOT NULL DEFAULT 0,
+			is_default INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE INDEX IF NOT EXISTS idx_dashboard_desktops_user ON dashboard_desktops(user_id, sort_order)`,
 		`CREATE TABLE IF NOT EXISTS dashboard_items (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			desktop_id INTEGER NOT NULL,
@@ -124,20 +163,23 @@ func (s *Store) ensureSQLiteSchema() error {
 			bookmark_id INTEGER,
 			title TEXT NOT NULL,
 			url TEXT NOT NULL,
-			canonical_url TEXT NOT NULL,
+			canonical_url TEXT NOT NULL DEFAULT '',
 			subtitle TEXT NOT NULL DEFAULT '',
 			icon_url TEXT NOT NULL DEFAULT '',
 			accent_color TEXT NOT NULL DEFAULT '',
+			tile_style TEXT NOT NULL DEFAULT 'auto',
+			open_in_new_tab INTEGER NOT NULL DEFAULT 1,
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now')),
 			FOREIGN KEY (desktop_id) REFERENCES dashboard_desktops(id) ON DELETE CASCADE
 		)`,
+		`CREATE INDEX IF NOT EXISTS idx_dashboard_items_user ON dashboard_items(user_id, sort_order)`,
 		`CREATE TABLE IF NOT EXISTS dashboard_item_links (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			dashboard_item_id INTEGER NOT NULL,
 			url TEXT NOT NULL,
-			canonical_url TEXT NOT NULL,
+			canonical_url TEXT NOT NULL DEFAULT '',
 			label TEXT NOT NULL DEFAULT '',
 			note TEXT NOT NULL DEFAULT '',
 			icon TEXT NOT NULL DEFAULT 'number',
@@ -148,6 +190,72 @@ func (s *Store) ensureSQLiteSchema() error {
 			FOREIGN KEY (dashboard_item_id) REFERENCES dashboard_items(id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_dashboard_item_links_item ON dashboard_item_links(dashboard_item_id, sort_order, id)`,
+		`CREATE TABLE IF NOT EXISTS dashboard_settings (
+			user_id INTEGER PRIMARY KEY,
+			wallpaper_preset TEXT NOT NULL DEFAULT 'system_theme',
+			wallpaper_url TEXT NOT NULL DEFAULT '',
+			wallpaper_dim INTEGER NOT NULL DEFAULT 28,
+			wallpaper_blur INTEGER NOT NULL DEFAULT 0,
+			card_palette TEXT NOT NULL DEFAULT 'auto',
+			columns INTEGER NOT NULL DEFAULT 4,
+			show_search INTEGER NOT NULL DEFAULT 1,
+			show_clock INTEGER NOT NULL DEFAULT 0,
+			card_density TEXT NOT NULL DEFAULT 'comfortable',
+			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS click_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			bookmark_id INTEGER NOT NULL,
+			bookmark_title TEXT NOT NULL,
+			user_id INTEGER,
+			ip TEXT NOT NULL DEFAULT '',
+			country TEXT NOT NULL DEFAULT 'Internal',
+			region TEXT NOT NULL DEFAULT 'Local',
+			referrer TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_clicks_time ON click_logs(created_at)`,
+		`CREATE TABLE IF NOT EXISTS audit_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			actor_id INTEGER,
+			actor_username TEXT NOT NULL,
+			action TEXT NOT NULL,
+			target_type TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			detail TEXT NOT NULL,
+			ip TEXT NOT NULL DEFAULT '',
+			region TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at)`,
+		`CREATE TABLE IF NOT EXISTS cron_jobs (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			schedule TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			last_run_at TEXT,
+			last_status TEXT NOT NULL DEFAULT 'idle',
+			last_summary TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE TABLE IF NOT EXISTS webhooks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			url TEXT NOT NULL,
+			events TEXT NOT NULL,
+			secret TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			last_status INTEGER,
+			last_triggered_at TEXT,
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS db_backups (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			filename TEXT NOT NULL,
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			reason TEXT NOT NULL DEFAULT 'manual',
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
 		`CREATE TABLE IF NOT EXISTS kv_cache (
 			cache_key TEXT PRIMARY KEY,
 			cache_value TEXT NOT NULL,
@@ -161,10 +269,82 @@ func (s *Store) ensureSQLiteSchema() error {
 		}
 	}
 
+	// Idempotent column upgrades for databases created by earlier schema versions
+	colMigrations := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"users", "is_active", "INTEGER NOT NULL DEFAULT 1"},
+		{"users", "theme", "TEXT NOT NULL DEFAULT 'dark'"},
+		{"users", "locale", "TEXT NOT NULL DEFAULT 'zh-CN'"},
+		{"users", "oauth_provider", "TEXT"},
+		{"users", "oauth_sub", "TEXT"},
+		{"groups", "alias_name", "TEXT"},
+		{"dashboard_desktops", "is_default", "INTEGER NOT NULL DEFAULT 0"},
+		{"dashboard_items", "tile_style", "TEXT NOT NULL DEFAULT 'auto'"},
+		{"dashboard_items", "open_in_new_tab", "INTEGER NOT NULL DEFAULT 1"},
+	}
+	for _, m := range colMigrations {
+		if err := s.addSQLiteColumnIfMissing(m.table, m.col, m.def); err != nil {
+			return err
+		}
+	}
+
 	if err := s.migrateSQLiteBookmarksHealthCheck(); err != nil {
 		return err
 	}
-	return s.backfillSQLiteEndpoints()
+	if err := s.backfillSQLiteEndpoints(); err != nil {
+		return err
+	}
+	return s.ensureDefaultCrons()
+}
+
+func (s *Store) addSQLiteColumnIfMissing(table, col, colDef string) error {
+	rows, err := s.SQL.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			if strings.EqualFold(name, col) {
+				found = true
+			}
+		}
+	}
+	if found {
+		return nil
+	}
+	_, err = s.SQL.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, colDef))
+	return err
+}
+
+func (s *Store) ensureDefaultCrons() error {
+	defaults := [][3]string{
+		{"health_probe", "全站链接健康探测", "0 */6 * * *"},
+		{"sqlite_backup", "数据库滚动备份", "0 3 * * *"},
+		{"audit_cleanup", "审计日志滚动清理", "30 3 * * *"},
+		{"quality_auto_score", "内容质量规则评分", "0 4 * * *"},
+	}
+	for _, d := range defaults {
+		var exists int
+		err := s.SQL.QueryRow(`SELECT COUNT(*) FROM cron_jobs WHERE id = ?`, d[0]).Scan(&exists)
+		if err == nil && exists == 0 {
+			_, _ = s.SQL.Exec(
+				`INSERT INTO cron_jobs (id, name, schedule, enabled, last_status, last_summary) VALUES (?, ?, ?, 1, 'idle', '')`,
+				d[0], d[1], d[2],
+			)
+		}
+	}
+	return nil
 }
 
 // migrateSQLiteBookmarksHealthCheck upgrades legacy 3-state bookmarks CHECK constraint
@@ -207,7 +387,7 @@ func (s *Store) migrateSQLiteBookmarksHealthCheck() error {
 		rating_source TEXT NOT NULL DEFAULT 'none',
 		rating_note TEXT NOT NULL DEFAULT '',
 		rated_at TEXT,
-		rated_by INTEGER,
+		rated_by TEXT,
 		sort_order INTEGER NOT NULL DEFAULT 0,
 		health_status TEXT NOT NULL DEFAULT 'unknown' CHECK (health_status IN ('unknown','ok','degraded','unreachable')),
 		health_code INTEGER,
@@ -279,6 +459,107 @@ func (s *Store) backfillSQLiteEndpoints() error {
 
 func (s *Store) ensureMySQLSchema() error {
 	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS site_settings (
+			` + "`key`" + ` VARCHAR(128) PRIMARY KEY,
+			value TEXT NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS users (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			username VARCHAR(64) NOT NULL UNIQUE,
+			email VARCHAR(255) NOT NULL UNIQUE,
+			display_name VARCHAR(128) NOT NULL DEFAULT '',
+			password_hash VARCHAR(255) NOT NULL,
+			role VARCHAR(24) NOT NULL DEFAULT 'user',
+			tier VARCHAR(24) NOT NULL DEFAULT 'free',
+			is_active TINYINT(1) NOT NULL DEFAULT 1,
+			default_scope VARCHAR(16) NOT NULL DEFAULT 'mine',
+			search_include_site TINYINT(1) NOT NULL DEFAULT 1,
+			homepage_template VARCHAR(32) NOT NULL DEFAULT 'desktop',
+			theme VARCHAR(16) NOT NULL DEFAULT 'dark',
+			locale VARCHAR(16) NOT NULL DEFAULT 'zh-CN',
+			oauth_provider VARCHAR(64) NULL,
+			oauth_sub VARCHAR(255) NULL,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS sessions (
+			token_hash VARCHAR(128) PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL,
+			remember_device TINYINT(1) NOT NULL DEFAULT 0,
+			device_name VARCHAR(128) NOT NULL DEFAULT '',
+			ip VARCHAR(64) NOT NULL DEFAULT '',
+			last_seen_at VARCHAR(64) NULL,
+			created_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS api_tokens (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			name VARCHAR(128) NOT NULL,
+			token_prefix VARCHAR(32) NOT NULL,
+			token_hash VARCHAR(128) NOT NULL UNIQUE,
+			scopes VARCHAR(255) NOT NULL DEFAULT 'personal:read,personal:write,mcp',
+			last_used_at VARCHAR(64) NULL,
+			expires_at VARCHAR(64) NULL,
+			created_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS custom_domains (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL UNIQUE,
+			domain VARCHAR(255) NOT NULL UNIQUE,
+			verification_token VARCHAR(128) NOT NULL,
+			status VARCHAR(24) NOT NULL DEFAULT 'pending',
+			verified_at VARCHAR(64) NULL,
+			last_checked_at VARCHAR(64) NULL,
+			last_error VARCHAR(512) NULL,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS ` + "`groups`" + ` (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL DEFAULT 0,
+			parent_id BIGINT NULL,
+			source_group_id BIGINT NULL,
+			name VARCHAR(128) NOT NULL,
+			description VARCHAR(512) NOT NULL DEFAULT '',
+			icon VARCHAR(64) NOT NULL DEFAULT 'folder',
+			sort_order INT NOT NULL DEFAULT 0,
+			alias_name VARCHAR(128) NULL,
+			is_public TINYINT(1) NOT NULL DEFAULT 1,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS bookmarks (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL DEFAULT 0,
+			source_id BIGINT NULL,
+			title VARCHAR(255) NOT NULL,
+			url VARCHAR(2048) NOT NULL,
+			canonical_url VARCHAR(2048) NOT NULL,
+			description TEXT NOT NULL,
+			icon_url TEXT NOT NULL,
+			is_public TINYINT(1) NOT NULL DEFAULT 1,
+			is_pinned TINYINT(1) NOT NULL DEFAULT 0,
+			pin_source VARCHAR(24) NOT NULL DEFAULT 'none',
+			rating INT NOT NULL DEFAULT 0,
+			rating_source VARCHAR(24) NOT NULL DEFAULT 'none',
+			rating_note VARCHAR(512) NOT NULL DEFAULT '',
+			rated_at VARCHAR(64) NULL,
+			rated_by VARCHAR(64) NULL,
+			sort_order INT NOT NULL DEFAULT 0,
+			health_status VARCHAR(24) NOT NULL DEFAULT 'unknown',
+			health_code INT NULL,
+			health_error VARCHAR(512) NULL,
+			last_checked_at VARCHAR(64) NULL,
+			click_count INT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS bookmark_groups (
+			bookmark_id BIGINT NOT NULL,
+			group_id BIGINT NOT NULL,
+			PRIMARY KEY (bookmark_id, group_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS bookmark_links (
 			id BIGINT AUTO_INCREMENT PRIMARY KEY,
 			bookmark_id BIGINT NOT NULL,
@@ -296,23 +577,118 @@ func (s *Store) ensureMySQLSchema() error {
 			latency_ms INT NULL,
 			last_checked_at VARCHAR(64) NULL,
 			click_count INT NOT NULL DEFAULT 0,
-			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL,
 			INDEX idx_bookmark_links_bm (bookmark_id, sort_order, id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS dashboard_desktops (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			name VARCHAR(128) NOT NULL,
+			sort_order INT NOT NULL DEFAULT 0,
+			is_default TINYINT(1) NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS dashboard_items (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			desktop_id BIGINT NOT NULL,
+			user_id BIGINT NOT NULL,
+			bookmark_id BIGINT NULL,
+			title VARCHAR(255) NOT NULL,
+			url VARCHAR(2048) NOT NULL,
+			canonical_url VARCHAR(2048) NOT NULL DEFAULT '',
+			subtitle VARCHAR(512) NOT NULL DEFAULT '',
+			icon_url TEXT NOT NULL,
+			accent_color VARCHAR(32) NOT NULL DEFAULT '',
+			tile_style VARCHAR(32) NOT NULL DEFAULT 'auto',
+			open_in_new_tab TINYINT(1) NOT NULL DEFAULT 1,
+			sort_order INT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS dashboard_item_links (
 			id BIGINT AUTO_INCREMENT PRIMARY KEY,
 			dashboard_item_id BIGINT NOT NULL,
 			url VARCHAR(2048) NOT NULL,
-			canonical_url VARCHAR(2048) NOT NULL,
+			canonical_url VARCHAR(2048) NOT NULL DEFAULT '',
 			label VARCHAR(64) NOT NULL DEFAULT '',
 			note VARCHAR(512) NOT NULL DEFAULT '',
 			icon VARCHAR(32) NOT NULL DEFAULT 'number',
 			is_default TINYINT(1) NOT NULL DEFAULT 0,
 			sort_order INT NOT NULL DEFAULT 0,
-			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL,
 			INDEX idx_dashboard_item_links_item (dashboard_item_id, sort_order, id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS dashboard_settings (
+			user_id BIGINT PRIMARY KEY,
+			wallpaper_preset VARCHAR(64) NOT NULL DEFAULT 'system_theme',
+			wallpaper_url MEDIUMTEXT NOT NULL,
+			wallpaper_dim INT NOT NULL DEFAULT 28,
+			wallpaper_blur INT NOT NULL DEFAULT 0,
+			card_palette VARCHAR(64) NOT NULL DEFAULT 'auto',
+			columns INT NOT NULL DEFAULT 4,
+			show_search TINYINT(1) NOT NULL DEFAULT 1,
+			show_clock TINYINT(1) NOT NULL DEFAULT 0,
+			card_density VARCHAR(32) NOT NULL DEFAULT 'comfortable',
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS click_logs (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			bookmark_id BIGINT NOT NULL,
+			bookmark_title VARCHAR(255) NOT NULL,
+			user_id BIGINT NULL,
+			ip VARCHAR(64) NOT NULL DEFAULT '',
+			country VARCHAR(64) NOT NULL DEFAULT '',
+			region VARCHAR(64) NOT NULL DEFAULT '',
+			referrer VARCHAR(255) NOT NULL DEFAULT '',
+			user_agent VARCHAR(255) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS audit_logs (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			actor_id BIGINT NULL,
+			actor_username VARCHAR(64) NOT NULL,
+			action VARCHAR(64) NOT NULL,
+			target_type VARCHAR(64) NOT NULL,
+			target_id VARCHAR(64) NOT NULL,
+			detail TEXT NOT NULL,
+			ip VARCHAR(64) NOT NULL DEFAULT '',
+			region VARCHAR(64) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS cron_jobs (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			schedule VARCHAR(64) NOT NULL,
+			enabled TINYINT(1) NOT NULL DEFAULT 1,
+			last_run_at VARCHAR(64) NULL,
+			last_status VARCHAR(32) NOT NULL DEFAULT 'idle',
+			last_summary TEXT NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS webhooks (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			url VARCHAR(1024) NOT NULL,
+			events VARCHAR(255) NOT NULL,
+			secret VARCHAR(255) NOT NULL DEFAULT '',
+			enabled TINYINT(1) NOT NULL DEFAULT 1,
+			last_status INT NULL,
+			last_triggered_at VARCHAR(64) NULL,
+			created_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS db_backups (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			filename VARCHAR(255) NOT NULL,
+			size_bytes BIGINT NOT NULL DEFAULT 0,
+			reason VARCHAR(64) NOT NULL DEFAULT 'manual',
+			created_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS kv_cache (
+			cache_key VARCHAR(255) PRIMARY KEY,
+			cache_value MEDIUMTEXT NOT NULL,
+			expires_at BIGINT NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
@@ -320,5 +696,5 @@ func (s *Store) ensureMySQLSchema() error {
 			return fmt.Errorf("mysql schema init failed: %w", err)
 		}
 	}
-	return nil
+	return s.ensureDefaultCrons()
 }

@@ -6,10 +6,13 @@ services:
     image: nav:latest
     container_name: nav
     restart: unless-stopped
-    user: "1000:1000"
+    # Do NOT force user: "1000:1000" when mounting root-owned 0600 certs (e.g. Baota / Let's Encrypt).
+    # nav automatically loads /certs into memory at startup, fixes /data ownership, and drops to PUID:PGID.
     ports:
       - "8443:8443"
     environment:
+      PUID: "1000"
+      PGID: "1000"
       NAV_DATA_DIR: /data
       NAV_CERTS_DIR: /certs
       NAV_DB_DRIVER: sqlite3
@@ -23,6 +26,7 @@ services:
       TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
     volumes:
       - ./data:/data
-      # Mount real TLS certificates read-only (fullchain.pem + privkey.pem or fullchain + prikey).
+      # Mount real TLS certificates read-only (e.g. Baota: /www/server/panel/vhost/cert/your-domain:/certs:ro).
+      # Supports fullchain.pem+privkey.pem, fullchain+prikey, cert.pem+key.pem, ssl.pem+ssl.key, or custom *.pem+*.key.
       # If left empty or omitted, the Go binary automatically generates a self-signed certificate in /data/certs.
       - ./certs:/certs:ro

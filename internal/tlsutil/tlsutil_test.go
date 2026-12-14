@@ -52,4 +52,35 @@ func TestEnsureTLSCertificatesGeneratesFallbackAndRespectsMounted(t *testing.T) 
 	if resolvedCert != mountedCert || resolvedKey != mountedKey {
 		t.Fatalf("expected mounted cert pair, got %s / %s", resolvedCert, resolvedKey)
 	}
+
+	// 4. Auto-detect custom domain-named PEM files inside a 1-level subdir (e.g. Baota cert parent mount)
+	subRoot := filepath.Join(tmp, "bt-certs")
+	domainDir := filepath.Join(subRoot, "nav.example.com")
+	if err := os.MkdirAll(domainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customCert := filepath.Join(domainDir, "nav.example.com.pem")
+	customKey := filepath.Join(domainDir, "nav.example.com.key")
+	if err := os.WriteFile(customCert, certBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customKey, keyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := LoadTLSManager(LoadOptions{
+		CertsDir:   subRoot,
+		DataDir:    dataDir,
+		CommonName: "nav.example.com",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error loading subdir PEM cert: %v", err)
+	}
+	if mgr.Source() != "mounted" || mgr.CertPath() != customCert || mgr.KeyPath() != customKey {
+		t.Fatalf("expected mounted subdir pair (%s, %s), got source=%s (%s, %s)",
+			customCert, customKey, mgr.Source(), mgr.CertPath(), mgr.KeyPath())
+	}
+	if _, err := mgr.GetCertificate(nil); err != nil {
+		t.Fatalf("expected in-memory GetCertificate to succeed: %v", err)
+	}
 }

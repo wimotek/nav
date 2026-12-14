@@ -20,6 +20,54 @@ export class ApiError extends Error {
   }
 }
 
+export function parseApiResponseBody(
+  text: string,
+  contentType: string,
+  status: number,
+  ok: boolean,
+): Record<string, unknown> {
+  const trimmed = text.trim();
+  const looksLikeHtml =
+    contentType.toLowerCase().includes('text/html') ||
+    trimmed.toLowerCase().startsWith('<!doctype') ||
+    trimmed.toLowerCase().startsWith('<html');
+
+  let data: Record<string, unknown> = {};
+  let parsedJson = false;
+
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      } else {
+        data = { value: parsed };
+      }
+      parsedJson = true;
+    } catch {
+      data = { raw: text };
+    }
+  }
+
+  if (!ok) {
+    let msg = String(data['error'] || data['message'] || `Request failed (${status})`);
+    if (data['code'] === 'quota_exceeded') {
+      msg = `配额已满 (${String(data['field'])}): ${String(data['used'])} / ${String(data['limit'])}`;
+    }
+    throw new ApiError(status, msg, data);
+  }
+
+  if (trimmed && !parsedJson && looksLikeHtml) {
+    throw new ApiError(
+      502,
+      '服务端返回了 HTML 页面而非 JSON 数据，请检查后端 API 是否已正确启动',
+      data,
+    );
+  }
+
+  return data;
+}
+
 export async function apiRequest<T>(
   url: string,
   options: {
@@ -47,22 +95,7 @@ export async function apiRequest<T>(
   });
 
   const text = await res.text();
-  let data: Record<string, unknown> = {};
-  if (text) {
-    try {
-      data = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      data = { raw: text };
-    }
-  }
-
-  if (!res.ok) {
-    let msg = String(data['error'] || data['message'] || `Request failed (${res.status})`);
-    if (data['code'] === 'quota_exceeded') {
-      msg = `配额已满 (${String(data['field'])}): ${String(data['used'])} / ${String(data['limit'])}`;
-    }
-    throw new ApiError(res.status, msg, data);
-  }
-
+  const contentType = res.headers.get('content-type') || '';
+  const data = parseApiResponseBody(text, contentType, res.status, res.ok);
   return data as T;
 }

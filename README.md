@@ -12,6 +12,11 @@ mkdir -p data certs
 docker compose up -d
 ```
 
-- Persistent data directory: `/data` (owned by non-root user `nav` uid `1000`).
-- TLS certificate directory: `/certs:ro` (supports `fullchain.pem`/`privkey.pem` or `fullchain`/`prikey`). If empty or unmounted, the Go server automatically generates a self-signed X.509 certificate inside `/data/certs` (no `entrypoint.sh` or `openssl` required).
-- First-run Setup Wizard activates automatically when `/data` is uninitialized and locks immediately after completion.
+- **Persistent data directory**: `/data` (automatically chowned to `PUID:PGID`, default `1000:1000`).
+- **Mounted TLS certificates (Baota / 宝塔 / Let's Encrypt / 1Panel)**:
+  - Mount your certificate directory read-only to `/certs:ro`, e.g.:
+    `- /www/server/panel/vhost/cert/your-domain.com:/certs:ro`
+  - Supports `fullchain.pem`+`privkey.pem`, `fullchain`+`prikey`, `cert.pem`+`key.pem`, `ssl.pem`+`ssl.key`, `server.crt`+`server.key`, custom `*.pem`+`*.key` pairs, or explicit `NAV_TLS_CERT_FILE` / `NAV_TLS_KEY_FILE`.
+  - **Root-owned `0600` private keys (like Baota Panel)**: Do not force `user: "1000:1000"` on the container. `nav` reads `/certs` into memory during startup, ensures `/data` ownership, and immediately drops process privileges to `PUID:PGID` (`1000:1000`) before serving requests (no `entrypoint.sh` or `openssl` required).
+  - If `/certs` is empty or unmounted, `nav` automatically generates a self-signed X.509 certificate inside `/data/certs`.
+- **First-run Setup Wizard**: Activates automatically when `/data` is uninitialized and locks immediately after completion.

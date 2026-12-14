@@ -217,19 +217,21 @@ export function DesktopDashboard({
     setLoading(true);
     try {
       const res = await apiRequest<DashboardResponse>('/api/dashboard');
-      setDesktops(res.desktops || []);
-      setItems(res.items || []);
-      const mergedSettings: DashboardSettings = { ...DEFAULT_SETTINGS, ...res.settings };
+      const safeDesktops = Array.isArray(res.desktops) ? res.desktops : [];
+      const safeItems = Array.isArray(res.items) ? res.items : [];
+      setDesktops(safeDesktops);
+      setItems(safeItems);
+      const mergedSettings: DashboardSettings = { ...DEFAULT_SETTINGS, ...(res.settings || {}) };
       setSettings(mergedSettings);
       setCustomWallpaperInput(
         mergedSettings.wallpaper_url && !mergedSettings.wallpaper_url.startsWith('data:image/')
           ? mergedSettings.wallpaper_url
           : '',
       );
-      setReadOnly(res.read_only);
+      setReadOnly(Boolean(res.read_only));
       setActiveDesktopId((prev) => {
-        if (res.desktops.some((d) => d.id === prev)) return prev;
-        return res.active_desktop_id ?? res.desktops[0]?.id ?? 0;
+        if (safeDesktops.some((d) => d.id === prev)) return prev;
+        return res.active_desktop_id ?? safeDesktops[0]?.id ?? 0;
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载个人桌面失败');

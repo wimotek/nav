@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -ldflags="-s -w" -o /out/nav .
 
 # ==========================================
-# Stage 3: Minimal hardened non-root runtime
+# Stage 3: Minimal hardened runtime with in-process privilege drop
 # ==========================================
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates tzdata && \
@@ -37,7 +37,13 @@ RUN apk add --no-cache ca-certificates tzdata && \
 COPY --from=go-builder /out/nav /usr/local/bin/nav
 RUN chmod +x /usr/local/bin/nav
 
-ENV NAV_DATA_DIR=/data \
+# Note: The container starts as root briefly ONLY to read root-owned read-only
+# mounted TLS certificates (e.g. Baota /www/server/panel/vhost/cert/<domain>:ro
+# with 0600 privkey.pem) into memory and ensure /data ownership, then immediately
+# drops process privileges to PUID:PGID (default 1000:1000) before opening DB/HTTP.
+ENV PUID=1000 \
+    PGID=1000 \
+    NAV_DATA_DIR=/data \
     NAV_CERTS_DIR=/certs \
     NAV_LISTEN_ADDR=:8443 \
     NAV_DB_DRIVER=sqlite3 \
@@ -45,8 +51,6 @@ ENV NAV_DATA_DIR=/data \
 
 VOLUME ["/data"]
 EXPOSE 8443
-
-USER nav:nav
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- --no-check-certificate https://127.0.0.1:8443/healthz || exit 1
