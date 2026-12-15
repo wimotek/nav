@@ -50,8 +50,10 @@ func Open(cfg config.Config) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Single open write pool prevents concurrent writer lock contention on SQLite3
-		sqlDB.SetMaxOpenConns(1)
+		// WAL mode allows concurrent readers while Store.WithWriteLock serializes all writes safely;
+		// keeping >1 open connections eliminates single-connection pool deadlocks on nested reads.
+		sqlDB.SetMaxOpenConns(4)
+		sqlDB.SetMaxIdleConns(4)
 	}
 
 	if err := sqlDB.Ping(); err != nil {

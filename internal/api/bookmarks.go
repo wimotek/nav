@@ -233,6 +233,7 @@ func (s *Server) listBookmarks(userID int64, publicOnly bool) []ResolvedBookmark
 			out = append(out, bm)
 		}
 	}
+	_ = rows.Close()
 
 	// Resolve links, group IDs, and soft-link inheritance
 	for i := range out {

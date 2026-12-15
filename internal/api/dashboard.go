@@ -204,6 +204,7 @@ func (s *Server) listDashboardItems(userID int64) []DashboardItem {
 			out = append(out, it)
 		}
 	}
+	_ = rows.Close()
 
 	for i := range out {
 		it := &out[i]

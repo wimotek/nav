@@ -555,7 +555,11 @@ export function AdminConsoleView({
         ...prev.filter((item) => item.id !== res.id),
       ]);
       toast.success(`已生成 API 令牌「${res.name}」，请立即复制保存`);
-      await loadTabData();
+      try {
+        await loadTabData();
+      } catch {
+        // Non-fatal: new token is already appended optimistically and revealed above
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '生成 API 令牌失败';
       setTokenError(msg);

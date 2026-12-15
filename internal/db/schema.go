@@ -322,6 +322,7 @@ func (s *Store) addSQLiteColumnIfMissing(table, col, colDef string) error {
 			}
 		}
 	}
+	_ = rows.Close()
 	if found {
 		return nil
 	}

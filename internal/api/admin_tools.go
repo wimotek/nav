@@ -503,12 +503,18 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "Failed to list users")
 		return
 	}
-	defer rows.Close()
-	users := make([]PublicUser, 0)
+	rawUsers := make([]*UserRecord, 0)
 	for rows.Next() {
 		if u, err := s.scanUser(rows); err == nil {
-			users = append(users, s.toPublicUser(u))
+			rawUsers = append(rawUsers, u)
 		}
+	}
+	// Release the SQLite connection BEFORE toPublicUser runs follow-up queries (prevents pool deadlock)
+	_ = rows.Close()
+
+	users := make([]PublicUser, 0, len(rawUsers))
+	for _, u := range rawUsers {
+		users = append(users, s.toPublicUser(u))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
@@ -743,13 +749,13 @@ func (s *Server) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	byRegion := make([]regionStat, 0)
 	if rows, err := s.store.SQL.Query(`SELECT country, region, COUNT(*) as c FROM click_logs GROUP BY country, region ORDER BY c DESC LIMIT 10`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var it regionStat
 			if rows.Scan(&it.Country, &it.Region, &it.Count) == nil {
 				byRegion = append(byRegion, it)
 			}
 		}
+		_ = rows.Close()
 	}
 
 	type refStat struct {
@@ -758,13 +764,13 @@ func (s *Server) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	byRef := make([]refStat, 0)
 	if rows, err := s.store.SQL.Query(`SELECT referrer, COUNT(*) as c FROM click_logs GROUP BY referrer ORDER BY c DESC LIMIT 10`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var it refStat
 			if rows.Scan(&it.Referrer, &it.Count) == nil {
 				byRef = append(byRef, it)
 			}
 		}
+		_ = rows.Close()
 	}
 
 	type topBm struct {
@@ -777,13 +783,13 @@ func (s *Server) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	topBms := make([]topBm, 0)
 	if rows, err := s.store.SQL.Query(`SELECT id, title, url, click_count, health_status, user_id FROM bookmarks ORDER BY click_count DESC LIMIT 12`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var it topBm
 			if rows.Scan(&it.ID, &it.Title, &it.URL, &it.ClickCount, &it.HealthStatus, &it.UserID) == nil {
 				topBms = append(topBms, it)
 			}
 		}
+		_ = rows.Close()
 	}
 
 	type recentClick struct {
@@ -796,13 +802,13 @@ func (s *Server) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	recent := make([]recentClick, 0)
 	if rows, err := s.store.SQL.Query(`SELECT id, bookmark_title, country, region, referrer, created_at FROM click_logs ORDER BY id DESC LIMIT 20`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var it recentClick
 			if rows.Scan(&it.ID, &it.BookmarkTitle, &it.Country, &it.Region, &it.Referrer, &it.CreatedAt) == nil {
 				recent = append(recent, it)
 			}
 		}
+		_ = rows.Close()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -887,7 +893,6 @@ func (s *Server) handleAdminListCrons(w http.ResponseWriter, r *http.Request) {
 	}
 	crons := make([]cronItem, 0)
 	if rows, err := s.store.SQL.Query(`SELECT id, name, schedule, enabled, last_run_at, last_status, last_summary FROM cron_jobs ORDER BY id ASC`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var c cronItem
 			var lr sql.NullString
@@ -899,6 +904,7 @@ func (s *Server) handleAdminListCrons(w http.ResponseWriter, r *http.Request) {
 				crons = append(crons, c)
 			}
 		}
+		_ = rows.Close()
 	}
 	type backupItem struct {
 		Filename  string `json:"filename"`
@@ -907,15 +913,15 @@ func (s *Server) handleAdminListCrons(w http.ResponseWriter, r *http.Request) {
 	}
 	backups := make([]backupItem, 0)
 	if rows, err := s.store.SQL.Query(`SELECT filename, size_bytes, created_at FROM db_backups ORDER BY id DESC LIMIT 20`); err == nil {
-		defer rows.Close()
 		for rows.Next() {
 			var b backupItem
 			if rows.Scan(&b.Filename, &b.SizeBytes, &b.CreatedAt) == nil {
 				backups = append(backups, b)
 			}
 		}
+		_ = rows.Close()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"crons": crons, "backups": backups})
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": crons, "crons": crons, "backups": backups})
 }
 
 func (s *Server) handleAdminUpdateCron(w http.ResponseWriter, r *http.Request) {
