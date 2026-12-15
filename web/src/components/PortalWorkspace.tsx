@@ -16,6 +16,7 @@ import {
   Link2,
   List,
   Lock,
+  Maximize2,
   PanelsTopLeft,
   Plus,
   Search,
@@ -31,11 +32,13 @@ import {
 import { t } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
 import { compareBookmarks, getRatingSourceFullLabel } from '../lib/qualitySort';
+import { resolveSelectedGroupAfterLoad } from '../lib/viewPosition';
 import {
   computeExpandedTreeIdsForActiveGroup,
   computeHorizontalGroupNav,
   detectHorizontalSwipe,
   getDescendantGroupIds,
+  resolveFocusedGroupId,
   toggleTreeNodeExpanded,
   type NavigationShortcutsConfig,
 } from '../lib/workspaceRules';
@@ -56,10 +59,12 @@ import { DesktopDashboard, type DesktopNavSignal } from './DesktopDashboard';
 import { EndpointEditorList, type EndpointEditorItem } from './EndpointIcons';
 import { IconSvgEditor } from './IconSvgEditor';
 import { useToast } from './ToastProvider';
+import { WorkbenchFocusHeader } from './WorkbenchFocusHeader';
 
 interface PortalWorkspaceProps {
   user: PublicUser | null;
   authReady?: boolean;
+  navDataReady?: boolean;
   locale: Locale;
   isDarkTheme: boolean;
   siteGroups: ResolvedGroup[];
@@ -70,13 +75,26 @@ interface PortalWorkspaceProps {
   template: HomepageTemplate;
   defaultTemplate: HomepageTemplate | null;
   immersiveMode: boolean;
+  workbenchFocusMode?: boolean;
+  rememberedFocusGroupId?: number | null;
   searchIncludeSite: boolean;
   shortcutsConfig?: NavigationShortcutsConfig;
   desktopNavSignal?: DesktopNavSignal | null;
+  selectedGroupId: number | null;
+  persistedDesktopId?: number | null;
+  restoredScrollState?: {
+    seq: number;
+    scrollY: number;
+    visibleSectionGroupId: number | null;
+  };
+  onSelectGroup: (groupId: number | null, options?: { preserveScroll?: boolean }) => void;
+  onActiveDesktopChange?: (desktopId: number) => void;
+  onPersistScrollPosition?: (scrollY: number, visibleSectionGroupId: number | null) => void;
   onChangeScope: (scope: ScopeType) => void;
   onChangeTemplate: (tpl: HomepageTemplate) => void;
   onSetDefaultTemplate: (tpl: HomepageTemplate) => Promise<void>;
   onToggleImmersive: () => void;
+  onToggleWorkbenchFocus?: (enabled: boolean) => void;
   onUserUpdated: (user: PublicUser) => void;
   onToggleSearchIncludeSite: (val: boolean) => void;
   onRefresh: () => Promise<void>;
@@ -91,6 +109,7 @@ interface PortalWorkspaceProps {
 export function PortalWorkspace({
   user,
   authReady = true,
+  navDataReady = true,
   locale,
   isDarkTheme,
   siteGroups,
@@ -101,13 +120,22 @@ export function PortalWorkspace({
   template,
   defaultTemplate,
   immersiveMode,
+  workbenchFocusMode = false,
+  rememberedFocusGroupId = null,
   searchIncludeSite,
   shortcutsConfig,
   desktopNavSignal,
+  selectedGroupId,
+  persistedDesktopId,
+  restoredScrollState,
+  onSelectGroup,
+  onActiveDesktopChange,
+  onPersistScrollPosition,
   onChangeScope,
   onChangeTemplate,
   onSetDefaultTemplate,
   onToggleImmersive,
+  onToggleWorkbenchFocus,
   onUserUpdated,
   onToggleSearchIncludeSite,
   onRefresh,
@@ -122,9 +150,10 @@ export function PortalWorkspace({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const swipeTouchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const prevSortModeRef = useRef<BookmarkSortMode>('quality');
+  const lastRestoredScrollSeqRef = useRef<number>(0);
+  const scrollReadyRef = useRef<boolean>(false);
 
   const [query, setQuery] = useState('');
-  const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [sortMode, setSortMode] = useState<BookmarkSortMode>('quality');
   const [qualityFilter, setQualityFilter] = useState<'all' | 'pinned' | 'high' | 'manual' | 'machine' | 'unrated'>('all');
   const [probingId, setProbingId] = useState<number | null>(null);
@@ -132,6 +161,10 @@ export function PortalWorkspace({
 
   // Directory Tree: default ALL collapsed; selecting a group opens ONLY its ancestor branch
   const [expandedTreeIds, setExpandedTreeIds] = useState<number[]>([]);
+
+  const setSelectedGroupId = (nextId: number | null) => {
+    onSelectGroup(nextId);
+  };
 
   // Multi-Desktop Target Picker Modal when clicking "添加到个人桌面"
   const [desktopPickerBookmark, setDesktopPickerBookmark] = useState<ResolvedBookmark | null>(null);
@@ -182,6 +215,20 @@ export function PortalWorkspace({
   const activeGroups = scope === 'site' ? siteGroups : mineGroups;
   const activeBookmarks = scope === 'site' ? siteBookmarks : mineBookmarks;
   const canEditCurrentScope = scope === 'site' ? Boolean(isAdmin) : Boolean(user);
+  const isFocusMode = Boolean(workbenchFocusMode && template !== 'desktop');
+
+  const effectiveGroupId = useMemo(
+    () =>
+      isFocusMode
+        ? resolveFocusedGroupId({
+            selectedGroupId,
+            rememberedFocusGroupId,
+            groups: activeGroups,
+            navDataReady,
+          })
+        : selectedGroupId,
+    [isFocusMode, selectedGroupId, rememberedFocusGroupId, activeGroups, navDataReady],
+  );
 
   const exitManualSortMode = () => {
     setDraggedId(null);
@@ -197,20 +244,39 @@ export function PortalWorkspace({
         exitManualSortMode();
         return;
       }
-      if (e.key === '/' && !e.altKey && !e.ctrlKey && !e.metaKey && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      if (
+        !isFocusMode &&
+        e.key === '/' &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        tag !== 'INPUT' &&
+        tag !== 'TEXTAREA' &&
+        tag !== 'SELECT'
+      ) {
         e.preventDefault();
         searchInputRef.current?.focus();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [sortMode, bmModalOpen, grpModalOpen, confirmTarget]);
+  }, [isFocusMode, sortMode, bmModalOpen, grpModalOpen, confirmTarget]);
 
-  // Reset selected group & collapse directory tree when switching scope
+  // Validate persisted selectedGroupId ONLY after nav data finishes loading
   useEffect(() => {
-    setSelectedGroupId(null);
-    setExpandedTreeIds([]);
-  }, [scope]);
+    const valid = resolveSelectedGroupAfterLoad(selectedGroupId, activeGroups, navDataReady);
+    if (valid !== selectedGroupId) {
+      onSelectGroup(valid, { preserveScroll: true });
+    }
+  }, [selectedGroupId, activeGroups, navDataReady, onSelectGroup]);
+
+  // In Focus Mode, always lock and persist a concrete focused group (never leaving it on "All Groups")
+  useEffect(() => {
+    if (!isFocusMode || !navDataReady) return;
+    if (effectiveGroupId !== null && selectedGroupId !== effectiveGroupId) {
+      onSelectGroup(effectiveGroupId, { preserveScroll: true });
+    }
+  }, [isFocusMode, navDataReady, effectiveGroupId, selectedGroupId, onSelectGroup]);
 
   // When selecting a group, auto-expand ONLY that group's ancestor branch in the directory tree
   useEffect(() => {
@@ -221,10 +287,108 @@ export function PortalWorkspace({
     }
   }, [selectedGroupId, activeGroups]);
 
+  // Ensure restored/active group node is visible in sidebar or horizontal tabs
+  useEffect(() => {
+    if (!navDataReady || template === 'desktop' || selectedGroupId === null) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const targetEl =
+        document.querySelector<HTMLElement>(`[data-testid="tree-node-${selectedGroupId}"]`) ??
+        document.querySelector<HTMLElement>(
+          `[data-testid="horizontal-child-group-${selectedGroupId}"], [data-testid="horizontal-root-group-${selectedGroupId}"]`,
+        );
+      targetEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [navDataReady, template, selectedGroupId, scope]);
+
+  // Restore scroll position (or last visible group section) once nav data finishes rendering
+  useEffect(() => {
+    if (!navDataReady || template === 'desktop' || !restoredScrollState) return;
+    if (lastRestoredScrollSeqRef.current === restoredScrollState.seq) return;
+    lastRestoredScrollSeqRef.current = restoredScrollState.seq;
+    scrollReadyRef.current = false;
+
+    let innerRaf = 0;
+    const outerRaf = window.requestAnimationFrame(() => {
+      innerRaf = window.requestAnimationFrame(() => {
+        if (restoredScrollState.scrollY > 0) {
+          window.scrollTo({
+            top: restoredScrollState.scrollY,
+            behavior: 'instant' as ScrollBehavior,
+          });
+        } else if (selectedGroupId === null && restoredScrollState.visibleSectionGroupId) {
+          const sectionEl = document.querySelector<HTMLElement>(
+            `[data-group-section-id="${restoredScrollState.visibleSectionGroupId}"]`,
+          );
+          sectionEl?.scrollIntoView({
+            block: 'start',
+            behavior: 'instant' as ScrollBehavior,
+          });
+        }
+        scrollReadyRef.current = true;
+      });
+    });
+
+    return () => {
+      window.cancelAnimationFrame(outerRaf);
+      if (innerRaf) window.cancelAnimationFrame(innerRaf);
+    };
+  }, [navDataReady, template, restoredScrollState, selectedGroupId]);
+
+  // Continuously persist workbench scroll position & topmost visible group section
+  useEffect(() => {
+    if (!navDataReady || template === 'desktop' || !onPersistScrollPosition) return;
+    let timerId: number | null = null;
+
+    const capturePosition = () => {
+      if (!scrollReadyRef.current) return;
+      const scrollY = Math.max(0, Math.round(window.scrollY));
+      let visibleSectionGroupId: number | null = effectiveGroupId;
+      if (!isFocusMode && effectiveGroupId === null) {
+        const sections = Array.from(
+          document.querySelectorAll<HTMLElement>('[data-group-section-id]'),
+        );
+        let bestId: number | null = null;
+        for (const sec of sections) {
+          const rect = sec.getBoundingClientRect();
+          const gid = Number(sec.getAttribute('data-group-section-id'));
+          if (!Number.isInteger(gid) || gid <= 0) continue;
+          if (rect.top <= 160) {
+            bestId = gid;
+          } else {
+            if (bestId === null) bestId = gid;
+            break;
+          }
+        }
+        visibleSectionGroupId = bestId;
+      }
+      onPersistScrollPosition(scrollY, visibleSectionGroupId);
+    };
+
+    const onScroll = () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        capturePosition();
+      }, 150);
+    };
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', capturePosition);
+    window.addEventListener('beforeunload', capturePosition);
+
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', capturePosition);
+      window.removeEventListener('beforeunload', capturePosition);
+    };
+  }, [navDataReady, template, isFocusMode, effectiveGroupId, onPersistScrollPosition]);
+
   // Build descendant set when a parent group is selected so clicking a parent shows its subgroup items too
   const selectedGroupTreeIds = useMemo(() => {
-    if (selectedGroupId === null) return null;
-    const set = new Set<number>([selectedGroupId]);
+    if (effectiveGroupId === null) return null;
+    const set = new Set<number>([effectiveGroupId]);
     let grew = true;
     while (grew) {
       grew = false;
@@ -236,10 +400,17 @@ export function PortalWorkspace({
       }
     }
     return set;
-  }, [selectedGroupId, activeGroups]);
+  }, [effectiveGroupId, activeGroups]);
 
-  // Filtered & sorted bookmarks (honoring search_include_site when searching in 'mine' scope!)
+  // Filtered & sorted bookmarks (in Focus Mode, strictly show the focused group's cards unaffected by normal-mode search/filters)
   const visibleBookmarks = useMemo(() => {
+    if (isFocusMode) {
+      const list = activeBookmarks.filter((b) =>
+        selectedGroupTreeIds ? b.group_ids.some((gid) => selectedGroupTreeIds.has(gid)) : true,
+      );
+      return [...list].sort((a, b) => compareBookmarks(a, b, sortMode));
+    }
+
     const q = query.trim().toLowerCase();
     const matchesQuery = (b: ResolvedBookmark) =>
       !q ||
@@ -287,11 +458,21 @@ export function PortalWorkspace({
     }
 
     return [...list].sort((a, b) => compareBookmarks(a, b, sortMode));
-  }, [activeBookmarks, siteBookmarks, query, scope, searchIncludeSite, selectedGroupTreeIds, qualityFilter, sortMode]);
+  }, [
+    isFocusMode,
+    activeBookmarks,
+    siteBookmarks,
+    query,
+    scope,
+    searchIncludeSite,
+    selectedGroupTreeIds,
+    qualityFilter,
+    sortMode,
+  ]);
 
   const pinnedBookmarks = useMemo(
-    () => (query.trim() || qualityFilter !== 'all' ? [] : visibleBookmarks.filter((b) => b.is_pinned)),
-    [visibleBookmarks, query, qualityFilter],
+    () => (isFocusMode || query.trim() || qualityFilter !== 'all' ? [] : visibleBookmarks.filter((b) => b.is_pinned)),
+    [isFocusMode, visibleBookmarks, query, qualityFilter],
   );
 
   // Organize groups into hierarchical flat list with indentation depth & children indicator
@@ -931,6 +1112,9 @@ export function PortalWorkspace({
 
   const renderGroupBookmarks = (groupBookmarks: ResolvedBookmark[]) => {
     if (groupBookmarks.length === 0) {
+      if (!navDataReady) {
+        return <div className="min-h-[140px]" aria-busy="true" />;
+      }
       return (
         <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 px-6 py-10 text-center">
           <p className="text-sm text-slate-500 dark:text-slate-400">{t(locale, 'emptyBookmarks')}</p>
@@ -1027,7 +1211,7 @@ export function PortalWorkspace({
 
   // Sections grouped by category when viewing "All Groups"
   const groupedSections = useMemo(() => {
-    if (selectedGroupId !== null || query.trim() || qualityFilter !== 'all' || sortMode !== 'quality') {
+    if (isFocusMode || selectedGroupId !== null || query.trim() || qualityFilter !== 'all' || sortMode !== 'quality') {
       return null;
     }
     const sections: Array<{ group: ResolvedGroup; items: ResolvedBookmark[] }> = [];
@@ -1063,7 +1247,7 @@ export function PortalWorkspace({
       });
     }
     return sections;
-  }, [orderedGroupTree, visibleBookmarks, selectedGroupId, query, qualityFilter, sortMode, scope, user, locale]);
+  }, [isFocusMode, orderedGroupTree, visibleBookmarks, selectedGroupId, query, qualityFilter, sortMode, scope, user, locale]);
 
   // Personal Multi-Desktop View: renders full-bleed edge-to-edge with animated bottom dot switcher
   if (template === 'desktop') {
@@ -1079,6 +1263,8 @@ export function PortalWorkspace({
         immersiveMode={immersiveMode}
         shortcutsConfig={shortcutsConfig}
         desktopNavSignal={desktopNavSignal}
+        persistedDesktopId={persistedDesktopId}
+        onActiveDesktopChange={onActiveDesktopChange}
         onToggleImmersive={onToggleImmersive}
         onChangeTemplate={onChangeTemplate}
         onUserUpdated={onUserUpdated}
@@ -1100,13 +1286,14 @@ export function PortalWorkspace({
   ];
 
   // Clear layout differentiation: Directory & Compact use a left group tree sidebar; Command & Bento use full-width horizontal group tabs!
-  const showSidebarTree = (template === 'directory' || template === 'compact') && orderedGroupTree.length > 0;
-  const showHorizontalGroupTabs = (template === 'command' || template === 'bento') && orderedGroupTree.length > 0;
+  const showSidebarTree = !isFocusMode && (template === 'directory' || template === 'compact') && orderedGroupTree.length > 0;
+  const showHorizontalGroupTabs = !isFocusMode && (template === 'command' || template === 'bento') && orderedGroupTree.length > 0;
   const isCurrentDefault = Boolean(user && defaultTemplate === template);
 
   return (
     <div
       data-testid="workbench-root"
+      data-focus-mode={isFocusMode ? 'true' : 'false'}
       onTouchStart={(e) => {
         if (!shortcutsConfig?.gestures.enabled || !shortcutsConfig.gestures.swipeCrossToWorkbench) return;
         const touch = e.touches[0];
@@ -1131,10 +1318,26 @@ export function PortalWorkspace({
           onChangeTemplate('desktop');
         }
       }}
-      className="w-full px-4 sm:px-6 lg:px-8 xl:px-10 py-5 space-y-5"
+      className={`w-full px-4 sm:px-6 lg:px-8 xl:px-10 ${isFocusMode ? 'py-6 space-y-6' : 'py-5 space-y-5'}`}
     >
-      {/* Streamlined 2-Row Workspace Control Header */}
-      <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 space-y-3">
+      {isFocusMode ? (
+        <WorkbenchFocusHeader
+          user={user}
+          locale={locale}
+          scope={scope}
+          groups={activeGroups}
+          bookmarks={activeBookmarks}
+          focusedGroupId={effectiveGroupId}
+          sortMode={sortMode}
+          groupSubtreeCountMap={groupSubtreeCountMap}
+          groupHasChildrenSet={groupHasChildrenSet}
+          onSelectGroup={(groupId) => onSelectGroup(groupId)}
+          onChangeScope={onChangeScope}
+          onExitFocusMode={() => onToggleWorkbenchFocus?.(false)}
+        />
+      ) : (
+        /* Streamlined 2-Row Workspace Control Header */
+        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 space-y-3">
         {/* Row 1: Scope + 5-Style Switcher + Default Toggle + Primary Actions */}
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="flex items-center flex-wrap gap-3">
@@ -1212,6 +1415,19 @@ export function PortalWorkspace({
                 </button>
               ))}
             </div>
+
+            {onToggleWorkbenchFocus && (
+              <button
+                type="button"
+                data-testid="workbench-focus-enter-btn"
+                onClick={() => onToggleWorkbenchFocus(true)}
+                title="隐藏顶栏与导航，仅专注查看一个分组"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>专注模式</span>
+              </button>
+            )}
 
             {user && (
               <button
@@ -1355,6 +1571,7 @@ export function PortalWorkspace({
           </div>
         </div>
       </section>
+      )}
 
       {/* Cascading Root-First Horizontal Category Navigation (Command & Bento) */}
       {showHorizontalGroupTabs && (
@@ -1694,11 +1911,15 @@ export function PortalWorkspace({
             </section>
           )}
 
-          {/* Direct Card View by Group (restored clean card layout without accordion/index-card wrapper) */}
-          {groupedSections ? (
+          {/* Direct Card View by Group (or pure focused cards in Focus Mode) */}
+          {isFocusMode ? (
+            <section data-testid="focus-mode-cards-section" className="space-y-4">
+              {renderGroupBookmarks(visibleBookmarks)}
+            </section>
+          ) : groupedSections ? (
             <div data-testid="grouped-cards-view" className="space-y-8">
               {groupedSections.map(({ group, items }) => (
-                <section key={`sec-${group.id}`} className="space-y-3.5">
+                <section key={`sec-${group.id}`} data-group-section-id={group.id} className="space-y-3.5">
                   <div className="flex items-center justify-between gap-3 pb-2 border-b border-slate-200/80 dark:border-slate-800">
                     <div className="flex items-center gap-2 min-w-0">
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">

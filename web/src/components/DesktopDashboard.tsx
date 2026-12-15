@@ -45,6 +45,7 @@ import {
   resolveIsLightBackdrop,
 } from '../lib/dashboardThemes';
 import { getPresetWallpaperImage } from '../lib/wallpaperAssets';
+import { resolveActiveDesktopId } from '../lib/viewPosition';
 import {
   detectHorizontalSwipe,
   type NavigationShortcutsConfig,
@@ -83,6 +84,8 @@ interface DesktopDashboardProps {
   immersiveMode: boolean;
   shortcutsConfig?: NavigationShortcutsConfig;
   desktopNavSignal?: DesktopNavSignal | null;
+  persistedDesktopId?: number | null;
+  onActiveDesktopChange?: (desktopId: number) => void;
   onToggleImmersive: () => void;
   onChangeTemplate: (tpl: HomepageTemplate) => void;
   onUserUpdated: (user: PublicUser) => void;
@@ -174,6 +177,8 @@ export function DesktopDashboard({
   immersiveMode,
   shortcutsConfig,
   desktopNavSignal,
+  persistedDesktopId,
+  onActiveDesktopChange,
   onToggleImmersive,
   onChangeTemplate,
   onUserUpdated,
@@ -187,6 +192,9 @@ export function DesktopDashboard({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const swipeTouchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const wheelSwipeLockRef = useRef<number>(0);
+  const persistedDesktopIdRef = useRef<number | null>(persistedDesktopId ?? null);
+  persistedDesktopIdRef.current = persistedDesktopId ?? null;
+  const prevLoadedUserIdRef = useRef<number | null | undefined>(undefined);
 
   const [desktops, setDesktops] = useState<DashboardDesktop[]>([]);
   const [activeDesktopId, setActiveDesktopId] = useState<number>(0);
@@ -274,21 +282,35 @@ export function DesktopDashboard({
           : '',
       );
       setReadOnly(Boolean(res.read_only));
-      setActiveDesktopId((prev) => {
-        if (safeDesktops.some((d) => d.id === prev)) return prev;
-        return res.active_desktop_id ?? safeDesktops[0]?.id ?? 0;
-      });
+      const userChanged = prevLoadedUserIdRef.current !== (user?.id ?? null);
+      prevLoadedUserIdRef.current = user?.id ?? null;
+      setActiveDesktopId((prev) =>
+        resolveActiveDesktopId({
+          currentId: userChanged ? 0 : prev,
+          persistedId: persistedDesktopIdRef.current,
+          serverDefaultId: res.active_desktop_id ?? null,
+          desktops: safeDesktops,
+        }),
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载个人桌面失败');
     } finally {
       setLoading(false);
     }
-  }, [toast, onSyncShortcutsFromServer]);
+  }, [toast, onSyncShortcutsFromServer, user?.id]);
 
   useEffect(() => {
     if (!authReady) return;
     void loadDashboard();
   }, [loadDashboard, user?.id, authReady]);
+
+  // Persist active desktop selection so refreshing lands directly on the last desktop
+  useEffect(() => {
+    if (!authReady || activeDesktopId <= 0) return;
+    if (desktops.some((d) => d.id === activeDesktopId)) {
+      onActiveDesktopChange?.(activeDesktopId);
+    }
+  }, [authReady, activeDesktopId, desktops, onActiveDesktopChange]);
 
   // Respond to global shortcut desktop navigation signals from App.tsx
   useEffect(() => {

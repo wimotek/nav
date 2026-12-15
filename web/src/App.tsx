@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, Globe, Keyboard, LogIn, LogOut, Moon, Sun } from 'lucide-react';
 import { AdminConsoleView } from './components/AdminConsoleView';
 import { AuthModal } from './components/AuthModal';
@@ -11,6 +11,14 @@ import { ShortcutGestureModal } from './components/ShortcutGestureModal';
 import { ToastProvider, useToast } from './components/ToastProvider';
 import { t } from './i18n/translations';
 import { apiRequest, setAuthToken } from './lib/api';
+import {
+  getInitialHydratedViewPosition,
+  loadViewPositionMap,
+  normalizeTemplateSafe,
+  patchPersistedViewPosition,
+  resolveBootstrappedViewPosition,
+  type PersistedViewPosition,
+} from './lib/viewPosition';
 import {
   DEFAULT_NAVIGATION_SHORTCUTS,
   getNextCycledViewTarget,
@@ -42,13 +50,6 @@ function loadCachedShortcuts(): NavigationShortcutsConfig {
   }
 }
 
-function normalizeTemplate(raw?: string | null): HomepageTemplate {
-  if (raw === 'command' || raw === 'bento' || raw === 'directory' || raw === 'compact' || raw === 'desktop') {
-    return raw;
-  }
-  return 'desktop';
-}
-
 function parseInitialRoute(): { page: AppPage; profileUser: string; queryDomain: string | null } {
   const params = new URLSearchParams(window.location.search);
   const queryDomain = params.get('domain')?.trim() || null;
@@ -69,12 +70,14 @@ function parseInitialRoute(): { page: AppPage; profileUser: string; queryDomain:
 function NavAppShell() {
   const toast = useToast();
   const initialRoute = parseInitialRoute();
+  const initialViewPos = useMemo(() => getInitialHydratedViewPosition(loadViewPositionMap()), []);
 
   const [page, setPage] = useState<AppPage>(initialRoute.page);
   const [profileUsername, setProfileUsername] = useState<string>(initialRoute.profileUser);
   const [activeCustomDomain, setActiveCustomDomain] = useState<string | null>(initialRoute.queryDomain);
   const [user, setUser] = useState<PublicUser | null>(null);
   const [authBootstrapped, setAuthBootstrapped] = useState(false);
+  const [navDataReady, setNavDataReady] = useState(false);
   const [site, setSite] = useState<SiteInfo | null>(null);
 
   const [siteGroups, setSiteGroups] = useState<ResolvedGroup[]>([]);
@@ -82,15 +85,42 @@ function NavAppShell() {
   const [mineGroups, setMineGroups] = useState<ResolvedGroup[]>([]);
   const [mineBookmarks, setMineBookmarks] = useState<ResolvedBookmark[]>([]);
 
-  const [scope, setScope] = useState<ScopeType>('site');
-  const [template, setTemplate] = useState<HomepageTemplate>('desktop');
-  const [immersiveMode, setImmersiveMode] = useState(true);
+  const [scope, setScope] = useState<ScopeType>(initialViewPos?.scope ?? 'site');
+  const [template, setTemplate] = useState<HomepageTemplate>(initialViewPos?.template ?? 'desktop');
+  const [immersiveMode, setImmersiveMode] = useState<boolean>(
+    initialViewPos ? (initialViewPos.template === 'desktop' ? initialViewPos.immersiveMode : false) : true,
+  );
+  const [workbenchFocusMode, setWorkbenchFocusMode] = useState<boolean>(
+    initialViewPos?.workbenchFocusMode ?? false,
+  );
+  const [selectedGroupByScope, setSelectedGroupByScope] = useState<{
+    site: number | null;
+    mine: number | null;
+  }>(initialViewPos?.selectedGroupByScope ?? { site: null, mine: null });
+  const [focusedGroupByScope, setFocusedGroupByScope] = useState<{
+    site: number | null;
+    mine: number | null;
+  }>(initialViewPos?.focusedGroupByScope ?? { site: null, mine: null });
+  const [persistedDesktopId, setPersistedDesktopId] = useState<number | null>(
+    initialViewPos?.activeDesktopId ?? null,
+  );
+  const [restoredScrollState, setRestoredScrollState] = useState<{
+    seq: number;
+    scrollY: number;
+    visibleSectionGroupId: number | null;
+  }>({
+    seq: 1,
+    scrollY: initialViewPos?.scrollY ?? 0,
+    visibleSectionGroupId: initialViewPos?.visibleSectionGroupId ?? null,
+  });
   const [searchIncludeSite, setSearchIncludeSite] = useState(true);
 
   const [shortcutsConfig, setShortcutsConfig] = useState<NavigationShortcutsConfig>(loadCachedShortcuts);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [savingShortcuts, setSavingShortcuts] = useState(false);
   const [desktopNavSignal, setDesktopNavSignal] = useState<DesktopNavSignal | null>(null);
+  const userIdRef = useRef<number | null>(null);
+  userIdRef.current = user?.id ?? null;
 
   const [dark, setDark] = useState<boolean>(() => {
     try {
@@ -176,6 +206,82 @@ function NavAppShell() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const applyResolvedViewPosition = useCallback((pos: PersistedViewPosition) => {
+    setScope(pos.scope);
+    setTemplate(pos.template);
+    setImmersiveMode(pos.template === 'desktop' ? pos.immersiveMode : false);
+    setWorkbenchFocusMode(Boolean(pos.workbenchFocusMode));
+    setSelectedGroupByScope(pos.selectedGroupByScope);
+    setFocusedGroupByScope(pos.focusedGroupByScope);
+    setPersistedDesktopId(pos.activeDesktopId);
+    setRestoredScrollState((prev) => ({
+      seq: prev.seq + 1,
+      scrollY: pos.scrollY,
+      visibleSectionGroupId: pos.visibleSectionGroupId,
+    }));
+  }, []);
+
+  useEffect(() => {
+    if (!authBootstrapped) return;
+    patchPersistedViewPosition(user?.id ?? null, {
+      template,
+      scope,
+      immersiveMode,
+      workbenchFocusMode,
+      selectedGroupByScope,
+      focusedGroupByScope,
+      activeDesktopId: persistedDesktopId,
+    });
+  }, [
+    authBootstrapped,
+    user?.id,
+    template,
+    scope,
+    immersiveMode,
+    workbenchFocusMode,
+    selectedGroupByScope,
+    focusedGroupByScope,
+    persistedDesktopId,
+  ]);
+
+  const handleSelectGroup = useCallback(
+    (groupId: number | null, options?: { preserveScroll?: boolean }) => {
+      setSelectedGroupByScope((prev) => {
+        if (prev[scope] === groupId) return prev;
+        return { ...prev, [scope]: groupId };
+      });
+      if (groupId !== null) {
+        setFocusedGroupByScope((prev) => {
+          if (prev[scope] === groupId) return prev;
+          return { ...prev, [scope]: groupId };
+        });
+      }
+      if (!options?.preserveScroll) {
+        patchPersistedViewPosition(userIdRef.current, {
+          scrollY: 0,
+          visibleSectionGroupId: groupId,
+        });
+      }
+    },
+    [scope],
+  );
+
+  const handleActiveDesktopChange = useCallback((desktopId: number) => {
+    if (!Number.isInteger(desktopId) || desktopId <= 0) return;
+    setPersistedDesktopId((prev) => (prev === desktopId ? prev : desktopId));
+  }, []);
+
+  const handlePersistScrollPosition = useCallback(
+    (scrollY: number, visibleSectionGroupId: number | null) => {
+      if (!authBootstrapped) return;
+      patchPersistedViewPosition(userIdRef.current, {
+        scrollY,
+        visibleSectionGroupId,
+      });
+    },
+    [authBootstrapped],
+  );
+
   const refreshNavData = useCallback(async () => {
     const navRes = await apiRequest<{
       site: { groups: ResolvedGroup[]; bookmarks: ResolvedBookmark[] };
@@ -185,6 +291,7 @@ function NavAppShell() {
     setSiteBookmarks(navRes.site.bookmarks);
     setMineGroups(navRes.mine.groups);
     setMineBookmarks(navRes.mine.bookmarks);
+    setNavDataReady(true);
   }, []);
 
   const bootstrap = useCallback(async () => {
@@ -196,10 +303,14 @@ function NavAppShell() {
         setPage('setup');
       }
       if (meRes.user) {
-        setScope(meRes.user.default_scope);
-        setTemplate(normalizeTemplate(meRes.user.homepage_template));
         setSearchIncludeSite(meRes.user.search_include_site);
       }
+
+      const resolvedPos = resolveBootstrappedViewPosition({
+        stored: loadViewPositionMap(),
+        user: meRes.user,
+      });
+      applyResolvedViewPosition(resolvedPos);
 
       const parsed = parseInitialRoute();
       if (!parsed.queryDomain && parsed.page === 'portal' && meRes.site.initialized) {
@@ -220,7 +331,7 @@ function NavAppShell() {
     } finally {
       setAuthBootstrapped(true);
     }
-  }, [refreshNavData, toast]);
+  }, [applyResolvedViewPosition, refreshNavData, toast]);
 
   useEffect(() => {
     void bootstrap();
@@ -229,13 +340,14 @@ function NavAppShell() {
   const handleAuthenticated = async (authedUser: PublicUser) => {
     setUser(authedUser);
     setAuthBootstrapped(true);
-    setScope(authedUser.default_scope);
-    const nextTpl = normalizeTemplate(authedUser.homepage_template);
-    setTemplate(nextTpl);
-    if (nextTpl === 'desktop') {
-      setImmersiveMode(true);
-    }
     setSearchIncludeSite(authedUser.search_include_site);
+
+    const resolvedPos = resolveBootstrappedViewPosition({
+      stored: loadViewPositionMap(),
+      user: authedUser,
+    });
+    applyResolvedViewPosition(resolvedPos);
+
     try {
       await refreshNavData();
     } catch {
@@ -256,8 +368,11 @@ function NavAppShell() {
     }
     setAuthToken(null);
     setUser(null);
-    setScope('site');
-    setImmersiveMode(true);
+    const resolvedGuestPos = resolveBootstrappedViewPosition({
+      stored: loadViewPositionMap(),
+      user: null,
+    });
+    applyResolvedViewPosition(resolvedGuestPos);
     if (page === 'admin') navigateTo('portal');
     await refreshNavData();
     toast.info('已安全退出登录');
@@ -492,7 +607,9 @@ function NavAppShell() {
   };
 
   const isDesktopPortal = page === 'portal' && template === 'desktop';
-  const hideChrome = isDesktopPortal && immersiveMode;
+  const isWorkbenchFocusPortal = page === 'portal' && template !== 'desktop' && workbenchFocusMode;
+  const hideChrome = (isDesktopPortal && immersiveMode) || isWorkbenchFocusPortal;
+  const hideFooter = isDesktopPortal || isWorkbenchFocusPortal;
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -684,6 +801,7 @@ function NavAppShell() {
           <PortalWorkspace
             user={user}
             authReady={authBootstrapped}
+            navDataReady={navDataReady}
             locale={locale}
             isDarkTheme={dark}
             siteGroups={siteGroups}
@@ -692,11 +810,20 @@ function NavAppShell() {
             mineBookmarks={mineBookmarks}
             scope={scope}
             template={template}
-            defaultTemplate={user ? normalizeTemplate(user.homepage_template) : null}
+            defaultTemplate={user ? normalizeTemplateSafe(user.homepage_template) : null}
             immersiveMode={immersiveMode}
+            workbenchFocusMode={workbenchFocusMode}
             searchIncludeSite={searchIncludeSite}
             shortcutsConfig={shortcutsConfig}
             desktopNavSignal={desktopNavSignal}
+            selectedGroupId={selectedGroupByScope[scope]}
+            rememberedFocusGroupId={focusedGroupByScope[scope]}
+            persistedDesktopId={persistedDesktopId}
+            restoredScrollState={restoredScrollState}
+            onSelectGroup={handleSelectGroup}
+            onToggleWorkbenchFocus={setWorkbenchFocusMode}
+            onActiveDesktopChange={handleActiveDesktopChange}
+            onPersistScrollPosition={handlePersistScrollPosition}
             onChangeScope={setScope}
             onChangeTemplate={handleChangeTemplate}
             onSetDefaultTemplate={handleSetDefaultTemplate}
@@ -748,9 +875,15 @@ function NavAppShell() {
             site={site}
             locale={locale}
             onUserUpdated={(nextUser) => {
+              const prevDefaultScope = user?.default_scope;
+              const prevDefaultTpl = user?.homepage_template;
               safeUpdateUser(nextUser);
-              setScope(nextUser.default_scope);
-              setTemplate(normalizeTemplate(nextUser.homepage_template));
+              if (nextUser.default_scope !== prevDefaultScope) {
+                setScope(nextUser.default_scope);
+              }
+              if (nextUser.homepage_template !== prevDefaultTpl) {
+                setTemplate(normalizeTemplateSafe(nextUser.homepage_template));
+              }
               setSearchIncludeSite(nextUser.search_include_site);
             }}
             onSiteUpdated={(updated) => {
@@ -775,8 +908,8 @@ function NavAppShell() {
         )}
       </div>
 
-      {/* Neutral Adaptive Footer (hidden in full-bleed Personal Desktop) */}
-      {!isDesktopPortal && (
+      {/* Neutral Adaptive Footer (hidden in full-bleed Personal Desktop & Workbench Focus Mode) */}
+      {!hideFooter && (
         <footer className="border-t border-slate-200/80 dark:border-slate-800/80 mt-10">
           <div className="w-full px-4 sm:px-6 lg:px-8 xl:px-10 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>{site?.site_name || 'nav'} · 导航工作台</span>

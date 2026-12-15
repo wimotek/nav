@@ -130,6 +130,35 @@ export function computeHorizontalGroupNav<T extends TreeGroupNode>(
   return { rootGroups, activeAncestorIds, childTiers };
 }
 
+/**
+ * Resolves the single active group ID to display in Workbench Focus Mode.
+ * Priority:
+ * 1. Explicit selectedGroupId if valid in groups (or while navDataReady is false)
+ * 2. Last remembered focusedGroupId for this scope if valid in groups
+ * 3. First top-level root group (or first group overall) so Focus Mode always focuses one concrete group
+ */
+export function resolveFocusedGroupId<T extends TreeGroupNode>(params: {
+  selectedGroupId: number | null;
+  rememberedFocusGroupId: number | null;
+  groups: ReadonlyArray<T>;
+  navDataReady: boolean;
+}): number | null {
+  const { selectedGroupId, rememberedFocusGroupId, groups, navDataReady } = params;
+  if (!navDataReady) {
+    return selectedGroupId ?? rememberedFocusGroupId ?? null;
+  }
+  if (groups.length === 0) return null;
+  const validIds = new Set(groups.map((g) => g.id));
+  if (selectedGroupId !== null && validIds.has(selectedGroupId)) {
+    return selectedGroupId;
+  }
+  if (rememberedFocusGroupId !== null && validIds.has(rememberedFocusGroupId)) {
+    return rememberedFocusGroupId;
+  }
+  const firstRoot = groups.find((g) => g.parent_id === null || !validIds.has(g.parent_id));
+  return firstRoot ? firstRoot.id : groups[0].id;
+}
+
 // ============================================================
 // View Cycling Logic (Alt+W)
 // ============================================================
