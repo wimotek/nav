@@ -248,6 +248,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/admin/webhooks/{id}", s.handleAdminDeleteWebhook)
 
 	mux.HandleFunc("POST /api/mcp", s.handleMCP)
+	mux.HandleFunc("GET /api/mcp", s.handleMCPMethodNotAllowed)
+	mux.HandleFunc("DELETE /api/mcp", s.handleMCPDelete)
 
 	// Strict JSON 404 fallback for any unknown /api/* route (never serve index.html to /api/)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
