@@ -62,7 +62,8 @@ function NavAppShell() {
 
   const [scope, setScope] = useState<ScopeType>('site');
   const [template, setTemplate] = useState<HomepageTemplate>('desktop');
-  const [immersiveMode, setImmersiveMode] = useState(false);
+  // Personal Desktop hides the top bar by default; users can expand it via "显示顶栏"
+  const [immersiveMode, setImmersiveMode] = useState(true);
   const [searchIncludeSite, setSearchIncludeSite] = useState(true);
 
   // Default to dark theme unless user explicitly chose light
@@ -108,6 +109,9 @@ function NavAppShell() {
     setPage(nextPage);
     setProfileUsername(username);
     setActiveCustomDomain(null);
+    if (nextPage === 'portal') {
+      setImmersiveMode(true);
+    }
     const nextPath =
       nextPage === 'portal'
         ? '/'
@@ -194,9 +198,17 @@ function NavAppShell() {
   const handleAuthenticated = async (authedUser: PublicUser) => {
     setUser(authedUser);
     setScope(authedUser.default_scope);
-    setTemplate(normalizeTemplate(authedUser.homepage_template));
+    const nextTpl = normalizeTemplate(authedUser.homepage_template);
+    setTemplate(nextTpl);
+    if (nextTpl === 'desktop') {
+      setImmersiveMode(true);
+    }
     setSearchIncludeSite(authedUser.search_include_site);
-    await refreshNavData();
+    try {
+      await refreshNavData();
+    } catch {
+      // Non-fatal: keep login completion responsive
+    }
     // Stay on custom domain page if viewing one (it will auto-upgrade to full personal collection for the owner!)
     if (page === 'setup') {
       navigateTo('portal');
@@ -214,6 +226,7 @@ function NavAppShell() {
     setAuthToken(null);
     setUser(null);
     setScope('site');
+    setImmersiveMode(true);
     if (page === 'admin') navigateTo('portal');
     await refreshNavData();
     toast.info('已安全退出登录');
@@ -250,8 +263,8 @@ function NavAppShell() {
 
   const handleChangeTemplate = (nextTpl: HomepageTemplate) => {
     setTemplate(nextTpl);
-    if (nextTpl !== 'desktop') {
-      setImmersiveMode(false);
+    if (nextTpl === 'desktop') {
+      setImmersiveMode(true);
     }
   };
 
@@ -524,6 +537,7 @@ function NavAppShell() {
               setActiveCustomDomain(null);
               setTemplate('desktop');
               setScope('mine');
+              setImmersiveMode(true);
               navigateTo('portal');
             }}
             onRefreshGlobal={refreshNavData}
@@ -543,12 +557,28 @@ function NavAppShell() {
         {page === 'admin' && user && (
           <AdminConsoleView
             user={user}
+            site={site}
             locale={locale}
             onUserUpdated={(nextUser) => {
               setUser(nextUser);
               setScope(nextUser.default_scope);
               setTemplate(normalizeTemplate(nextUser.homepage_template));
               setSearchIncludeSite(nextUser.search_include_site);
+            }}
+            onSiteUpdated={(updated) => {
+              setSite((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      site_name: updated.site_name,
+                      site_tagline: updated.site_tagline,
+                      registration_enabled: updated.registration_enabled,
+                      remember_login_days: updated.remember_login_days,
+                      turnstile_enabled: updated.turnstile_enabled,
+                      turnstile_site_key: updated.turnstile_site_key,
+                    }
+                  : prev,
+              );
             }}
             onThemeChange={handleApplyThemePref}
             onVisitCustomDomain={visitCustomDomain}

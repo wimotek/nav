@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-var usernameRe = regexp.MustCompile(`^[a-z0-9_-]{3,24}$`)
+var (
+	usernameRe      = regexp.MustCompile(`^[a-z0-9_-]{3,24}$`)
+	sessionPrefixRe = regexp.MustCompile(`^[a-fA-F0-9]{8,16}$`)
+)
 
 // ============================================================
 // 1. FIRST-RUN SETUP WIZARD
@@ -206,7 +209,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	s.writeAudit(&ownerID, username, "setup.completed", "system", "wizard",
 		fmt.Sprintf("完成首次安装向导并锁定初始化状态 (DB: %s, Cache: %s)", dbDriver, cacheDriver), clientIP(r))
 
-	token, err := s.createSession(ownerID, true, r)
+	token, rememberDays, err := s.createSession(ownerID, true, r)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Failed to create session")
 		return
@@ -217,7 +220,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, s.sessionCookie(r, token, true))
+	http.SetCookie(w, s.sessionCookie(r, token, true, rememberDays))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
 		"token": token,
@@ -262,18 +265,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if req.RememberDevice != nil {
 		remember = *req.RememberDevice
 	}
-	token, err := s.createSession(u.ID, remember, r)
+	token, rememberDays, err := s.createSession(u.ID, remember, r)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Failed to create session")
 		return
 	}
-	s.writeAudit(&u.ID, u.Username, "auth.login", "user", fmt.Sprintf("%d", u.ID), "账号密码登录成功", clientIP(r))
+	detail := "账号密码登录成功（仅本次会话）"
+	if remember {
+		detail = fmt.Sprintf("账号密码登录成功（已记住此设备，%s）", formatRememberLoginLabel(rememberDays))
+	}
+	s.writeAudit(&u.ID, u.Username, "auth.login", "user", fmt.Sprintf("%d", u.ID), detail, clientIP(r))
 
-	http.SetCookie(w, s.sessionCookie(r, token, remember))
+	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":           token,
-		"remember_device": remember,
-		"user":            s.toPublicUser(u),
+		"token":               token,
+		"remember_device":     remember,
+		"remember_login_days": rememberDays,
+		"user":                s.toPublicUser(u),
 	})
 }
 
@@ -360,15 +368,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if req.RememberDevice != nil {
 		remember = *req.RememberDevice
 	}
-	token, _ := s.createSession(newID, remember, r)
+	token, rememberDays, _ := s.createSession(newID, remember, r)
 	u, _ := s.getUserByID(newID)
 	s.writeAudit(&newID, cleanUser, "auth.register", "user", fmt.Sprintf("%d", newID), "新用户自助注册 (role=user, tier=free)", clientIP(r))
 
-	http.SetCookie(w, s.sessionCookie(r, token, remember))
+	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"token":           token,
-		"remember_device": remember,
-		"user":            s.toPublicUser(u),
+		"token":               token,
+		"remember_device":     remember,
+		"remember_login_days": rememberDays,
+		"user":                s.toPublicUser(u),
 	})
 }
 
@@ -389,7 +398,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if ctx.User != nil {
 		s.writeAudit(&ctx.User.ID, ctx.User.Username, "auth.logout", "session", fmt.Sprintf("%d", ctx.User.ID), "用户退出登录", clientIP(r))
 	}
-	http.SetCookie(w, s.sessionCookie(r, "", false))
+	http.SetCookie(w, s.sessionCookie(r, "", false, 0))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -406,9 +415,9 @@ func (s *Server) getRedirectURI(r *http.Request) string {
 }
 
 func (s *Server) handleWimotekURL(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.WimotekClientID == "" {
+	if s.cfg.WimotekClientID == "" || s.cfg.WimotekClientSecret == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error":        "WIMOTEK_CLIENT_ID is not configured in environment secrets",
+			"error":        "Wimotek OAuth 尚未配置服务端凭据",
 			"redirect_uri": s.getRedirectURI(r),
 			"issuer":       s.cfg.WimotekIssuer,
 		})
@@ -566,8 +575,8 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 		renderOAuthHTML(w, http.StatusForbidden, false, "Account disabled")
 		return
 	}
-	token, _ := s.createSession(u.ID, true, r)
-	http.SetCookie(w, s.sessionCookie(r, token, true))
+	token, rememberDays, _ := s.createSession(u.ID, true, r)
+	http.SetCookie(w, s.sessionCookie(r, token, true, rememberDays))
 	renderOAuthHTML(w, http.StatusOK, true, "")
 }
 
@@ -590,6 +599,12 @@ func renderOAuthHTML(w http.ResponseWriter, status int, ok bool, errMsg string) 
 func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	ctx := s.authenticate(r)
 	st := s.getSiteSettings()
+	// Refresh permanent session cookies so browser Max-Age caps never expire them
+	if ctx.User != nil && ctx.Method == "session" && ctx.SessionRememberDevice && ctx.SessionExpiresAt == 0 {
+		if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+			http.SetCookie(w, s.sessionCookie(r, strings.TrimSpace(c.Value), true, 0))
+		}
+	}
 	var userPayload any
 	if ctx.User != nil {
 		userPayload = s.toPublicUser(ctx.User)
@@ -600,10 +615,11 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 			"site_name":            st.SiteName,
 			"site_tagline":         st.SiteTagline,
 			"registration_enabled": st.RegistrationEnabled,
+			"remember_login_days":  st.RememberLoginDays,
 			"turnstile_enabled":    st.TurnstileEnabled,
 			"turnstile_site_key":   st.TurnstileSiteKey,
 			"initialized":          st.Initialized,
-			"wimotek_configured":   s.cfg.WimotekClientID != "",
+			"wimotek_configured":   s.cfg.WimotekClientID != "" && s.cfg.WimotekClientSecret != "",
 			"wimotek_redirect_uri": s.getRedirectURI(r),
 		},
 	})
@@ -700,13 +716,14 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowMs := time.Now().UnixMilli()
+	// Never purge permanent sessions (expires_at = 0)
 	_ = s.store.WithWriteLock(func() error {
-		_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?`, ctx.User.ID, nowMs)
+		_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE user_id = ? AND expires_at > 0 AND expires_at <= ?`, ctx.User.ID, nowMs)
 		return e
 	})
 
 	rows, err := s.store.SQL.Query(
-		`SELECT token_hash, remember_device, device_name, ip, last_seen_at, created_at, expires_at
+		`SELECT token_hash, remember_device, device_name, device_note, ip, last_seen_at, created_at, expires_at
 		 FROM sessions WHERE user_id = ? ORDER BY COALESCE(last_seen_at, created_at) DESC`,
 		ctx.User.ID,
 	)
@@ -717,22 +734,24 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	type sessionOut struct {
-		ID             string `json:"id"`
-		DeviceName     string `json:"device_name"`
-		IP             string `json:"ip"`
-		RememberDevice bool   `json:"remember_device"`
-		IsCurrent      bool   `json:"is_current"`
-		CreatedAt      string `json:"created_at"`
-		LastSeenAt     string `json:"last_seen_at"`
-		ExpiresAt      string `json:"expires_at"`
+		ID             string  `json:"id"`
+		DeviceName     string  `json:"device_name"`
+		DeviceNote     string  `json:"device_note"`
+		IP             string  `json:"ip"`
+		RememberDevice bool    `json:"remember_device"`
+		IsPermanent    bool    `json:"is_permanent"`
+		IsCurrent      bool    `json:"is_current"`
+		CreatedAt      string  `json:"created_at"`
+		LastSeenAt     string  `json:"last_seen_at"`
+		ExpiresAt      *string `json:"expires_at"`
 	}
 	sessions := make([]sessionOut, 0)
 	for rows.Next() {
-		var hash, dev, ip, created string
+		var hash, dev, note, ip, created string
 		var rem int
 		var lastSeen sql.NullString
 		var expMs int64
-		if rows.Scan(&hash, &rem, &dev, &ip, &lastSeen, &created, &expMs) == nil {
+		if rows.Scan(&hash, &rem, &dev, &note, &ip, &lastSeen, &created, &expMs) == nil {
 			id := hash
 			if len(id) > 12 {
 				id = id[:12]
@@ -744,19 +763,71 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			if dev == "" {
 				dev = "Web Browser"
 			}
+			var expPtr *string
+			if expMs != 0 {
+				v := time.UnixMilli(expMs).UTC().Format(time.RFC3339)
+				expPtr = &v
+			}
 			sessions = append(sessions, sessionOut{
 				ID:             id,
 				DeviceName:     dev,
+				DeviceNote:     note,
 				IP:             ip,
 				RememberDevice: rem != 0,
+				IsPermanent:    expMs == 0,
 				IsCurrent:      ctx.SessionTokenHash != "" && hash == ctx.SessionTokenHash,
 				CreatedAt:      created,
 				LastSeenAt:     ls,
-				ExpiresAt:      time.UnixMilli(expMs).UTC().Format(time.RFC3339),
+				ExpiresAt:      expPtr,
 			})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handleUpdateSessionNote(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	prefix := strings.TrimSpace(r.PathValue("id"))
+	if !sessionPrefixRe.MatchString(prefix) {
+		writeErr(w, http.StatusBadRequest, "Invalid session id")
+		return
+	}
+	var req struct {
+		DeviceNote string `json:"device_note"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	note := sanitizeDeviceNote(req.DeviceNote)
+	var updated int64
+	_ = s.store.WithWriteLock(func() error {
+		res, e := s.store.SQL.Exec(
+			`UPDATE sessions SET device_note = ? WHERE user_id = ? AND token_hash LIKE ?`,
+			note, ctx.User.ID, prefix+"%",
+		)
+		if res != nil {
+			updated, _ = res.RowsAffected()
+		}
+		return e
+	})
+	if updated == 0 {
+		writeErr(w, http.StatusNotFound, "Session device not found")
+		return
+	}
+	detail := "清空设备备注"
+	if note != "" {
+		detail = fmt.Sprintf("更新设备备注为「%s」", note)
+	}
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "session.note_updated", "session", prefix, detail, clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"id":          prefix,
+		"device_note": note,
+	})
 }
 
 func (s *Server) handleDeleteOtherSessions(w http.ResponseWriter, r *http.Request) {
@@ -787,7 +858,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prefix := strings.TrimSpace(r.PathValue("id"))
-	if len(prefix) < 8 || len(prefix) > 16 {
+	if !sessionPrefixRe.MatchString(prefix) {
 		writeErr(w, http.StatusBadRequest, "Invalid session id")
 		return
 	}
@@ -799,5 +870,165 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		}
 		return e
 	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+}
+
+func (s *Server) handleAdminListSessions(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE expires_at > 0 AND expires_at <= ?`, nowMs)
+		return e
+	})
+
+	rows, err := s.store.SQL.Query(
+		`SELECT s.token_hash, s.user_id, s.remember_device, s.device_name, s.device_note, s.ip, s.last_seen_at, s.created_at, s.expires_at,
+		        u.username, u.display_name
+		 FROM sessions s
+		 INNER JOIN users u ON u.id = s.user_id
+		 ORDER BY COALESCE(s.last_seen_at, s.created_at) DESC
+		 LIMIT 200`,
+	)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "Failed to list admin sessions")
+		return
+	}
+	defer rows.Close()
+
+	type adminSessionOut struct {
+		ID             string  `json:"id"`
+		UserID         int64   `json:"user_id"`
+		Username       string  `json:"username"`
+		DisplayName    string  `json:"display_name"`
+		DeviceName     string  `json:"device_name"`
+		DeviceNote     string  `json:"device_note"`
+		IP             string  `json:"ip"`
+		RememberDevice bool    `json:"remember_device"`
+		IsPermanent    bool    `json:"is_permanent"`
+		IsCurrent      bool    `json:"is_current"`
+		CreatedAt      string  `json:"created_at"`
+		LastSeenAt     string  `json:"last_seen_at"`
+		ExpiresAt      *string `json:"expires_at"`
+	}
+	sessions := make([]adminSessionOut, 0)
+	for rows.Next() {
+		var hash, dev, note, ip, created, username, displayName string
+		var uid int64
+		var rem int
+		var lastSeen sql.NullString
+		var expMs int64
+		if rows.Scan(&hash, &uid, &rem, &dev, &note, &ip, &lastSeen, &created, &expMs, &username, &displayName) == nil {
+			id := hash
+			if len(id) > 12 {
+				id = id[:12]
+			}
+			ls := created
+			if lastSeen.Valid && lastSeen.String != "" {
+				ls = lastSeen.String
+			}
+			if dev == "" {
+				dev = "Web Browser"
+			}
+			if displayName == "" {
+				displayName = username
+			}
+			var expPtr *string
+			if expMs != 0 {
+				v := time.UnixMilli(expMs).UTC().Format(time.RFC3339)
+				expPtr = &v
+			}
+			sessions = append(sessions, adminSessionOut{
+				ID:             id,
+				UserID:         uid,
+				Username:       username,
+				DisplayName:    displayName,
+				DeviceName:     dev,
+				DeviceNote:     note,
+				IP:             ip,
+				RememberDevice: rem != 0,
+				IsPermanent:    expMs == 0,
+				IsCurrent:      ctx.SessionTokenHash != "" && hash == ctx.SessionTokenHash,
+				CreatedAt:      created,
+				LastSeenAt:     ls,
+				ExpiresAt:      expPtr,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handleAdminUpdateSessionNote(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	prefix := strings.TrimSpace(r.PathValue("id"))
+	if !sessionPrefixRe.MatchString(prefix) {
+		writeErr(w, http.StatusBadRequest, "Invalid session id")
+		return
+	}
+	var req struct {
+		DeviceNote string `json:"device_note"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	note := sanitizeDeviceNote(req.DeviceNote)
+	var updated int64
+	_ = s.store.WithWriteLock(func() error {
+		res, e := s.store.SQL.Exec(
+			`UPDATE sessions SET device_note = ? WHERE token_hash LIKE ?`,
+			note, prefix+"%",
+		)
+		if res != nil {
+			updated, _ = res.RowsAffected()
+		}
+		return e
+	})
+	if updated == 0 {
+		writeErr(w, http.StatusNotFound, "Session device not found")
+		return
+	}
+	detail := "管理员清空设备备注"
+	if note != "" {
+		detail = fmt.Sprintf("管理员设置设备备注为「%s」", note)
+	}
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.session_note_updated", "session", prefix, detail, clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"id":          prefix,
+		"device_note": note,
+	})
+}
+
+func (s *Server) handleAdminDeleteSession(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	prefix := strings.TrimSpace(r.PathValue("id"))
+	if !sessionPrefixRe.MatchString(prefix) {
+		writeErr(w, http.StatusBadRequest, "Invalid session id")
+		return
+	}
+	if ctx.SessionTokenHash != "" && strings.HasPrefix(ctx.SessionTokenHash, prefix) {
+		writeErr(w, http.StatusBadRequest, "无法在此移除当前正在使用的会话，请使用退出登录")
+		return
+	}
+	var deleted int64
+	_ = s.store.WithWriteLock(func() error {
+		res, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash LIKE ?`, prefix+"%")
+		if res != nil {
+			deleted, _ = res.RowsAffected()
+		}
+		return e
+	})
+	if deleted > 0 {
+		s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.session_revoked", "session", prefix, fmt.Sprintf("管理员强制移除设备会话 %s", prefix), clientIP(r))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
 }

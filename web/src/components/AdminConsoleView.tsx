@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   Bot,
+  Check,
   CheckCircle2,
   Clock,
   Copy,
@@ -10,6 +11,7 @@ import {
   Globe,
   KeyRound,
   Laptop,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -27,6 +29,7 @@ import {
 import { t } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
 import type {
+  AdminSessionDeviceInfo,
   AnalyticsData,
   ApiTokenInfo,
   AuditLogItem,
@@ -37,6 +40,7 @@ import type {
   PublicUser,
   ScopeType,
   SessionDeviceInfo,
+  SiteInfo,
   SiteSettings,
   UserRole,
   UserTier,
@@ -58,8 +62,10 @@ type AdminTab =
 
 interface AdminConsoleViewProps {
   user: PublicUser;
+  site?: SiteInfo | null;
   locale: Locale;
   onUserUpdated: (user: PublicUser) => void;
+  onSiteUpdated?: (settings: SiteSettings) => void;
   onThemeChange?: (theme: 'light' | 'dark' | 'system') => void;
   onVisitCustomDomain?: (domain: string) => void;
   onRefreshNav: () => Promise<void>;
@@ -94,8 +100,10 @@ const PERSONAL_MCP_TOOLS: Array<{ name: string; scope: string; desc: string }> =
 
 export function AdminConsoleView({
   user,
+  site,
   locale,
   onUserUpdated,
+  onSiteUpdated,
   onThemeChange,
   onVisitCustomDomain,
   onRefreshNav,
@@ -113,8 +121,12 @@ export function AdminConsoleView({
   const [prefPassword, setPrefPassword] = useState('');
   const [savingPref, setSavingPref] = useState(false);
 
-  // Remembered devices / sessions
+  // Remembered devices / sessions & inline custom device remark editing
   const [sessions, setSessions] = useState<SessionDeviceInfo[]>([]);
+  const [adminSessions, setAdminSessions] = useState<AdminSessionDeviceInfo[]>([]);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionNote, setEditingSessionNote] = useState('');
+  const [savingSessionNote, setSavingSessionNote] = useState(false);
 
   // Custom Domain state
   const [customDomainInfo, setCustomDomainInfo] = useState<CustomDomainInfo | null>(null);
@@ -136,6 +148,7 @@ export function AdminConsoleView({
 
   // Site Settings & Plan Quotas
   const [settings, setSettings] = useState<SiteSettings | null>(null);
+  const [lastFiniteRememberDays, setLastFiniteRememberDays] = useState<number>(30);
   const [savingSettings, setSavingSettings] = useState(false);
 
   // Analytics, Cron, Audit, Tokens, Webhooks
@@ -151,6 +164,8 @@ export function AdminConsoleView({
       ? 'site:read,site:write,personal:read,personal:write,mcp'
       : 'personal:read,personal:write,mcp',
   );
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [tokenError, setTokenError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
   const [whName, setWhName] = useState('');
@@ -178,11 +193,18 @@ export function AdminConsoleView({
         setTargetCname(res.target_cname);
         if (res.domain) setDomainInput(res.domain.domain);
       } else if (tab === 'users' && isAdmin) {
-        const res = await apiRequest<{ users: PublicUser[] }>('/api/admin/users');
-        setUsers(res.users);
+        const [usersRes, sessRes] = await Promise.all([
+          apiRequest<{ users: PublicUser[] }>('/api/admin/users'),
+          apiRequest<{ sessions: AdminSessionDeviceInfo[] }>('/api/admin/sessions'),
+        ]);
+        setUsers(usersRes.users);
+        setAdminSessions(sessRes.sessions);
       } else if (tab === 'settings' && isAdmin) {
         const res = await apiRequest<{ settings: SiteSettings }>('/api/admin/settings');
         setSettings(res.settings);
+        if (res.settings.remember_login_days > 0) {
+          setLastFiniteRememberDays(res.settings.remember_login_days);
+        }
       } else if (tab === 'analytics' && isAdmin) {
         const res = await apiRequest<AnalyticsData>('/api/admin/analytics');
         setAnalytics(res);
@@ -242,7 +264,38 @@ export function AdminConsoleView({
     }
   };
 
-  // Remembered devices management
+  // Remembered devices management & custom device remarks
+  const startEditSessionNote = (session: SessionDeviceInfo) => {
+    setEditingSessionId(session.id);
+    setEditingSessionNote(session.device_note || '');
+  };
+
+  const handleSaveSessionNote = async (sessionId: string, adminScope = false) => {
+    setSavingSessionNote(true);
+    try {
+      const endpoint = adminScope
+        ? `/api/admin/sessions/${encodeURIComponent(sessionId)}`
+        : `/api/sessions/${encodeURIComponent(sessionId)}`;
+      const res = await apiRequest<{ ok: boolean; id: string; device_note: string }>(endpoint, {
+        method: 'PUT',
+        body: { device_note: editingSessionNote.trim() },
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, device_note: res.device_note } : s)),
+      );
+      setAdminSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, device_note: res.device_note } : s)),
+      );
+      setEditingSessionId(null);
+      setEditingSessionNote('');
+      toast.success(res.device_note ? `设备备注已更新为「${res.device_note}」` : '已清空设备备注');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存设备备注失败');
+    } finally {
+      setSavingSessionNote(false);
+    }
+  };
+
   const handleRevokeSession = async (sessionId: string) => {
     try {
       await apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
@@ -250,6 +303,16 @@ export function AdminConsoleView({
       await loadTabData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '吊销设备失败');
+    }
+  };
+
+  const handleAdminRevokeSession = async (sessionId: string) => {
+    try {
+      await apiRequest(`/api/admin/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+      toast.success('已移除该设备会话');
+      await loadTabData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '移除设备失败');
     }
   };
 
@@ -416,6 +479,10 @@ export function AdminConsoleView({
         body: settings,
       });
       setSettings(res.settings);
+      if (res.settings.remember_login_days > 0) {
+        setLastFiniteRememberDays(res.settings.remember_login_days);
+      }
+      onSiteUpdated?.(res.settings);
       toast.success('站点设置与三档套餐配额已保存并即时生效');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存设置失败');
@@ -454,18 +521,47 @@ export function AdminConsoleView({
   // Tokens & Webhooks & MCP test
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTokenName.trim()) return;
+    if (creatingToken) return;
+    setTokenError(null);
+    setCreatingToken(true);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fallbackName = `API 令牌 ${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const resolvedName = newTokenName.trim() || fallbackName;
     try {
-      const res = await apiRequest<{ raw_token: string; name: string; scopes: string }>('/api/tokens', {
+      const res = await apiRequest<{
+        id: number;
+        name: string;
+        token_prefix: string;
+        raw_token: string;
+        scopes: string;
+        created_at: string;
+      }>('/api/tokens', {
         method: 'POST',
-        body: { name: newTokenName.trim(), scopes: newTokenScopes },
+        body: { name: resolvedName, scopes: newTokenScopes },
       });
       setRevealedToken(res.raw_token);
       setNewTokenName('');
-      toast.success(`已签发 API 令牌「${res.name}」，请立即复制保存`);
+      setTokens((prev) => [
+        {
+          id: res.id,
+          name: res.name,
+          token_prefix: res.token_prefix,
+          scopes: res.scopes,
+          last_used_at: null,
+          expires_at: null,
+          created_at: res.created_at,
+        },
+        ...prev.filter((item) => item.id !== res.id),
+      ]);
+      toast.success(`已生成 API 令牌「${res.name}」，请立即复制保存`);
       await loadTabData();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建令牌失败');
+      const msg = err instanceof Error ? err.message : '生成 API 令牌失败';
+      setTokenError(msg);
+      toast.error(msg);
+    } finally {
+      setCreatingToken(false);
     }
   };
 
@@ -739,7 +835,11 @@ export function AdminConsoleView({
                     <div>
                       <h2 className="text-base font-semibold text-slate-900 dark:text-white">已记住的登录设备</h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        勾选「记住此设备」的终端将通过 HttpOnly 安全会话保持 30 天免登录，再次访问直达个人桌面。
+                        勾选「记住此设备」的终端将通过 HttpOnly 安全会话保持{' '}
+                        {(site?.remember_login_days ?? 0) === 0
+                          ? '永久免登录'
+                          : `${site?.remember_login_days ?? 0} 天免登录`}
+                        ，再次访问直达个人桌面，可自定义设备备注方便识别。
                       </p>
                     </div>
                   </div>
@@ -758,34 +858,97 @@ export function AdminConsoleView({
                   <p className="text-xs text-slate-500">当前无活跃设备记录。</p>
                 ) : (
                   <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                    {sessions.map((s) => (
-                      <div key={s.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div className="space-y-0.5">
-                          <p className="font-semibold text-slate-900 dark:text-slate-100">
-                            {s.device_name}
-                            {s.is_current && (
-                              <span className="ml-2 font-normal text-emerald-600 dark:text-emerald-400">· 当前设备</span>
+                    {sessions.map((s) => {
+                      const isPerm = Boolean(s.is_permanent || !s.expires_at);
+                      const isEditing = editingSessionId === s.id;
+                      return (
+                        <div key={s.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span>{s.device_name}</span>
+                              {s.device_note && !isEditing && (
+                                <span
+                                  data-testid={`device-note-${s.id}`}
+                                  className="px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-medium text-[11px]"
+                                >
+                                  备注：{s.device_note}
+                                </span>
+                              )}
+                              {s.is_current && (
+                                <span className="font-normal text-emerald-600 dark:text-emerald-400">· 当前设备</span>
+                              )}
+                              <span className="font-normal text-slate-500 dark:text-slate-400">
+                                · {isPerm ? '永久免登录' : s.remember_device ? '免登录设备' : '仅本次会话'}
+                              </span>
+                            </p>
+                            {isEditing && (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  void handleSaveSessionNote(s.id, false);
+                                }}
+                                className="flex flex-wrap items-center gap-2 pt-1"
+                              >
+                                <input
+                                  type="text"
+                                  maxLength={60}
+                                  value={editingSessionNote}
+                                  onChange={(e) => setEditingSessionNote(e.target.value)}
+                                  placeholder="输入设备备注（如：公司 MacBook / 家里电脑）"
+                                  data-testid="device-note-input"
+                                  className="w-full sm:w-64 px-2.5 py-1 text-xs rounded-lg border border-blue-400 dark:border-blue-600 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={savingSessionNote}
+                                  data-testid="save-device-note-btn"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  保存
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingSessionId(null);
+                                    setEditingSessionNote('');
+                                  }}
+                                  className="px-2 py-1 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                                >
+                                  取消
+                                </button>
+                              </form>
                             )}
-                            <span className="ml-2 font-normal text-slate-500 dark:text-slate-400">
-                              · {s.remember_device ? '30 天免登录' : '仅本次会话'}
-                            </span>
-                          </p>
-                          <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                            IP {s.ip} · 最近活跃 {s.last_seen_at.slice(0, 19).replace('T', ' ')} · 有效期至{' '}
-                            {s.expires_at.slice(0, 10)}
-                          </p>
+                            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              IP {s.ip} · 最近活跃 {s.last_seen_at.slice(0, 19).replace('T', ' ')} ·{' '}
+                              {isPerm ? '有效期：永久' : `有效期至 ${s.expires_at!.slice(0, 10)}`}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0 self-start sm:self-center">
+                            {!isEditing && (
+                              <button
+                                type="button"
+                                onClick={() => startEditSessionNote(s)}
+                                data-testid={`edit-device-note-${s.id}`}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                {s.device_note ? '改备注' : '设备注'}
+                              </button>
+                            )}
+                            {!s.is_current && (
+                              <button
+                                type="button"
+                                onClick={() => handleRevokeSession(s.id)}
+                                className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
+                              >
+                                移除设备
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        {!s.is_current && (
-                          <button
-                            type="button"
-                            onClick={() => handleRevokeSession(s.id)}
-                            className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline self-start sm:self-center"
-                          >
-                            移除设备
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -953,8 +1116,9 @@ export function AdminConsoleView({
           {/* TAB 1C: Content Quality Rating & Pin Console */}
           {tab === 'quality' && isAdmin && <QualityConsolePanel onRefreshNav={onRefreshNav} />}
 
-          {/* TAB 2: Users & RBAC */}
+          {/* TAB 2: Users, RBAC & All Logged-In Devices */}
           {tab === 'users' && isAdmin && (
+            <div className="space-y-6">
             <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -1046,6 +1210,121 @@ export function AdminConsoleView({
                 </table>
               </div>
             </section>
+
+            {/* Admin-wide Logged-in Devices & Custom Remarks */}
+            <section
+              data-testid="admin-sessions-section"
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <Laptop className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                    已登录设备与自定义备注（全站管理）
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    查看所有活跃及免登录终端，可为每台设备定义备注名称（如「财务主机」「CEO MacBook」）或强制下线。
+                  </p>
+                </div>
+              </div>
+
+              {adminSessions.length === 0 ? (
+                <p className="text-xs text-slate-500">当前无活跃登录设备。</p>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                  {adminSessions.map((s) => {
+                    const isPerm = Boolean(s.is_permanent || !s.expires_at);
+                    const isEditing = editingSessionId === s.id;
+                    return (
+                      <div key={s.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <p className="font-semibold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span>{s.display_name}</span>
+                            <span className="font-mono font-normal text-slate-400">@{s.username}</span>
+                            <span className="text-slate-600 dark:text-slate-300">· {s.device_name}</span>
+                            {s.device_note && !isEditing && (
+                              <span
+                                data-testid={`admin-device-note-${s.id}`}
+                                className="px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-medium text-[11px]"
+                              >
+                                备注：{s.device_note}
+                              </span>
+                            )}
+                            {s.is_current && (
+                              <span className="font-normal text-emerald-600 dark:text-emerald-400">· 当前设备</span>
+                            )}
+                          </p>
+                          {isEditing && (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleSaveSessionNote(s.id, true);
+                              }}
+                              className="flex flex-wrap items-center gap-2 pt-1"
+                            >
+                              <input
+                                type="text"
+                                maxLength={60}
+                                value={editingSessionNote}
+                                onChange={(e) => setEditingSessionNote(e.target.value)}
+                                placeholder="为该设备定义备注（如：公司前台电脑）"
+                                data-testid="admin-device-note-input"
+                                className="w-full sm:w-64 px-2.5 py-1 text-xs rounded-lg border border-blue-400 dark:border-blue-600 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                              />
+                              <button
+                                type="submit"
+                                disabled={savingSessionNote}
+                                data-testid="admin-save-device-note-btn"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
+                              >
+                                <Check className="w-3 h-3" />
+                                保存
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingSessionId(null);
+                                  setEditingSessionNote('');
+                                }}
+                                className="px-2 py-1 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                              >
+                                取消
+                              </button>
+                            </form>
+                          )}
+                          <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            IP {s.ip} · {isPerm ? '永久免登录' : s.remember_device ? `免登录至 ${s.expires_at!.slice(0, 10)}` : '仅本次会话'} · 最近活跃 {s.last_seen_at.slice(0, 19).replace('T', ' ')}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0 self-start sm:self-center">
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              onClick={() => startEditSessionNote(s)}
+                              data-testid={`admin-edit-device-note-${s.id}`}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              {s.device_note ? '改备注' : '设备注'}
+                            </button>
+                          )}
+                          {!s.is_current && (
+                            <button
+                              type="button"
+                              onClick={() => handleAdminRevokeSession(s.id)}
+                              className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
+                            >
+                              强制下线
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+            </div>
           )}
 
           {/* TAB 3: Site Settings & Plan Quotas */}
@@ -1087,6 +1366,107 @@ export function AdminConsoleView({
                     onChange={(e) => setSettings({ ...settings, free_user_limit: Number(e.target.value) })}
                     className="ergo-input block px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                   />
+                </div>
+
+                {/* Configurable Remember-Login Duration (Default 30 Days / Custom Days / Permanent) */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3 max-w-2xl">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="set-remember-days"
+                        className="block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        记住设备免登录时长（默认 30 天，支持自定义天数或永久）
+                      </label>
+                      <span
+                        data-testid="remember-login-policy-status"
+                        className={`text-xs font-semibold px-2.5 py-0.5 rounded-md whitespace-nowrap ${
+                          settings.remember_login_days === 0
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                            : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70'
+                        }`}
+                      >
+                        当前：{settings.remember_login_days === 0 ? '永久免登录' : `${settings.remember_login_days} 天免登录`}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      设为永久时，用户勾选「记住此设备」后会话将永不过期（主动退出、移除设备或禁用账号时仍立即失效）。
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="免登录快捷时长">
+                    {[
+                      { days: 0, label: '永久（默认）' },
+                      { days: 7, label: '7 天' },
+                      { days: 30, label: '30 天' },
+                      { days: 90, label: '90 天' },
+                      { days: 365, label: '365 天' },
+                    ].map((preset) => {
+                      const active = settings.remember_login_days === preset.days;
+                      return (
+                        <button
+                          key={preset.days}
+                          type="button"
+                          onClick={() => {
+                            if (preset.days > 0) setLastFiniteRememberDays(preset.days);
+                            setSettings({ ...settings, remember_login_days: preset.days });
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                            active
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 pt-1">
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="set-remember-days"
+                        data-testid="remember-login-days-input"
+                        type="number"
+                        min={1}
+                        max={3650}
+                        disabled={settings.remember_login_days === 0}
+                        value={settings.remember_login_days === 0 ? lastFiniteRememberDays : settings.remember_login_days}
+                        onChange={(e) => {
+                          const v = Math.max(1, Math.min(3650, Math.floor(Number(e.target.value) || 1)));
+                          setLastFiniteRememberDays(v);
+                          setSettings({ ...settings, remember_login_days: v });
+                        }}
+                        className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                      />
+                      <span className="text-xs text-slate-600 dark:text-slate-400">天（1 ~ 3650）</span>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                      <input
+                        id="set-remember-permanent"
+                        data-testid="remember-login-permanent-checkbox"
+                        type="checkbox"
+                        checked={settings.remember_login_days === 0}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            if (settings.remember_login_days > 0) {
+                              setLastFiniteRememberDays(settings.remember_login_days);
+                            }
+                            setSettings({ ...settings, remember_login_days: 0 });
+                          } else {
+                            setSettings({
+                              ...settings,
+                              remember_login_days: lastFiniteRememberDays > 0 ? lastFiniteRememberDays : 30,
+                            });
+                          }
+                        }}
+                        className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                      />
+                      设为永久免登录
+                    </label>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1408,10 +1788,13 @@ export function AdminConsoleView({
                 <form onSubmit={handleCreateToken} className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2.5 items-center">
                   <input
                     type="text"
-                    required
                     value={newTokenName}
-                    onChange={(e) => setNewTokenName(e.target.value)}
-                    placeholder="令牌名称，例如 Cursor Personal Agent"
+                    onChange={(e) => {
+                      setNewTokenName(e.target.value);
+                      if (tokenError) setTokenError(null);
+                    }}
+                    placeholder="令牌名称（留空自动命名，例如 Cursor Agent）"
+                    data-testid="api-token-name-input"
                     className="px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                   />
                   <select
@@ -1445,18 +1828,29 @@ export function AdminConsoleView({
                   </select>
                   <button
                     type="submit"
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
+                    disabled={creatingToken}
+                    data-testid="create-api-token-btn"
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap disabled:opacity-60"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    签发令牌
+                    {creatingToken ? '生成中…' : '生成 API 令牌'}
                   </button>
                 </form>
 
+                {tokenError && (
+                  <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                    {tokenError}
+                  </p>
+                )}
+
                 {revealedToken && (
-                  <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 flex items-center justify-between gap-3">
+                  <div
+                    data-testid="revealed-api-token"
+                    className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 flex items-center justify-between gap-3"
+                  >
                     <div className="min-w-0">
                       <p className="text-[11px] font-medium text-emerald-800 dark:text-emerald-300 mb-0.5">
-                        仅展示一次，请立即复制到 MCP 客户端配置中：
+                        已生成新令牌（仅展示一次，请立即复制到 MCP / API 客户端配置中）：
                       </p>
                       <code className="text-xs font-mono text-emerald-950 dark:text-emerald-100 break-all">
                         {revealedToken}

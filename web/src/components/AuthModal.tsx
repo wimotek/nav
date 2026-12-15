@@ -34,6 +34,15 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
     }
   };
 
+  // Reset transient loading/OAuth states whenever modal opens or closes
+  useEffect(() => {
+    stopPolling();
+    popupRef.current = null;
+    setSubmitting(false);
+    setOauthConnecting(false);
+    setError(null);
+  }, [open]);
+
   // Strict same-origin postMessage listener for Wimotek OAuth popup
   useEffect(() => {
     if (!open) return;
@@ -44,11 +53,15 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         stopPolling();
         popupRef.current = null;
         setOauthConnecting(false);
-        const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
-        if (me.user) {
-          toast.success(`已通过 Wimotek OAuth 登录：${me.user.display_name}`);
-          await onAuthenticated(me.user);
-          onClose();
+        try {
+          const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
+          if (me.user) {
+            toast.success(`已通过 Wimotek OAuth 登录：${me.user.display_name}`);
+            await onAuthenticated(me.user);
+            onClose();
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : '恢复登录态失败，请重试');
         }
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
@@ -66,13 +79,26 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
 
   if (!open) return null;
 
+  const rememberDays = site?.remember_login_days ?? 0;
+  const rememberLabel = rememberDays === 0 ? '永久免登录' : `${rememberDays} 天免登录`;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    // Cancel any in-flight OAuth wait when submitting local credentials
+    stopPolling();
+    popupRef.current = null;
+    setOauthConnecting(false);
     setError(null);
     setSubmitting(true);
     try {
       if (mode === 'login') {
-        const res = await apiRequest<{ token: string; remember_device: boolean; user: PublicUser }>('/api/auth/login', {
+        const res = await apiRequest<{
+          token: string;
+          remember_device: boolean;
+          remember_login_days?: number;
+          user: PublicUser;
+        }>('/api/auth/login', {
           method: 'POST',
           body: {
             username: username.trim(),
@@ -82,9 +108,11 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
           },
         });
         setAuthToken(res.token);
+        const effDays = res.remember_login_days ?? rememberDays;
+        const effLabel = effDays === 0 ? '永久免登录' : `${effDays} 天免登录`;
         toast.success(
           res.remember_device
-            ? `欢迎回来，${res.user.display_name}（已记住此设备，下次免登录直达个人桌面）`
+            ? `欢迎回来，${res.user.display_name}（已记住此设备 · ${effLabel}，下次直达个人桌面）`
             : `欢迎回来，${res.user.display_name}`,
         );
         await onAuthenticated(res.user);
@@ -179,22 +207,27 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         </div>
 
         <div className="p-5 space-y-4">
-          {/* Wimotek OAuth / OIDC Primary Enterprise SSO Button */}
-          <button
-            type="button"
-            disabled={oauthConnecting}
-            onClick={handleWimotekOAuth}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-sm font-semibold text-slate-900 dark:text-white transition-colors"
-          >
-            <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-            {oauthConnecting ? '正在等待 Wimotek 授权…' : '使用 Wimotek OAuth / OIDC 登录'}
-          </button>
+          {/* Only show Wimotek OAuth / OIDC SSO button when server credentials are configured */}
+          {site?.wimotek_configured && (
+            <>
+              <button
+                type="button"
+                disabled={oauthConnecting || submitting}
+                onClick={handleWimotekOAuth}
+                data-testid="wimotek-oauth-btn"
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-sm font-semibold text-slate-900 dark:text-white transition-colors disabled:opacity-60"
+              >
+                <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                {oauthConnecting ? '正在等待 Wimotek 授权…' : '使用 Wimotek OAuth / OIDC 登录'}
+              </button>
 
-          <div className="flex items-center gap-3 text-xs text-slate-400">
-            <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-            <span>或使用本地账号</span>
-            <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-          </div>
+              <div className="flex items-center gap-3 text-xs text-slate-400">
+                <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                <span>或使用本地账号</span>
+                <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+              </div>
+            </>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-3.5">
             <div className="space-y-1">
@@ -272,7 +305,9 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
                 className="mt-0.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600"
               />
               <span>
-                <span className="font-medium text-slate-800 dark:text-slate-200">记住此设备（30 天免登录）</span>
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  记住此设备（{rememberLabel}）
+                </span>
                 <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                   同设备再次打开自动恢复登录态，直接进入默认个人桌面，可随时在控制台中吊销设备。
                 </span>

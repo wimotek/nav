@@ -147,7 +147,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       <div
         aria-live="polite"
         aria-atomic="false"
-        className="fixed top-4 right-4 max-sm:left-1/2 max-sm:-translate-x-1/2 max-sm:right-auto max-sm:w-[calc(100vw-2rem)] z-50 flex flex-col gap-2.5 w-88 pointer-events-none"
+        className="fixed top-16 right-4 max-sm:top-16 max-sm:left-1/2 max-sm:-translate-x-1/2 max-sm:right-auto max-sm:w-[calc(100vw-2rem)] z-50 flex flex-col gap-2.5 w-88 pointer-events-none"
       >
         {toasts.map((toast) => {
           const styleMap: Record<ToastType, { box: string; icon: React.ReactNode }> = {

@@ -308,28 +308,38 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = "MCP / API Token"
+		name = "API Token"
 	}
 	scopes := sanitizeTokenScopes(req.Scopes, ctx.User.Role)
-	rawToken := "nav_" + randomHex(24)
-	prefix := rawToken[:12] + "..."
+	rawToken := "nav_pat_" + randomHex(24)
+	prefix := rawToken[:14]
 	hash := sha256Hex(rawToken)
 	now := nowISO()
+	var newID int64
 	err := s.store.WithWriteLock(func() error {
-		_, e := s.store.SQL.Exec(
+		res, e := s.store.SQL.Exec(
 			`INSERT INTO api_tokens (user_id, name, token_prefix, token_hash, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 			ctx.User.ID, name, prefix, hash, scopes, now,
 		)
-		return e
+		if e != nil {
+			return e
+		}
+		newID, _ = res.LastInsertId()
+		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Failed to create API token")
 		return
 	}
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "token.created", "api_token", fmt.Sprintf("%d", newID),
+		fmt.Sprintf("签发 API 令牌「%s」(%s... · %s)", name, prefix, scopes), clientIP(r))
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"raw_token": rawToken,
-		"name":      name,
-		"scopes":    scopes,
+		"id":           newID,
+		"name":         name,
+		"token_prefix": prefix,
+		"raw_token":    rawToken,
+		"scopes":       scopes,
+		"created_at":   now,
 	})
 }
 
@@ -668,7 +678,8 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req map[string]any
@@ -678,7 +689,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	allowed := map[string]bool{
 		"site_name": true, "site_tagline": true, "issuer_url": true,
-		"registration_enabled": true, "free_user_limit": true, "allow_lan_probe": true,
+		"registration_enabled": true, "free_user_limit": true, "remember_login_days": true, "allow_lan_probe": true,
 		"audit_retention_days": true, "audit_max_rows": true, "backup_retention_count": true,
 		"turnstile_enabled": true, "turnstile_site_key": true, "quotas": true,
 	}
@@ -691,12 +702,28 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			if b, err := json.Marshal(v); err == nil {
 				kv[k] = string(b)
 			}
+		} else if k == "remember_login_days" {
+			days := defaultRememberLoginDays
+			switch tv := v.(type) {
+			case float64:
+				days = normalizeRememberLoginDays(int(tv))
+			case string:
+				if n, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil {
+					days = normalizeRememberLoginDays(n)
+				}
+			}
+			kv[k] = strconv.Itoa(days)
 		} else {
 			kv[k] = fmt.Sprintf("%v", v)
 		}
 	}
 	_ = s.setSettingKV(kv)
-	writeJSON(w, http.StatusOK, map[string]any{"settings": s.getSiteSettings()})
+	updated := s.getSiteSettings()
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.settings_updated", "site_settings", "global",
+		fmt.Sprintf("更新站点设置与套餐配额 (注册=%v, Free上限=%d, 免登录=%s)",
+			updated.RegistrationEnabled, updated.FreeUserLimit, formatRememberLoginLabel(updated.RememberLoginDays)),
+		clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
 }
 
 func (s *Server) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {

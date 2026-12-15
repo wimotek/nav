@@ -932,11 +932,12 @@ export function DesktopDashboard({
       </div>
 
       {/* Layer 2: Quiet Top Context Bar */}
-      <div className="relative z-20 max-w-[1220px] w-full mx-auto px-5 sm:px-8 pt-5 pb-1 flex flex-wrap items-center justify-between gap-3">
+      <div className="relative z-20 max-w-[1220px] w-full mx-auto px-5 sm:px-8 pr-36 sm:pr-44 pt-5 pb-1 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           {immersiveMode && (
             <button
               type="button"
+              data-testid="show-topbar-btn"
               onClick={onToggleImmersive}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md transition-colors ${
                 isLightBackdrop
@@ -984,42 +985,60 @@ export function DesktopDashboard({
             </div>
           )}
         </div>
+      </div>
 
-        <div className="flex items-center gap-2 ml-auto">
-          {!readOnly && user && (
+      {/* Fixed Top-Right Desktop Status Indicator: Always visible, never fades or scrolls away */}
+      <div
+        className={`fixed right-4 sm:right-5 z-30 flex items-center gap-2 transition-[top] duration-200 ${
+          immersiveMode ? 'top-4' : 'top-[6.75rem]'
+        }`}
+      >
+        {!readOnly && user && (
+          isDefaultView ? (
+            <div
+              data-testid="desktop-default-badge"
+              role="status"
+              title="当前已将个人桌面设为默认首页（可在右下角桌面设置中切换）"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium backdrop-blur-md select-none whitespace-nowrap shadow-xs ${
+                isLightBackdrop
+                  ? 'bg-emerald-50/95 text-emerald-700 border border-emerald-200'
+                  : 'bg-emerald-500/18 text-emerald-300 border border-emerald-400/35'
+              }`}
+            >
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              <span>{t(locale, 'isDefaultView')}</span>
+            </div>
+          ) : (
             <button
               type="button"
+              data-testid="desktop-default-badge"
               onClick={handleToggleDefault}
               disabled={savingSettings}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md transition-colors whitespace-nowrap ${
-                isDefaultView
-                  ? isLightBackdrop
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/25'
-                  : isLightBackdrop
-                    ? 'bg-white/85 text-slate-700 border border-slate-200 hover:bg-white'
-                    : 'bg-slate-900/65 text-slate-200 border border-white/12 hover:bg-slate-900/85'
-              }`}
-            >
-              {isDefaultView ? <Check className="w-3.5 h-3.5" /> : <Home className="w-3.5 h-3.5" />}
-              {isDefaultView ? t(locale, 'isDefaultView') : t(locale, 'setAsDefaultView')}
-            </button>
-          )}
-
-          {readOnly && (
-            <button
-              type="button"
-              onClick={onOpenAuth}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium backdrop-blur-md transition-colors whitespace-nowrap shadow-xs ${
                 isLightBackdrop
-                  ? 'bg-white/90 text-slate-800 border border-slate-200 hover:bg-white'
-                  : 'bg-slate-900/70 text-slate-100 border border-white/15 hover:bg-slate-900/90'
+                  ? 'bg-white/90 text-slate-700 border border-slate-200 hover:bg-white'
+                  : 'bg-slate-900/75 text-slate-200 border border-white/15 hover:bg-slate-900/90'
               }`}
             >
-              登录后自定义多桌面与卡片
+              <Home className="w-3.5 h-3.5 shrink-0" />
+              <span>{t(locale, 'setAsDefaultView')}</span>
             </button>
-          )}
-        </div>
+          )
+        )}
+
+        {readOnly && (
+          <button
+            type="button"
+            onClick={onOpenAuth}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium backdrop-blur-md transition-colors whitespace-nowrap shadow-xs ${
+              isLightBackdrop
+                ? 'bg-white/90 text-slate-800 border border-slate-200 hover:bg-white'
+                : 'bg-slate-900/75 text-slate-100 border border-white/15 hover:bg-slate-900/90'
+            }`}
+          >
+            登录后自定义多桌面与卡片
+          </button>
+        )}
       </div>
 
       {/* Layer 3: Main Centered Canvas (Theme-Consistent Search + Animated Multi-Desktop Cards) */}
@@ -1876,7 +1895,6 @@ export function DesktopDashboard({
               role="menuitem"
               onClick={() => {
                 setLayoutMenuOpen(false);
-                if (immersiveMode) onToggleImmersive();
                 onChangeTemplate(tpl.id);
               }}
               className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${

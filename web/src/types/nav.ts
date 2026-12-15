@@ -159,12 +159,20 @@ export interface CustomDomainInfo {
 export interface SessionDeviceInfo {
   id: string;
   device_name: string;
+  device_note: string;
   ip: string;
   remember_device: boolean;
+  is_permanent: boolean;
   is_current: boolean;
   created_at: string;
   last_seen_at: string;
-  expires_at: string;
+  expires_at: string | null;
+}
+
+export interface AdminSessionDeviceInfo extends SessionDeviceInfo {
+  user_id: number;
+  username: string;
+  display_name: string;
 }
 
 export interface QualitySummary {
@@ -228,6 +236,7 @@ export interface SiteInfo {
   site_name: string;
   site_tagline: string;
   registration_enabled: boolean;
+  remember_login_days: number; // default 30, 0 = permanent
   turnstile_enabled: boolean;
   turnstile_site_key: string;
   initialized: boolean;
@@ -241,6 +250,7 @@ export interface SiteSettings {
   issuer_url: string;
   registration_enabled: boolean;
   free_user_limit: number;
+  remember_login_days: number; // default 30, 0 = permanent
   allow_lan_probe: boolean;
   audit_retention_days: number;
   audit_max_rows: number;

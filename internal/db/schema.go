@@ -48,6 +48,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			expires_at INTEGER NOT NULL,
 			remember_device INTEGER NOT NULL DEFAULT 0,
 			device_name TEXT NOT NULL DEFAULT '',
+			device_note TEXT NOT NULL DEFAULT '',
 			ip TEXT NOT NULL DEFAULT '',
 			last_seen_at TEXT,
 			created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -280,6 +281,7 @@ func (s *Store) ensureSQLiteSchema() error {
 		{"users", "locale", "TEXT NOT NULL DEFAULT 'zh-CN'"},
 		{"users", "oauth_provider", "TEXT"},
 		{"users", "oauth_sub", "TEXT"},
+		{"sessions", "device_note", "TEXT NOT NULL DEFAULT ''"},
 		{"groups", "alias_name", "TEXT"},
 		{"dashboard_desktops", "is_default", "INTEGER NOT NULL DEFAULT 0"},
 		{"dashboard_items", "tile_style", "TEXT NOT NULL DEFAULT 'auto'"},
@@ -488,6 +490,7 @@ func (s *Store) ensureMySQLSchema() error {
 			expires_at BIGINT NOT NULL,
 			remember_device TINYINT(1) NOT NULL DEFAULT 0,
 			device_name VARCHAR(128) NOT NULL DEFAULT '',
+			device_note VARCHAR(128) NOT NULL DEFAULT '',
 			ip VARCHAR(64) NOT NULL DEFAULT '',
 			last_seen_at VARCHAR(64) NULL,
 			created_at VARCHAR(64) NOT NULL
@@ -696,5 +699,21 @@ func (s *Store) ensureMySQLSchema() error {
 			return fmt.Errorf("mysql schema init failed: %w", err)
 		}
 	}
+	if err := s.addMySQLColumnIfMissing("sessions", "device_note", "VARCHAR(128) NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	return s.ensureDefaultCrons()
+}
+
+func (s *Store) addMySQLColumnIfMissing(table, col, colDef string) error {
+	var cnt int
+	err := s.SQL.QueryRow(
+		`SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+		table, col,
+	).Scan(&cnt)
+	if err != nil || cnt > 0 {
+		return nil
+	}
+	_, err = s.SQL.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, colDef))
+	return err
 }

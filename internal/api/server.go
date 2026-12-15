@@ -23,8 +23,12 @@ import (
 )
 
 const (
-	sessionCookieName = "nav_session"
-	oauthStateCookie  = "nav_oauth_state"
+	sessionCookieName        = "nav_session"
+	oauthStateCookie         = "nav_oauth_state"
+	defaultRememberLoginDays = 0 // 0 = permanent by default
+	maxRememberLoginDays     = 3650
+	maxDeviceNoteLength      = 60
+	cookiePermanentMaxAgeSec = 400 * 24 * 3600 // Browser max (400d), refreshed on /api/me
 )
 
 type Server struct {
@@ -70,10 +74,12 @@ type UserRecord struct {
 }
 
 type AuthContext struct {
-	User             *UserRecord
-	Method           string // "session" | "api_token" | ""
-	TokenScopes      string
-	SessionTokenHash string
+	User                  *UserRecord
+	Method                string // "session" | "api_token" | ""
+	TokenScopes           string
+	SessionTokenHash      string
+	SessionExpiresAt      int64
+	SessionRememberDevice bool
 }
 
 type TierQuota struct {
@@ -94,6 +100,7 @@ type SiteSettings struct {
 	IssuerURL            string     `json:"issuer_url"`
 	RegistrationEnabled  bool       `json:"registration_enabled"`
 	FreeUserLimit        int        `json:"free_user_limit"`
+	RememberLoginDays    int        `json:"remember_login_days"`
 	AllowLanProbe        bool       `json:"allow_lan_probe"`
 	AuditRetentionDays   int        `json:"audit_retention_days"`
 	AuditMaxRows         int        `json:"audit_max_rows"`
@@ -164,6 +171,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/me", s.handleGetMe)
 	mux.HandleFunc("PUT /api/me", s.handleUpdateMe)
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
+	mux.HandleFunc("PUT /api/sessions/{id}", s.handleUpdateSessionNote)
 	mux.HandleFunc("DELETE /api/sessions/others", s.handleDeleteOtherSessions)
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.handleDeleteSession)
 
@@ -221,6 +229,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/users", s.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", s.handleAdminUpdateUser)
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser)
+	mux.HandleFunc("GET /api/admin/sessions", s.handleAdminListSessions)
+	mux.HandleFunc("PUT /api/admin/sessions/{id}", s.handleAdminUpdateSessionNote)
+	mux.HandleFunc("DELETE /api/admin/sessions/{id}", s.handleAdminDeleteSession)
 	mux.HandleFunc("GET /api/admin/settings", s.handleAdminGetSettings)
 	mux.HandleFunc("PUT /api/admin/settings", s.handleAdminUpdateSettings)
 	mux.HandleFunc("GET /api/admin/analytics", s.handleAdminAnalytics)
@@ -373,30 +384,77 @@ func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		return true
+	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); fwd != "" {
+		first := strings.TrimSpace(strings.Split(fwd, ",")[0])
+		if strings.EqualFold(first, "https") {
+			return true
+		}
 	}
 	return false
 }
 
-func (s *Server) sessionCookie(r *http.Request, value string, rememberDevice bool) *http.Cookie {
-	secure := isHTTPSRequest(r)
-	sameSite := http.SameSiteLaxMode
-	if secure {
-		sameSite = http.SameSiteLaxMode
+func normalizeRememberLoginDays(raw int) int {
+	if raw == 0 {
+		return 0
 	}
+	if raw < 0 {
+		return defaultRememberLoginDays
+	}
+	if raw > maxRememberLoginDays {
+		return maxRememberLoginDays
+	}
+	return raw
+}
+
+func formatRememberLoginLabel(days int) string {
+	d := normalizeRememberLoginDays(days)
+	if d == 0 {
+		return "永久免登录"
+	}
+	return fmt.Sprintf("%d 天免登录", d)
+}
+
+func sanitizeDeviceNote(raw string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(raw)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	runes := []rune(cleaned)
+	if len(runes) > maxDeviceNoteLength {
+		runes = runes[:maxDeviceNoteLength]
+	}
+	return string(runes)
+}
+
+func computeCookieMaxAgeSec(rememberDevice bool, rememberDays int) int {
+	if !rememberDevice {
+		return 0
+	}
+	d := normalizeRememberLoginDays(rememberDays)
+	if d == 0 {
+		return cookiePermanentMaxAgeSec
+	}
+	sec := d * 24 * 3600
+	if sec > cookiePermanentMaxAgeSec {
+		return cookiePermanentMaxAgeSec
+	}
+	return sec
+}
+
+func (s *Server) sessionCookie(r *http.Request, value string, rememberDevice bool, rememberDays int) *http.Cookie {
+	secure := isHTTPSRequest(r)
 	c := &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   secure,
-		SameSite: sameSite,
+		SameSite: http.SameSiteLaxMode,
 	}
 	if value == "" {
 		c.MaxAge = -1
-	} else if rememberDevice {
-		c.MaxAge = 30 * 24 * 3600
+		c.Expires = time.Unix(0, 0)
+	} else if maxAge := computeCookieMaxAgeSec(rememberDevice, rememberDays); maxAge > 0 {
+		c.MaxAge = maxAge
+		c.Expires = time.Now().Add(time.Duration(maxAge) * time.Second)
 	}
 	return c
 }
@@ -451,19 +509,23 @@ func (s *Server) authenticate(r *http.Request) AuthContext {
 			ctx.TokenScopes = scopes
 			return ctx
 		}
-		if u, hash := s.lookupSession(bearer); u != nil {
+		if u, hash, expAt, rem := s.lookupSession(bearer); u != nil {
 			ctx.User = u
 			ctx.Method = "session"
 			ctx.SessionTokenHash = hash
+			ctx.SessionExpiresAt = expAt
+			ctx.SessionRememberDevice = rem
 			return ctx
 		}
 	}
 
 	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
-		if u, hash := s.lookupSession(strings.TrimSpace(c.Value)); u != nil {
+		if u, hash, expAt, rem := s.lookupSession(strings.TrimSpace(c.Value)); u != nil {
 			ctx.User = u
 			ctx.Method = "session"
 			ctx.SessionTokenHash = hash
+			ctx.SessionExpiresAt = expAt
+			ctx.SessionRememberDevice = rem
 		}
 	}
 
@@ -520,30 +582,32 @@ func (s *Server) getUserByID(id int64) (*UserRecord, error) {
 	return s.scanUser(row)
 }
 
-func (s *Server) lookupSession(rawToken string) (*UserRecord, string) {
+func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, bool) {
 	hash := sha256Hex(rawToken)
 	var userID int64
 	var expiresAt int64
-	err := s.store.SQL.QueryRow(`SELECT user_id, expires_at FROM sessions WHERE token_hash = ?`, hash).Scan(&userID, &expiresAt)
+	var remInt int
+	err := s.store.SQL.QueryRow(`SELECT user_id, expires_at, remember_device FROM sessions WHERE token_hash = ?`, hash).Scan(&userID, &expiresAt, &remInt)
 	if err != nil {
-		return nil, ""
+		return nil, "", 0, false
 	}
-	if expiresAt <= time.Now().UnixMilli() {
+	// expiresAt == 0 means permanent session (never expires until revoked/disabled)
+	if expiresAt != 0 && expiresAt <= time.Now().UnixMilli() {
 		_ = s.store.WithWriteLock(func() error {
 			_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hash)
 			return e
 		})
-		return nil, ""
+		return nil, "", 0, false
 	}
 	u, err := s.getUserByID(userID)
 	if err != nil || !u.IsActive {
-		return nil, ""
+		return nil, "", 0, false
 	}
 	_ = s.store.WithWriteLock(func() error {
 		_, e := s.store.SQL.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowISO(), hash)
 		return e
 	})
-	return u, hash
+	return u, hash, expiresAt, remInt != 0
 }
 
 func (s *Server) lookupAPIToken(rawToken string) (*UserRecord, string) {
@@ -576,28 +640,34 @@ func (s *Server) lookupAPIToken(rawToken string) (*UserRecord, string) {
 	return u, scopes
 }
 
-func (s *Server) createSession(userID int64, rememberDevice bool, r *http.Request) (string, error) {
+func (s *Server) createSession(userID int64, rememberDevice bool, r *http.Request) (string, int, error) {
 	rawToken := randomHex(32)
 	hash := sha256Hex(rawToken)
-	ttl := 12 * time.Hour
+	rememberDays := s.getSiteSettings().RememberLoginDays
+	var expiresAt int64
 	remInt := 0
-	if rememberDevice {
-		ttl = 30 * 24 * time.Hour
+	if !rememberDevice {
+		expiresAt = time.Now().Add(12 * time.Hour).UnixMilli()
+	} else {
 		remInt = 1
+		if rememberDays == 0 {
+			expiresAt = 0 // Permanent session
+		} else {
+			expiresAt = time.Now().Add(time.Duration(rememberDays) * 24 * time.Hour).UnixMilli()
+		}
 	}
-	expiresAt := time.Now().Add(ttl).UnixMilli()
 	now := nowISO()
 	dev := parseDeviceName(r.Header.Get("User-Agent"))
 	ip := clientIP(r)
 	err := s.store.WithWriteLock(func() error {
 		_, e := s.store.SQL.Exec(
-			`INSERT INTO sessions (token_hash, user_id, expires_at, remember_device, device_name, ip, last_seen_at, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO sessions (token_hash, user_id, expires_at, remember_device, device_name, device_note, ip, last_seen_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
 			hash, userID, expiresAt, remInt, dev, ip, now, now,
 		)
 		return e
 	})
-	return rawToken, err
+	return rawToken, rememberDays, err
 }
 
 func (s *Server) toPublicUser(u *UserRecord) PublicUser {
@@ -736,6 +806,7 @@ func (s *Server) getSiteSettings() SiteSettings {
 		IssuerURL:            getStr("issuer_url", s.cfg.IssuerURL),
 		RegistrationEnabled:  getBool("registration_enabled", true),
 		FreeUserLimit:        getInt("free_user_limit", 99),
+		RememberLoginDays:    normalizeRememberLoginDays(getInt("remember_login_days", defaultRememberLoginDays)),
 		AllowLanProbe:        getBool("allow_lan_probe", s.cfg.AllowLanProbe),
 		AuditRetentionDays:   getInt("audit_retention_days", 90),
 		AuditMaxRows:         getInt("audit_max_rows", 5000),
