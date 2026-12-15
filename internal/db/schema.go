@@ -88,6 +88,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			alias_name TEXT,
 			is_public INTEGER NOT NULL DEFAULT 1,
+			is_locked INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
@@ -103,6 +104,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			icon_url TEXT NOT NULL DEFAULT '',
 			is_public INTEGER NOT NULL DEFAULT 1,
 			is_pinned INTEGER NOT NULL DEFAULT 0,
+			is_locked INTEGER NOT NULL DEFAULT 0,
 			pin_source TEXT NOT NULL DEFAULT 'none',
 			rating INTEGER NOT NULL DEFAULT 0,
 			rating_source TEXT NOT NULL DEFAULT 'none',
@@ -153,6 +155,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			name TEXT NOT NULL,
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			is_default INTEGER NOT NULL DEFAULT 0,
+			is_locked INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
@@ -170,6 +173,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			accent_color TEXT NOT NULL DEFAULT '',
 			tile_style TEXT NOT NULL DEFAULT 'auto',
 			open_in_new_tab INTEGER NOT NULL DEFAULT 1,
+			is_locked INTEGER NOT NULL DEFAULT 0,
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -202,6 +206,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			show_search INTEGER NOT NULL DEFAULT 1,
 			show_clock INTEGER NOT NULL DEFAULT 0,
 			card_density TEXT NOT NULL DEFAULT 'comfortable',
+			shortcuts_json TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
 		`CREATE TABLE IF NOT EXISTS click_logs (
@@ -283,9 +288,14 @@ func (s *Store) ensureSQLiteSchema() error {
 		{"users", "oauth_sub", "TEXT"},
 		{"sessions", "device_note", "TEXT NOT NULL DEFAULT ''"},
 		{"groups", "alias_name", "TEXT"},
+		{"groups", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
+		{"bookmarks", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"dashboard_desktops", "is_default", "INTEGER NOT NULL DEFAULT 0"},
+		{"dashboard_desktops", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"dashboard_items", "tile_style", "TEXT NOT NULL DEFAULT 'auto'"},
 		{"dashboard_items", "open_in_new_tab", "INTEGER NOT NULL DEFAULT 1"},
+		{"dashboard_items", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
+		{"dashboard_settings", "shortcuts_json", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range colMigrations {
 		if err := s.addSQLiteColumnIfMissing(m.table, m.col, m.def); err != nil {
@@ -385,6 +395,7 @@ func (s *Store) migrateSQLiteBookmarksHealthCheck() error {
 		icon_url TEXT NOT NULL DEFAULT '',
 		is_public INTEGER NOT NULL DEFAULT 1,
 		is_pinned INTEGER NOT NULL DEFAULT 0,
+		is_locked INTEGER NOT NULL DEFAULT 0,
 		pin_source TEXT NOT NULL DEFAULT 'none',
 		rating INTEGER NOT NULL DEFAULT 0,
 		rating_source TEXT NOT NULL DEFAULT 'none',
@@ -404,11 +415,11 @@ func (s *Store) migrateSQLiteBookmarksHealthCheck() error {
 	}
 	if _, err := tx.Exec(`INSERT INTO bookmarks_new (
 		id, user_id, source_id, title, url, canonical_url, description, icon_url,
-		is_public, is_pinned, pin_source, rating, rating_source, rating_note, rated_at, rated_by,
+		is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note, rated_at, rated_by,
 		sort_order, health_status, health_code, health_error, last_checked_at, click_count, created_at, updated_at
 	) SELECT
 		id, user_id, source_id, title, url, canonical_url, description, icon_url,
-		is_public, is_pinned, pin_source, rating, rating_source, rating_note, rated_at, rated_by,
+		is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note, rated_at, rated_by,
 		sort_order, health_status, health_code, health_error, last_checked_at, click_count, created_at, updated_at
 	FROM bookmarks`); err != nil {
 		return fmt.Errorf("copy bookmarks to bookmarks_new: %w", err)
@@ -530,6 +541,7 @@ func (s *Store) ensureMySQLSchema() error {
 			sort_order INT NOT NULL DEFAULT 0,
 			alias_name VARCHAR(128) NULL,
 			is_public TINYINT(1) NOT NULL DEFAULT 1,
+			is_locked TINYINT(1) NOT NULL DEFAULT 0,
 			created_at VARCHAR(64) NOT NULL,
 			updated_at VARCHAR(64) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -544,6 +556,7 @@ func (s *Store) ensureMySQLSchema() error {
 			icon_url TEXT NOT NULL,
 			is_public TINYINT(1) NOT NULL DEFAULT 1,
 			is_pinned TINYINT(1) NOT NULL DEFAULT 0,
+			is_locked TINYINT(1) NOT NULL DEFAULT 0,
 			pin_source VARCHAR(24) NOT NULL DEFAULT 'none',
 			rating INT NOT NULL DEFAULT 0,
 			rating_source VARCHAR(24) NOT NULL DEFAULT 'none',
@@ -591,6 +604,7 @@ func (s *Store) ensureMySQLSchema() error {
 			name VARCHAR(128) NOT NULL,
 			sort_order INT NOT NULL DEFAULT 0,
 			is_default TINYINT(1) NOT NULL DEFAULT 0,
+			is_locked TINYINT(1) NOT NULL DEFAULT 0,
 			created_at VARCHAR(64) NOT NULL,
 			updated_at VARCHAR(64) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -607,6 +621,7 @@ func (s *Store) ensureMySQLSchema() error {
 			accent_color VARCHAR(32) NOT NULL DEFAULT '',
 			tile_style VARCHAR(32) NOT NULL DEFAULT 'auto',
 			open_in_new_tab TINYINT(1) NOT NULL DEFAULT 1,
+			is_locked TINYINT(1) NOT NULL DEFAULT 0,
 			sort_order INT NOT NULL DEFAULT 0,
 			created_at VARCHAR(64) NOT NULL,
 			updated_at VARCHAR(64) NOT NULL
@@ -636,6 +651,7 @@ func (s *Store) ensureMySQLSchema() error {
 			show_search TINYINT(1) NOT NULL DEFAULT 1,
 			show_clock TINYINT(1) NOT NULL DEFAULT 0,
 			card_density VARCHAR(32) NOT NULL DEFAULT 'comfortable',
+			shortcuts_json VARCHAR(4096) NOT NULL DEFAULT '',
 			updated_at VARCHAR(64) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS click_logs (
@@ -700,8 +716,22 @@ func (s *Store) ensureMySQLSchema() error {
 			return fmt.Errorf("mysql schema init failed: %w", err)
 		}
 	}
-	if err := s.addMySQLColumnIfMissing("sessions", "device_note", "VARCHAR(128) NOT NULL DEFAULT ''"); err != nil {
-		return err
+	mysqlCols := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"sessions", "device_note", "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{"groups", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
+		{"bookmarks", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
+		{"dashboard_desktops", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
+		{"dashboard_items", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
+		{"dashboard_settings", "shortcuts_json", "VARCHAR(4096) NOT NULL DEFAULT ''"},
+	}
+	for _, m := range mysqlCols {
+		if err := s.addMySQLColumnIfMissing(m.table, m.col, m.def); err != nil {
+			return err
+		}
 	}
 	return s.ensureDefaultCrons()
 }

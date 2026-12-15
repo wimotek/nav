@@ -191,10 +191,13 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/bookmarks/{id}/rating", s.handleRateBookmark)
 	mux.HandleFunc("DELETE /api/bookmarks/{id}/rating/lock", s.handleUnlockRating)
 	mux.HandleFunc("PUT /api/bookmarks/{id}/pin", s.handlePinBookmark)
+	mux.HandleFunc("PUT /api/bookmarks/{id}/lock", s.handleSetBookmarkLock)
+	mux.HandleFunc("PUT /api/bookmarks/{id}/icon", s.handleSetBookmarkIcon)
 	mux.HandleFunc("POST /api/bookmarks/{id}/probe", s.handleProbeBookmark)
 
 	mux.HandleFunc("POST /api/groups", s.handleCreateGroup)
 	mux.HandleFunc("PUT /api/groups/{id}", s.handleUpdateGroup)
+	mux.HandleFunc("PUT /api/groups/{id}/lock", s.handleSetGroupLock)
 	mux.HandleFunc("DELETE /api/groups/{id}", s.handleDeleteGroup)
 	mux.HandleFunc("POST /api/groups/{id}/detach", s.handleDetachGroup)
 
@@ -206,6 +209,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/dashboard/items", s.handleCreateDashboardItem)
 	mux.HandleFunc("POST /api/dashboard/items/from-bookmark", s.handleAddDashboardFromBookmark)
 	mux.HandleFunc("PUT /api/dashboard/items/{id}", s.handleUpdateDashboardItem)
+	mux.HandleFunc("PUT /api/dashboard/items/{id}/lock", s.handleSetDashboardItemLock)
+	mux.HandleFunc("PUT /api/dashboard/items/{id}/icon", s.handleSetDashboardItemIcon)
 	mux.HandleFunc("DELETE /api/dashboard/items/{id}", s.handleDeleteDashboardItem)
 	mux.HandleFunc("POST /api/dashboard/reorder", s.handleReorderDashboard)
 	mux.HandleFunc("PUT /api/dashboard/settings", s.handleUpdateDashboardSettings)

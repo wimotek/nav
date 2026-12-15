@@ -13,9 +13,11 @@ import {
   GripHorizontal,
   Home,
   Image as ImageIcon,
+  Keyboard,
   LayoutGrid,
   List,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Monitor,
@@ -26,10 +28,10 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
-  Sparkles,
   SquareStack,
   Star,
   Trash2,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
@@ -43,6 +45,10 @@ import {
   resolveIsLightBackdrop,
 } from '../lib/dashboardThemes';
 import { getPresetWallpaperImage } from '../lib/wallpaperAssets';
+import {
+  detectHorizontalSwipe,
+  type NavigationShortcutsConfig,
+} from '../lib/workspaceRules';
 import type {
   DashboardCardPalette,
   DashboardDesktop,
@@ -55,21 +61,36 @@ import type {
   PublicUser,
   ResolvedBookmark,
 } from '../types/nav';
+import { ConfirmDialog } from './ConfirmDialog';
 import { EndpointEditorList, EndpointIconStrip, type EndpointEditorItem } from './EndpointIcons';
+import { IconSvgEditor } from './IconSvgEditor';
 import { useToast } from './ToastProvider';
+
+export interface DesktopNavSignal {
+  seq: number;
+  kind: 'prev' | 'next' | 'index';
+  index?: number;
+}
 
 interface DesktopDashboardProps {
   user: PublicUser | null;
+  authReady?: boolean;
   locale: Locale;
   isDarkTheme: boolean;
   siteBookmarks: ResolvedBookmark[];
   mineBookmarks: ResolvedBookmark[];
   isDefaultView: boolean;
   immersiveMode: boolean;
+  shortcutsConfig?: NavigationShortcutsConfig;
+  desktopNavSignal?: DesktopNavSignal | null;
   onToggleImmersive: () => void;
   onChangeTemplate: (tpl: HomepageTemplate) => void;
   onUserUpdated: (user: PublicUser) => void;
   onOpenAuth: () => void;
+  onOpenShortcuts?: () => void;
+  onSyncShortcutsFromServer?: (rawJson: string) => void;
+  onOpenWorkbench?: () => void;
+  onOpenPublic?: () => void;
 }
 
 const DEFAULT_SETTINGS: DashboardSettings = {
@@ -144,19 +165,28 @@ function getHostname(url: string): string {
 
 export function DesktopDashboard({
   user,
+  authReady = true,
   locale,
   isDarkTheme,
   siteBookmarks,
   mineBookmarks,
   isDefaultView,
   immersiveMode,
+  shortcutsConfig,
+  desktopNavSignal,
   onToggleImmersive,
   onChangeTemplate,
   onUserUpdated,
   onOpenAuth,
+  onOpenShortcuts,
+  onSyncShortcutsFromServer,
+  onOpenWorkbench,
+  onOpenPublic,
 }: DesktopDashboardProps) {
   const toast = useToast();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const swipeTouchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const wheelSwipeLockRef = useRef<number>(0);
 
   const [desktops, setDesktops] = useState<DashboardDesktop[]>([]);
   const [activeDesktopId, setActiveDesktopId] = useState<number>(0);
@@ -179,6 +209,12 @@ export function DesktopDashboard({
   const [nowText, setNowText] = useState('');
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
 
+  // Confirm delete dialog state (replaces instant one-click delete!)
+  const [confirmTarget, setConfirmTarget] = useState<
+    { kind: 'card'; item: DashboardItem } | { kind: 'desktop'; item: DashboardDesktop } | null
+  >(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
   // Multi-Desktop Manager Popover / Modal
   const [desktopManagerOpen, setDesktopManagerOpen] = useState(false);
   const [newDesktopName, setNewDesktopName] = useState('');
@@ -197,8 +233,10 @@ export function DesktopDashboard({
   const [formTitle, setFormTitle] = useState('');
   const [formSubtitle, setFormSubtitle] = useState('');
   const [formIcon, setFormIcon] = useState('');
+  const [formIconSvg, setFormIconSvg] = useState('');
   const [formStyle, setFormStyle] = useState<DashboardTileStyle>('auto');
   const [formNewTab, setFormNewTab] = useState(true);
+  const [formLocked, setFormLocked] = useState(false);
   const [formFetching, setFormFetching] = useState(false);
   const [formSaving, setFormSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -223,6 +261,9 @@ export function DesktopDashboard({
       setItems(safeItems);
       const mergedSettings: DashboardSettings = { ...DEFAULT_SETTINGS, ...(res.settings || {}) };
       setSettings(mergedSettings);
+      if (mergedSettings.shortcuts_json && onSyncShortcutsFromServer) {
+        onSyncShortcutsFromServer(mergedSettings.shortcuts_json);
+      }
       setCustomWallpaperInput(
         mergedSettings.wallpaper_url && !mergedSettings.wallpaper_url.startsWith('data:image/')
           ? mergedSettings.wallpaper_url
@@ -238,18 +279,50 @@ export function DesktopDashboard({
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [toast, onSyncShortcutsFromServer]);
 
   useEffect(() => {
+    if (!authReady) return;
     void loadDashboard();
-  }, [loadDashboard, user?.id]);
+  }, [loadDashboard, user?.id, authReady]);
 
-  // Press "/" to focus desktop search bar when enabled, and Left/Right arrow to switch desktops
+  // Respond to global shortcut desktop navigation signals from App.tsx
+  useEffect(() => {
+    if (!desktopNavSignal || desktops.length === 0) return;
+    const idx = desktops.findIndex((d) => d.id === activeDesktopId);
+    if (desktopNavSignal.kind === 'prev') {
+      if (idx > 0) {
+        setSlideDirection(-1);
+        setActiveDesktopId(desktops[idx - 1].id);
+      }
+    } else if (desktopNavSignal.kind === 'next') {
+      if (idx >= 0 && idx < desktops.length - 1) {
+        setSlideDirection(1);
+        setActiveDesktopId(desktops[idx + 1].id);
+      }
+    } else if (desktopNavSignal.kind === 'index' && typeof desktopNavSignal.index === 'number') {
+      const target = desktops[desktopNavSignal.index];
+      if (target && target.id !== activeDesktopId) {
+        setSlideDirection(desktopNavSignal.index >= idx ? 1 : -1);
+        setActiveDesktopId(target.id);
+      }
+    }
+  }, [desktopNavSignal?.seq]);
+
+  // Press "/" to focus desktop search bar, "Escape" to exit reorder mode, and Left/Right arrows to switch desktops
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && reorderMode && !cardModalOpen && !settingsOpen && !desktopManagerOpen && !confirmTarget) {
+        e.preventDefault();
+        setReorderMode(false);
+        setDraggedId(null);
+        setDragOverId(null);
+        return;
+      }
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key === '/' && settings.show_search) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === '/' && !e.altKey && !e.ctrlKey && !e.metaKey && settings.show_search) {
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === 'ArrowRight' && desktops.length > 1 && !cardModalOpen && !settingsOpen && !desktopManagerOpen) {
@@ -268,7 +341,7 @@ export function DesktopDashboard({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settings.show_search, desktops, activeDesktopId, cardModalOpen, settingsOpen, desktopManagerOpen]);
+  }, [settings.show_search, desktops, activeDesktopId, cardModalOpen, settingsOpen, desktopManagerOpen, reorderMode, confirmTarget]);
 
   // Minimal clock updater
   useEffect(() => {
@@ -394,12 +467,35 @@ export function DesktopDashboard({
   }, [activeDesktopItems]);
 
   const requireSignedIn = (): boolean => {
+    if (!authReady) return false;
     if (!user || readOnly) {
       toast.info('请先登录账号以自定义个人多桌面与卡片');
       onOpenAuth();
       return false;
     }
     return true;
+  };
+
+  const handleHorizontalSwipeAction = (dir: 'left' | 'right') => {
+    if (!shortcutsConfig?.gestures.enabled) return;
+    if (cardModalOpen || settingsOpen || desktopManagerOpen || confirmTarget || reorderMode) return;
+    const idx = desktops.findIndex((d) => d.id === activeDesktopId);
+    if (dir === 'left') {
+      if (shortcutsConfig.gestures.swipeSwitchDesktop && idx >= 0 && idx < desktops.length - 1) {
+        setSlideDirection(1);
+        setActiveDesktopId(desktops[idx + 1].id);
+      } else if (shortcutsConfig.gestures.swipeCrossToWorkbench) {
+        if (onOpenWorkbench) onOpenWorkbench();
+        else onChangeTemplate('command');
+      }
+    } else if (dir === 'right') {
+      if (shortcutsConfig.gestures.swipeSwitchDesktop && idx > 0) {
+        setSlideDirection(-1);
+        setActiveDesktopId(desktops[idx - 1].id);
+      } else if (shortcutsConfig.gestures.swipeCrossToWorkbench && onOpenPublic) {
+        onOpenPublic();
+      }
+    }
   };
 
   const handleSelectDesktop = (targetId: number) => {
@@ -476,27 +572,31 @@ export function DesktopDashboard({
     }
   };
 
-  const handleDeleteDesktop = async (desktop: DashboardDesktop) => {
+  const handleToggleLockDesktop = async (desktop: DashboardDesktop) => {
     if (!requireSignedIn()) return;
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        deleted_id: number;
-        next_default_id: number;
-        desktops: DashboardDesktop[];
-      }>(`/api/dashboard/desktops/${desktop.id}`, {
-        method: 'DELETE',
-      });
+      const nextLocked = !desktop.is_locked;
+      const res = await apiRequest<{ desktop: DashboardDesktop; desktops: DashboardDesktop[] }>(
+        `/api/dashboard/desktops/${desktop.id}`,
+        {
+          method: 'PUT',
+          body: { is_locked: nextLocked },
+        },
+      );
       setDesktops(res.desktops);
-      setItems((prev) => prev.filter((it) => it.desktop_id !== desktop.id));
-      if (activeDesktopId === desktop.id) {
-        setSlideDirection(-1);
-        setActiveDesktopId(res.next_default_id);
-      }
-      toast.success(`已删除桌面「${desktop.name}」`);
+      toast.success(nextLocked ? `已锁定桌面「${desktop.name}」（禁止删除）` : `已解锁桌面「${desktop.name}」`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除桌面失败');
+      toast.error(err instanceof Error ? err.message : '更新桌面锁定状态失败');
     }
+  };
+
+  const handleRequestDeleteDesktop = (desktop: DashboardDesktop) => {
+    if (!requireSignedIn()) return;
+    if (desktop.is_locked) {
+      toast.warning(`桌面「${desktop.name}」已锁定禁止删除，请先解锁`);
+      return;
+    }
+    setConfirmTarget({ kind: 'desktop', item: desktop });
   };
 
   const openCreateModal = () => {
@@ -508,8 +608,10 @@ export function DesktopDashboard({
     setFormTitle('');
     setFormSubtitle('');
     setFormIcon('');
+    setFormIconSvg('');
     setFormStyle('auto');
     setFormNewTab(true);
+    setFormLocked(false);
     setFormError(null);
     setImportSearch('');
     setCardModalOpen(true);
@@ -538,8 +640,10 @@ export function DesktopDashboard({
     setFormTitle(item.title);
     setFormSubtitle(item.subtitle);
     setFormIcon(item.icon_url);
+    setFormIconSvg('');
     setFormStyle(item.tile_style);
     setFormNewTab(item.open_in_new_tab);
+    setFormLocked(Boolean(item.is_locked));
     setFormError(null);
     setCardModalOpen(true);
   };
@@ -615,8 +719,10 @@ export function DesktopDashboard({
               links: cleanedLinks,
               subtitle: formSubtitle.trim(),
               icon_url: formIcon.trim(),
+              icon_svg: formIconSvg.trim() || undefined,
               tile_style: formStyle,
               open_in_new_tab: formNewTab,
+              is_locked: formLocked,
             },
           },
         );
@@ -633,9 +739,11 @@ export function DesktopDashboard({
             links: cleanedLinks,
             subtitle: formSubtitle.trim(),
             icon_url: formIcon.trim(),
+            icon_svg: formIconSvg.trim() || undefined,
             tile_style: formStyle,
             open_in_new_tab: formNewTab,
-            auto_fetch: !formTitle.trim() || !formIcon.trim(),
+            is_locked: formLocked,
+            auto_fetch: !formTitle.trim() || (!formIcon.trim() && !formIconSvg.trim()),
           },
         });
         setItems((prev) => [...prev, res.item]);
@@ -676,31 +784,82 @@ export function DesktopDashboard({
     }
   };
 
-  const handleDeleteCard = async (item: DashboardItem) => {
+  const handleToggleLockCard = async (item: DashboardItem) => {
     if (!requireSignedIn()) return;
     try {
-      const res = await apiRequest<{ ok: boolean; desktops?: DashboardDesktop[] }>(`/api/dashboard/items/${item.id}`, {
-        method: 'DELETE',
+      const nextLocked = !item.is_locked;
+      const res = await apiRequest<{ item: DashboardItem }>(`/api/dashboard/items/${item.id}/lock`, {
+        method: 'PUT',
+        body: { is_locked: nextLocked },
       });
-      setItems((prev) => prev.filter((it) => it.id !== item.id));
-      if (res.desktops) setDesktops(res.desktops);
-      toast.success(`已移除卡片「${item.title}」`);
+      setItems((prev) => prev.map((it) => (it.id === res.item.id ? res.item : it)));
+      toast.success(nextLocked ? `已锁定卡片「${item.title}」（禁止删除）` : `已解锁卡片「${item.title}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新卡片锁定状态失败');
+    }
+  };
+
+  const handleRequestDeleteCard = (item: DashboardItem) => {
+    if (!requireSignedIn()) return;
+    if (item.is_locked) {
+      toast.warning(`卡片「${item.title}」已锁定禁止删除，请先解锁`);
+      return;
+    }
+    setConfirmTarget({ kind: 'card', item });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmTarget) return;
+    setConfirmBusy(true);
+    try {
+      if (confirmTarget.kind === 'card') {
+        const item = confirmTarget.item;
+        const res = await apiRequest<{ ok: boolean; desktops?: DashboardDesktop[] }>(`/api/dashboard/items/${item.id}`, {
+          method: 'DELETE',
+        });
+        setItems((prev) => prev.filter((it) => it.id !== item.id));
+        if (res.desktops) setDesktops(res.desktops);
+        toast.success(`已移除卡片「${item.title}」`);
+      } else {
+        const desktop = confirmTarget.item;
+        const res = await apiRequest<{
+          ok: boolean;
+          deleted_id: number;
+          next_default_id: number;
+          desktops: DashboardDesktop[];
+        }>(`/api/dashboard/desktops/${desktop.id}`, {
+          method: 'DELETE',
+        });
+        setDesktops(res.desktops);
+        setItems((prev) => prev.filter((it) => it.desktop_id !== desktop.id));
+        if (activeDesktopId === desktop.id) {
+          setSlideDirection(-1);
+          setActiveDesktopId(res.next_default_id);
+        }
+        toast.success(`已删除桌面「${desktop.name}」`);
+      }
+      setConfirmTarget(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
   const persistOrder = async (nextDesktopItems: DashboardItem[]) => {
+    const orderedIds = nextDesktopItems.map((it) => it.id);
     const otherItems = items.filter((it) => it.desktop_id !== activeDesktopId);
     setItems([...otherItems, ...nextDesktopItems]);
     if (!user || readOnly) return;
     setSavingOrder(true);
     try {
-      const res = await apiRequest<{ items: DashboardItem[] }>('/api/dashboard/reorder', {
+      const res = await apiRequest<{ items?: DashboardItem[] }>('/api/dashboard/reorder', {
         method: 'POST',
-        body: { ordered_ids: nextDesktopItems.map((it) => it.id), desktop_id: activeDesktopId },
+        body: { ordered_ids: orderedIds, ids: orderedIds, desktop_id: activeDesktopId },
       });
-      setItems(res.items);
+      if (Array.isArray(res.items) && res.items.length > 0) {
+        setItems(res.items);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '排序保存失败');
       await loadDashboard();
@@ -759,26 +918,36 @@ export function DesktopDashboard({
   ) => {
     if (!requireSignedIn()) return;
     const prevSettings = settings;
-    const { set_as_default: _ignoreDefault, apply_palette_to_all: _ignoreApplyAll, ...settingsFields } = patch;
+    const { set_as_default: nextDefaultFlag, apply_palette_to_all: _ignoreApplyAll, ...settingsFields } = patch;
     if (Object.keys(settingsFields).length > 0) {
       setSettings((curr) => ({ ...curr, ...settingsFields }));
     }
     setSavingSettings(true);
     try {
       const res = await apiRequest<{
-        settings: DashboardSettings;
+        settings?: DashboardSettings;
         items?: DashboardItem[];
-        is_default: boolean;
-        user: PublicUser;
+        is_default?: boolean;
+        user?: PublicUser;
       }>('/api/dashboard/settings', {
         method: 'PUT',
         body: patch,
       });
-      setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+      if (res.settings) {
+        setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+      }
       if (Array.isArray(res.items)) {
         setItems(res.items);
       }
-      onUserUpdated(res.user);
+      // CRITICAL GUARD: never wipe user state if backend omits res.user
+      if (res.user && typeof res.user.id === 'number') {
+        onUserUpdated(res.user);
+      } else if (typeof nextDefaultFlag === 'boolean' && user) {
+        onUserUpdated({
+          ...user,
+          homepage_template: nextDefaultFlag ? 'desktop' : 'command',
+        });
+      }
       if (successMsg) toast.success(successMsg);
     } catch (err) {
       setSettings(prevSettings);
@@ -841,12 +1010,14 @@ export function DesktopDashboard({
   const activeWallpaperSrc = showCustomWallpaper ? settings.wallpaper_url : presetWallpaperSrc;
   const hasCustomCardOverride = useMemo(() => items.some((it) => it.tile_style !== 'auto'), [items]);
 
-  const tileWidthClass =
+  const gridColumnsClass =
     settings.columns === 3
-      ? 'w-full sm:w-[calc(50%-10px)] lg:w-[calc(33.333%-14px)]'
+      ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
       : settings.columns === 5
-        ? 'w-full sm:w-[calc(50%-10px)] md:w-[calc(33.333%-14px)] xl:w-[calc(20%-16px)]'
-        : 'w-full sm:w-[calc(50%-10px)] lg:w-[calc(25%-15px)]';
+        ? 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
+        : settings.columns >= 6
+          ? 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6'
+          : 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4';
 
   const tileHeightClass = settings.card_density === 'compact' ? 'h-[72px]' : 'h-[84px]';
 
@@ -869,6 +1040,36 @@ export function DesktopDashboard({
       data-testid="personal-desktop"
       data-card-palette={settings.card_palette}
       data-wallpaper-preset={settings.wallpaper_preset}
+      onTouchStart={(e) => {
+        if (!shortcutsConfig?.gestures.enabled) return;
+        const touch = e.touches[0];
+        if (!touch) return;
+        swipeTouchStartRef.current = { x: touch.clientX, y: touch.clientY, t: Date.now() };
+      }}
+      onTouchEnd={(e) => {
+        if (!swipeTouchStartRef.current || !shortcutsConfig?.gestures.enabled) {
+          swipeTouchStartRef.current = null;
+          return;
+        }
+        const touch = e.changedTouches[0];
+        const start = swipeTouchStartRef.current;
+        swipeTouchStartRef.current = null;
+        if (!touch) return;
+        const dir = detectHorizontalSwipe({
+          deltaX: touch.clientX - start.x,
+          deltaY: touch.clientY - start.y,
+          thresholdPx: shortcutsConfig.gestures.swipeThresholdPx,
+        });
+        if (dir) handleHorizontalSwipeAction(dir);
+      }}
+      onWheel={(e) => {
+        if (!shortcutsConfig?.gestures.enabled) return;
+        if (Math.abs(e.deltaX) < 55 || Math.abs(e.deltaX) < Math.abs(e.deltaY) * 1.8) return;
+        const now = Date.now();
+        if (now - wheelSwipeLockRef.current < 550) return;
+        wheelSwipeLockRef.current = now;
+        handleHorizontalSwipeAction(e.deltaX > 0 ? 'left' : 'right');
+      }}
       className={`relative w-full overflow-hidden flex flex-col justify-between transition-colors duration-300 ${
         immersiveMode ? 'min-h-screen' : 'min-h-[calc(100vh-3.5rem)]'
       }`}
@@ -931,15 +1132,15 @@ export function DesktopDashboard({
         )}
       </div>
 
-      {/* Layer 2: Quiet Top Context Bar */}
-      <div className="relative z-20 max-w-[1220px] w-full mx-auto px-5 sm:px-8 pr-36 sm:pr-44 pt-5 pb-1 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+      {/* Layer 2: Quiet Full-Width Top Context Bar */}
+      <div className="relative z-20 w-full px-4 sm:px-6 lg:px-10 xl:px-14 pr-36 sm:pr-44 pt-5 pb-1 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center flex-wrap gap-2.5">
           {immersiveMode && (
             <button
               type="button"
               data-testid="show-topbar-btn"
               onClick={onToggleImmersive}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md transition-colors whitespace-nowrap ${
                 isLightBackdrop
                   ? 'bg-white/85 text-slate-700 border border-slate-200 hover:bg-white'
                   : 'bg-slate-900/70 text-slate-200 border border-white/12 hover:bg-slate-900/90'
@@ -951,41 +1152,65 @@ export function DesktopDashboard({
           )}
 
           {activeDesktop && (
-            <div
-              className={`inline-flex items-center gap-2 text-xs font-medium ${
-                isLightBackdrop ? 'text-slate-500' : 'text-slate-400'
+            <button
+              type="button"
+              data-testid="desktop-topleft-workbench-btn"
+              onClick={() => {
+                if (onOpenWorkbench) onOpenWorkbench();
+                else onChangeTemplate('command');
+              }}
+              title="点击一键切换到工作台（分类书签与分组管理）"
+              className={`group/wb inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-all whitespace-nowrap ${
+                isLightBackdrop
+                  ? 'bg-white/85 border-slate-200/90 text-slate-600 hover:bg-white hover:border-blue-400 hover:text-blue-700 shadow-xs'
+                  : 'bg-slate-900/70 border-white/12 text-slate-300 hover:bg-slate-900/90 hover:border-blue-400/50 hover:text-white shadow-xs'
               }`}
             >
-              <Monitor className="w-3.5 h-3.5 opacity-75" />
+              <Monitor className="w-3.5 h-3.5 opacity-80 shrink-0" />
               <span
                 data-testid="active-desktop-name"
-                className={`font-semibold ${isLightBackdrop ? 'text-slate-800' : 'text-slate-200'}`}
+                className={`font-semibold ${isLightBackdrop ? 'text-slate-900' : 'text-white'}`}
               >
                 {activeDesktop.name}
               </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{activeDesktopItems.length} 项</span>
-            </div>
-          )}
-
-          {reorderMode && (
-            <div
-              role="status"
-              className="inline-flex items-center gap-3 px-3.5 py-1.5 rounded-lg bg-blue-600/95 text-white text-xs font-medium shadow-lg backdrop-blur-md"
-            >
-              <span>排序管理模式 · 拖拽卡片或使用箭头调整顺序</span>
-              {savingOrder && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <button
-                type="button"
-                onClick={() => setReorderMode(false)}
-                className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 font-semibold whitespace-nowrap"
-              >
-                完成
-              </button>
-            </div>
+              <span aria-hidden="true" className="opacity-50">·</span>
+              <span className="font-mono tabular-nums opacity-80">{activeDesktopItems.length} 项</span>
+              <span aria-hidden="true" className="opacity-35">|</span>
+              <span className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 group-hover/wb:translate-x-0.5 transition-transform">
+                <PanelsTopLeft className="w-3.5 h-3.5 shrink-0" />
+                工作台
+              </span>
+            </button>
           )}
         </div>
       </div>
+
+      {/* Fixed High-Visibility Exit Bar when in Drag/Reorder Edit Mode */}
+      {reorderMode && (
+        <div
+          role="status"
+          data-testid="desktop-reorder-exit-bar"
+          className={`fixed left-1/2 -translate-x-1/2 z-40 inline-flex items-center gap-3 px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium shadow-2xl border border-blue-400/40 backdrop-blur-md max-w-[calc(100vw-2rem)] transition-[top] duration-200 ${
+            immersiveMode ? 'top-4' : 'top-[6.75rem]'
+          }`}
+        >
+          <span className="truncate">排序编辑模式 · 拖动卡片或点击箭头调整顺序</span>
+          {savingOrder && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+          <button
+            type="button"
+            data-testid="desktop-exit-reorder-btn"
+            onClick={() => {
+              setReorderMode(false);
+              setDraggedId(null);
+              setDragOverId(null);
+            }}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-white text-blue-700 hover:bg-blue-50 font-semibold whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <X className="w-3.5 h-3.5" />
+            退出编辑模式 (Esc)
+          </button>
+        </div>
+      )}
 
       {/* Top-Right Action (Only shown when desktop is NOT yet default or for guest sign-in; hidden once set as default) */}
       {((!readOnly && user && !isDefaultView) || readOnly) && (
@@ -1027,8 +1252,8 @@ export function DesktopDashboard({
         </div>
       )}
 
-      {/* Layer 3: Main Centered Canvas (Theme-Consistent Search + Animated Multi-Desktop Cards) */}
-      <main className="relative z-10 flex-1 flex flex-col items-center justify-center max-w-[1220px] w-full mx-auto px-5 sm:px-8 pt-6 pb-36 sm:pb-24">
+      {/* Layer 3: Full-Screen Adaptive Main Canvas (Theme-Consistent Search + Animated Multi-Desktop Cards) */}
+      <main className="relative z-10 flex-1 flex flex-col items-center justify-center w-full px-4 sm:px-6 lg:px-10 xl:px-14 pt-6 pb-36 sm:pb-24">
         {/* Optional Minimal Clock & Theme-Consistent Search Bar (Toggleable in Settings) */}
         {(settings.show_clock || settings.show_search) && (
           <div className="w-full max-w-2xl mx-auto mb-9 flex flex-col items-center gap-4">
@@ -1188,11 +1413,11 @@ export function DesktopDashboard({
 
         {/* Loading Skeleton */}
         {loading ? (
-          <div className="w-full flex flex-wrap justify-center gap-5">
+          <div className={`w-full grid ${gridColumnsClass} gap-4 sm:gap-5`}>
             {Array.from({ length: 8 }).map((_, idx) => (
               <div
                 key={idx}
-                className={`${tileWidthClass} ${tileHeightClass} rounded-xl animate-pulse border ${
+                className={`${tileHeightClass} rounded-xl animate-pulse border ${
                   isLightBackdrop ? 'bg-slate-200/70 border-slate-300/60' : 'bg-white/8 border-white/10'
                 }`}
               />
@@ -1249,7 +1474,10 @@ export function DesktopDashboard({
                   </div>
                 </div>
               ) : (
-                <div data-testid="desktop-card-grid" className="w-full flex flex-wrap justify-center gap-4 sm:gap-5">
+                <div
+                  data-testid="desktop-card-grid"
+                  className={`w-full grid ${gridColumnsClass} gap-4 sm:gap-5`}
+                >
                   {filteredItems.map((item, idx) => {
                     const styleCfg = resolveCardAppearance(item.tile_style, settings.card_palette, isLightBackdrop);
                     const isDragging = draggedId === item.id;
@@ -1267,16 +1495,21 @@ export function DesktopDashboard({
                       <div
                         key={item.id}
                         data-testid="desktop-card"
+                        data-card-id={item.id}
                         data-card-title={item.title}
                         data-tile-style={item.tile_style}
+                        data-locked={item.is_locked ? 'true' : 'false'}
                         draggable={reorderMode && !readOnly}
-                        onDragStart={() => {
+                        onDragStart={(e) => {
                           if (!reorderMode) return;
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', String(item.id));
                           setDraggedId(item.id);
                         }}
                         onDragOver={(e) => {
                           if (!reorderMode) return;
                           e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
                           if (dragOverId !== item.id) setDragOverId(item.id);
                         }}
                         onDragLeave={() => {
@@ -1290,7 +1523,7 @@ export function DesktopDashboard({
                           setDraggedId(null);
                           setDragOverId(null);
                         }}
-                        className={`${tileWidthClass} ${reorderMode ? 'h-[94px]' : tileHeightClass} group relative hover:z-30 focus-within:z-30 rounded-2xl overflow-visible transition-all duration-200 ${
+                        className={`w-full ${reorderMode ? 'h-[96px]' : tileHeightClass} group relative hover:z-30 focus-within:z-30 rounded-2xl overflow-visible transition-all duration-200 ${
                           styleCfg.cardClass
                         } ${
                           reorderMode
@@ -1315,6 +1548,9 @@ export function DesktopDashboard({
                               <p className={`text-sm font-semibold truncate flex-1 ${styleCfg.titleClass}`}>
                                 {item.title}
                               </p>
+                              {item.is_locked && (
+                                <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-label="已锁定" />
+                              )}
                               <span
                                 className={`text-[11px] font-mono tabular-nums shrink-0 px-1.5 py-0.5 rounded ${
                                   styleCfg.isLightCard
@@ -1379,9 +1615,25 @@ export function DesktopDashboard({
                               <div className="flex items-center gap-1">
                                 <button
                                   type="button"
+                                  data-testid={`desktop-card-lock-btn-${item.id}`}
+                                  onClick={() => void handleToggleLockCard(item)}
+                                  aria-label={`${item.is_locked ? '解锁' : '锁定禁删'} ${item.title}`}
+                                  title={item.is_locked ? '已锁定禁删（点击解锁）' : '锁定卡片禁删'}
+                                  className={`p-1 rounded-md transition-colors ${
+                                    item.is_locked
+                                      ? 'text-amber-500 bg-amber-500/15 hover:bg-amber-500/25'
+                                      : styleCfg.isLightCard
+                                        ? 'text-slate-600 hover:bg-slate-200/80'
+                                        : 'text-white/80 hover:bg-white/15'
+                                  }`}
+                                >
+                                  {item.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openEditModal(item)}
                                   aria-label={`编辑卡片 ${item.title}`}
-                                  title="编辑卡片 / 配色 / 移动桌面"
+                                  title="编辑卡片 / 图标 / 配色 / 移动桌面"
                                   className={`p-1 rounded-md transition-colors ${
                                     styleCfg.isLightCard
                                       ? 'text-slate-600 hover:bg-slate-200/80'
@@ -1392,10 +1644,12 @@ export function DesktopDashboard({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleDeleteCard(item)}
+                                  data-testid={`desktop-card-delete-btn-${item.id}`}
+                                  disabled={Boolean(item.is_locked)}
+                                  onClick={() => handleRequestDeleteCard(item)}
                                   aria-label={`移除卡片 ${item.title}`}
-                                  title="移除卡片"
-                                  className="p-1 rounded-md text-red-400 hover:bg-red-500/20 hover:text-red-300 transition-colors"
+                                  title={item.is_locked ? '卡片已锁定禁删，请先解锁' : '移除卡片'}
+                                  className="p-1 rounded-md text-red-400 hover:bg-red-500/20 hover:text-red-300 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -1426,6 +1680,12 @@ export function DesktopDashboard({
                                   <h3 className={`text-[15px] font-semibold leading-snug truncate ${styleCfg.titleClass}`}>
                                     {item.title}
                                   </h3>
+                                  {item.is_locked && (
+                                    <Lock
+                                      className="w-3 h-3 text-amber-400 shrink-0"
+                                      aria-label="已锁定禁删"
+                                    />
+                                  )}
                                   {item.health_status === 'degraded' && (
                                     <span
                                       title="部分线路不可达"
@@ -1698,6 +1958,19 @@ export function DesktopDashboard({
                           )}
                           <button
                             type="button"
+                            onClick={() => void handleToggleLockDesktop(d)}
+                            title={d.is_locked ? '已锁定禁删（点击解锁）' : '锁定桌面禁删'}
+                            aria-label={`${d.is_locked ? '解锁' : '锁定'}桌面 ${d.name}`}
+                            className={`p-1 rounded-md transition-colors ${
+                              d.is_locked
+                                ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/40'
+                                : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {d.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               setRenamingDesktopId(d.id);
                               setRenamingValue(d.name);
@@ -1711,10 +1984,11 @@ export function DesktopDashboard({
                           {desktops.length > 1 && (
                             <button
                               type="button"
-                              onClick={() => void handleDeleteDesktop(d)}
-                              title="删除桌面"
+                              disabled={Boolean(d.is_locked)}
+                              onClick={() => handleRequestDeleteDesktop(d)}
+                              title={d.is_locked ? '桌面已锁定，请先解锁后再删除' : '删除桌面'}
                               aria-label={`删除桌面 ${d.name}`}
-                              className="p-1 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                              className="p-1 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-30 disabled:cursor-not-allowed"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -1843,6 +2117,26 @@ export function DesktopDashboard({
         >
           {immersiveMode ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
         </button>
+
+        {onOpenShortcuts && (
+          <button
+            type="button"
+            data-testid="desktop-shortcuts-btn"
+            onClick={() => {
+              setLayoutMenuOpen(false);
+              onOpenShortcuts();
+            }}
+            aria-label="快捷键与手势设置"
+            title="自定义桌面快捷键与手势切换 (Alt+/)"
+            className={`w-11 h-11 flex items-center justify-center transition-colors border-r sm:border-r-0 sm:border-b ${
+              isLightBackdrop
+                ? 'border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+                : 'border-white/10 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            <Keyboard className="w-4 h-4" />
+          </button>
+        )}
 
         <button
           type="button"
@@ -2009,18 +2303,19 @@ export function DesktopDashboard({
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    图标地址（留空自动生成）
-                  </label>
-                  <input
-                    type="text"
-                    value={formIcon}
-                    onChange={(e) => setFormIcon(e.target.value)}
-                    placeholder="https://... 或 data:image/svg+xml..."
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-xs"
-                  />
-                </div>
+                <IconSvgEditor
+                  iconUrl={formIcon}
+                  iconSvg={formIconSvg}
+                  onChangeIconUrl={setFormIcon}
+                  onChangeIconSvg={setFormIconSvg}
+                  onAutoFetch={handleAutoFetchMeta}
+                  fetching={formFetching}
+                  mcpContext={{
+                    targetType: 'desktop_card',
+                    targetId: editingItem?.id ?? null,
+                    title: formTitle,
+                  }}
+                />
 
                 <div>
                   <div className="flex items-center justify-between mb-2">
@@ -2053,15 +2348,26 @@ export function DesktopDashboard({
                   </div>
                 </div>
 
-                <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={formNewTab}
-                    onChange={(e) => setFormNewTab(e.target.checked)}
-                    className="rounded border-slate-300 text-blue-600"
-                  />
-                  在新标签页中打开
-                </label>
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formNewTab}
+                      onChange={(e) => setFormNewTab(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-600"
+                    />
+                    在新标签页中打开
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs text-amber-700 dark:text-amber-400 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formLocked}
+                      onChange={(e) => setFormLocked(e.target.checked)}
+                      className="rounded border-slate-300 text-amber-600"
+                    />
+                    锁定禁删
+                  </label>
+                </div>
 
                 {formError && (
                   <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-lg px-3 py-2">
@@ -2208,6 +2514,7 @@ export function DesktopDashboard({
                   <button
                     type="button"
                     role="switch"
+                    aria-label="登录后默认进入个人桌面"
                     aria-checked={isDefaultView}
                     disabled={savingSettings}
                     onClick={handleToggleDefault}
@@ -2531,8 +2838,8 @@ export function DesktopDashboard({
               <div className="space-y-3">
                 <div>
                   <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">桌面每行卡片数</p>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[3, 4, 5].map((cols) => (
+                  <div className="grid grid-cols-4 gap-2">
+                    {[3, 4, 5, 6].map((cols) => (
                       <button
                         key={cols}
                         type="button"
@@ -2573,11 +2880,45 @@ export function DesktopDashboard({
                     ))}
                   </div>
                 </div>
+
+                {onOpenShortcuts && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      onOpenShortcuts();
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <Keyboard className="w-4 h-4 text-blue-500" />
+                    自定义快捷键与滑动手势
+                  </button>
+                )}
               </div>
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmTarget)}
+        title={
+          confirmTarget?.kind === 'desktop'
+            ? `确认删除桌面「${confirmTarget.item.name}」？`
+            : `确认移除卡片「${confirmTarget?.item.title || ''}」？`
+        }
+        description={
+          confirmTarget?.kind === 'desktop'
+            ? '删除桌面后，该桌面内的所有快捷卡片也将一并移除（不会删除书签库原记录）。如需保护桌面，可先点击锁图标锁定。'
+            : '移除后该卡片将从当前桌面中消失（原书签记录不受影响）。如需防误删，可先点击锁图标锁定卡片。'
+        }
+        confirmLabel="确认删除"
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmTarget(null);
+        }}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }

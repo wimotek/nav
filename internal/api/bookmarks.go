@@ -58,6 +58,7 @@ type ResolvedGroup struct {
 	EffectiveName string  `json:"effective_name"`
 	EffectiveIcon string  `json:"effective_icon"`
 	IsMounted     bool    `json:"is_mounted"`
+	IsLocked      bool    `json:"is_locked"`
 }
 
 type ResolvedBookmark struct {
@@ -74,6 +75,7 @@ type ResolvedBookmark struct {
 	IconURL              string             `json:"icon_url"`
 	IsPublic             bool               `json:"is_public"`
 	IsPinned             bool               `json:"is_pinned"`
+	IsLocked             bool               `json:"is_locked"`
 	PinSource            string             `json:"pin_source"`
 	Rating               int                `json:"rating"`
 	RatingSource         string             `json:"rating_source"`
@@ -94,7 +96,7 @@ type ResolvedBookmark struct {
 
 func (s *Server) listGroups(userID int64) []ResolvedGroup {
 	rows, err := s.store.SQL.Query(
-		`SELECT id, user_id, parent_id, name, icon, description, sort_order, source_group_id, alias_name
+		`SELECT id, user_id, parent_id, name, icon, description, sort_order, source_group_id, alias_name, is_locked
 		 FROM groups WHERE user_id = ? ORDER BY sort_order ASC, id ASC`, userID,
 	)
 	if err != nil {
@@ -107,7 +109,8 @@ func (s *Server) listGroups(userID int64) []ResolvedGroup {
 		var g ResolvedGroup
 		var parentID, srcID sql.NullInt64
 		var alias sql.NullString
-		if rows.Scan(&g.ID, &g.UserID, &parentID, &g.Name, &g.Icon, &g.Description, &g.SortOrder, &srcID, &alias) == nil {
+		var isLock int
+		if rows.Scan(&g.ID, &g.UserID, &parentID, &g.Name, &g.Icon, &g.Description, &g.SortOrder, &srcID, &alias, &isLock) == nil {
 			if parentID.Valid {
 				v := parentID.Int64
 				g.ParentID = &v
@@ -121,6 +124,7 @@ func (s *Server) listGroups(userID int64) []ResolvedGroup {
 				v := alias.String
 				g.AliasName = &v
 			}
+			g.IsLocked = isLock != 0
 			g.EffectiveName = g.Name
 			if g.AliasName != nil && *g.AliasName != "" {
 				g.EffectiveName = *g.AliasName
@@ -211,7 +215,7 @@ func (s *Server) getBookmarkGroupIDs(bookmarkID int64) []int64 {
 
 func (s *Server) listBookmarks(userID int64, publicOnly bool) []ResolvedBookmark {
 	q := `SELECT id, user_id, source_id, title, url, canonical_url, description, icon_url,
-	             is_public, is_pinned, pin_source, rating, rating_source, rating_note,
+	             is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note,
 	             rated_at, rated_by, sort_order, health_status, health_code, health_error,
 	             last_checked_at, click_count, created_at, updated_at
 	      FROM bookmarks WHERE user_id = ?`
@@ -272,11 +276,11 @@ func (s *Server) scanBookmarkRow(row interface {
 }) (ResolvedBookmark, error) {
 	var b ResolvedBookmark
 	var srcID, hCode sql.NullInt64
-	var isPub, isPin int
+	var isPub, isPin, isLock int
 	var ratedAt, ratedBy, hErr, lastChk sql.NullString
 	err := row.Scan(
 		&b.ID, &b.UserID, &srcID, &b.Title, &b.URL, &b.CanonicalURL, &b.Description, &b.IconURL,
-		&isPub, &isPin, &b.PinSource, &b.Rating, &b.RatingSource, &b.RatingNote,
+		&isPub, &isPin, &isLock, &b.PinSource, &b.Rating, &b.RatingSource, &b.RatingNote,
 		&ratedAt, &ratedBy, &b.SortOrder, &b.HealthStatus, &hCode, &hErr,
 		&lastChk, &b.ClickCount, &b.CreatedAt, &b.UpdatedAt,
 	)
@@ -290,6 +294,7 @@ func (s *Server) scanBookmarkRow(row interface {
 	}
 	b.IsPublic = isPub != 0
 	b.IsPinned = isPin != 0
+	b.IsLocked = isLock != 0
 	if ratedAt.Valid && ratedAt.String != "" {
 		v := ratedAt.String
 		b.RatedAt = &v
@@ -322,7 +327,7 @@ func (s *Server) scanBookmarkRow(row interface {
 func (s *Server) getRawBookmark(id int64) (*ResolvedBookmark, error) {
 	row := s.store.SQL.QueryRow(
 		`SELECT id, user_id, source_id, title, url, canonical_url, description, icon_url,
-		        is_public, is_pinned, pin_source, rating, rating_source, rating_note,
+		        is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note,
 		        rated_at, rated_by, sort_order, health_status, health_code, health_error,
 		        last_checked_at, click_count, created_at, updated_at
 		 FROM bookmarks WHERE id = ?`, id,
@@ -674,8 +679,10 @@ func (s *Server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
 		Links       []BookmarkEndpointInput `json:"links"`
 		Description string                  `json:"description"`
 		IconURL     string                  `json:"icon_url"`
+		IconSVG     string                  `json:"icon_svg"`
 		IsPublic    *bool                   `json:"is_public"`
 		IsPinned    bool                    `json:"is_pinned"`
+		IsLocked    bool                    `json:"is_locked"`
 		Rating      *int                    `json:"rating"`
 		RatingNote  string                  `json:"rating_note"`
 		GroupIDs    []int64                 `json:"group_ids"`
@@ -729,9 +736,10 @@ func (s *Server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
 			title = rawURL
 		}
 	}
-	iconURL := strings.TrimSpace(req.IconURL)
-	if iconURL == "" {
-		iconURL = generateInitialIconURI(title)
+	iconURL, iconErr := resolveIconInput(req.IconURL, req.IconSVG, title)
+	if iconErr != nil {
+		writeErr(w, http.StatusBadRequest, iconErr.Error())
+		return
 	}
 	isPub := 1
 	if req.IsPublic != nil && !*req.IsPublic {
@@ -742,6 +750,10 @@ func (s *Server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
 	if req.IsPinned {
 		isPin = 1
 		pinSrc = "manual"
+	}
+	isLock := 0
+	if req.IsLocked {
+		isLock = 1
 	}
 	rating := 0
 	ratingSrc := "none"
@@ -758,10 +770,10 @@ func (s *Server) handleCreateBookmark(w http.ResponseWriter, r *http.Request) {
 	var newID int64
 	err := s.store.WithWriteLock(func() error {
 		res, e := s.store.SQL.Exec(
-			`INSERT INTO bookmarks (user_id, title, url, canonical_url, description, icon_url, is_public, is_pinned, pin_source, rating, rating_source, rating_note, rated_at, rated_by, sort_order, health_status, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'unknown', ?, ?)`,
+			`INSERT INTO bookmarks (user_id, title, url, canonical_url, description, icon_url, is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note, rated_at, rated_by, sort_order, health_status, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'unknown', ?, ?)`,
 			targetUserID, title, rawURL, canonicalizeURL(rawURL), strings.TrimSpace(req.Description), iconURL,
-			isPub, isPin, pinSrc, rating, ratingSrc, strings.TrimSpace(req.RatingNote), ratedAt, ratedBy, now, now,
+			isPub, isPin, isLock, pinSrc, rating, ratingSrc, strings.TrimSpace(req.RatingNote), ratedAt, ratedBy, now, now,
 		)
 		if e != nil {
 			return e
@@ -868,8 +880,10 @@ func (s *Server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
 		Links              []BookmarkEndpointInput `json:"links"`
 		Description        *string                 `json:"description"`
 		IconURL            *string                 `json:"icon_url"`
+		IconSVG            *string                 `json:"icon_svg"`
 		IsPublic           *bool                   `json:"is_public"`
 		IsPinned           *bool                   `json:"is_pinned"`
+		IsLocked           *bool                   `json:"is_locked"`
 		Rating             *int                    `json:"rating"`
 		RatingNote         *string                 `json:"rating_note"`
 		UnlockManualRating bool                    `json:"unlock_manual_rating"`
@@ -902,8 +916,20 @@ func (s *Server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
 		desc = strings.TrimSpace(*req.Description)
 	}
 	iconURL := cur.IconURL
-	if req.IconURL != nil {
-		iconURL = strings.TrimSpace(*req.IconURL)
+	if req.IconSVG != nil && strings.TrimSpace(*req.IconSVG) != "" {
+		safeURI, svgErr := sanitizeSVGIcon(*req.IconSVG)
+		if svgErr != nil {
+			writeErr(w, http.StatusBadRequest, svgErr.Error())
+			return
+		}
+		iconURL = safeURI
+	} else if req.IconURL != nil {
+		safeURI, iconErr := resolveIconInput(*req.IconURL, "", title)
+		if iconErr != nil {
+			writeErr(w, http.StatusBadRequest, iconErr.Error())
+			return
+		}
+		iconURL = safeURI
 	}
 	isPub := 0
 	if cur.IsPublic {
@@ -928,6 +954,17 @@ func (s *Server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
 			isPin = 0
 		}
 		pinSrc = "manual"
+	}
+	isLock := 0
+	if cur.IsLocked {
+		isLock = 1
+	}
+	if req.IsLocked != nil {
+		if *req.IsLocked {
+			isLock = 1
+		} else {
+			isLock = 0
+		}
 	}
 	rating := cur.Rating
 	ratingSrc := cur.RatingSource
@@ -956,10 +993,10 @@ func (s *Server) handleUpdateBookmark(w http.ResponseWriter, r *http.Request) {
 	err = s.store.WithWriteLock(func() error {
 		_, e := s.store.SQL.Exec(
 			`UPDATE bookmarks SET source_id = NULL, title = ?, url = ?, canonical_url = ?, description = ?, icon_url = ?,
-			 is_public = ?, is_pinned = ?, pin_source = ?, rating = ?, rating_source = ?, rating_note = ?, sort_order = ?, updated_at = ?
+			 is_public = ?, is_pinned = ?, is_locked = ?, pin_source = ?, rating = ?, rating_source = ?, rating_note = ?, sort_order = ?, updated_at = ?
 			 WHERE id = ?`,
 			title, rawURL, canonicalizeURL(rawURL), desc, iconURL,
-			isPub, isPin, pinSrc, rating, ratingSrc, ratingNote, sortOrder, now, id,
+			isPub, isPin, isLock, pinSrc, rating, ratingSrc, ratingNote, sortOrder, now, id,
 		)
 		if e != nil {
 			return e
@@ -1178,6 +1215,88 @@ func (s *Server) handlePinBookmark(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"skipped": false, "bookmark": updated})
 }
 
+func (s *Server) handleSetBookmarkLock(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, ok := parsePathID(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "Invalid bookmark ID")
+		return
+	}
+	cur, err := s.getRawBookmark(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "Bookmark not found")
+		return
+	}
+	if !s.canEditBookmark(ctx.User, cur.UserID) {
+		writeErr(w, http.StatusForbidden, "Permission denied")
+		return
+	}
+	var req struct {
+		IsLocked bool `json:"is_locked"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	lockInt := 0
+	if req.IsLocked {
+		lockInt = 1
+	}
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`UPDATE bookmarks SET is_locked = ?, updated_at = ? WHERE id = ?`, lockInt, nowISO(), id)
+		return e
+	})
+	updated, _ := s.getRawBookmark(id)
+	writeJSON(w, http.StatusOK, map[string]any{"bookmark": updated})
+}
+
+func (s *Server) handleSetBookmarkIcon(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, ok := parsePathID(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "Invalid bookmark ID")
+		return
+	}
+	cur, err := s.getRawBookmark(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "Bookmark not found")
+		return
+	}
+	if !s.canEditBookmark(ctx.User, cur.UserID) {
+		writeErr(w, http.StatusForbidden, "Permission denied")
+		return
+	}
+	var req struct {
+		IconURL string `json:"icon_url"`
+		IconSVG string `json:"icon_svg"`
+	}
+	if err := decodeJSON(r, &req, 128*1024); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	safeURI, iconErr := resolveIconInput(req.IconURL, req.IconSVG, "")
+	if iconErr != nil || safeURI == "" {
+		msg := "请提供有效的图标地址或 SVG 代码"
+		if iconErr != nil {
+			msg = iconErr.Error()
+		}
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`UPDATE bookmarks SET icon_url = ?, updated_at = ? WHERE id = ?`, safeURI, nowISO(), id)
+		return e
+	})
+	updated, _ := s.getRawBookmark(id)
+	writeJSON(w, http.StatusOK, map[string]any{"bookmark": updated})
+}
+
 func (s *Server) handleDeleteBookmark(w http.ResponseWriter, r *http.Request) {
 	ctx, ok := s.requireAuth(w, r)
 	if !ok {
@@ -1197,6 +1316,10 @@ func (s *Server) handleDeleteBookmark(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "Permission denied")
 		return
 	}
+	if cur.IsLocked {
+		writeErr(w, http.StatusForbidden, "该书签已锁定禁止删除，请先解锁")
+		return
+	}
 	_ = s.store.WithWriteLock(func() error {
 		_, _ = s.store.SQL.Exec(`DELETE FROM bookmark_groups WHERE bookmark_id = ?`, id)
 		_, _ = s.store.SQL.Exec(`DELETE FROM bookmark_links WHERE bookmark_id = ?`, id)
@@ -1212,11 +1335,20 @@ func (s *Server) handleReorderBookmarks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Scope string  `json:"scope"`
-		IDs   []int64 `json:"ids"`
+		Scope      string  `json:"scope"`
+		OrderedIDs []int64 `json:"ordered_ids"`
+		IDs        []int64 `json:"ids"`
 	}
 	if err := decodeJSON(r, &req, 65536); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	ids := req.OrderedIDs
+	if len(ids) == 0 {
+		ids = req.IDs
+	}
+	if len(ids) == 0 {
+		writeErr(w, http.StatusBadRequest, "ordered_ids or ids is required")
 		return
 	}
 	targetUID := ctx.User.ID
@@ -1227,9 +1359,10 @@ func (s *Server) handleReorderBookmarks(w http.ResponseWriter, r *http.Request) 
 		}
 		targetUID = 0
 	}
+	now := nowISO()
 	_ = s.store.WithWriteLock(func() error {
-		for idx, id := range req.IDs {
-			_, _ = s.store.SQL.Exec(`UPDATE bookmarks SET sort_order = ? WHERE id = ? AND user_id = ?`, idx+1, id, targetUID)
+		for idx, id := range ids {
+			_, _ = s.store.SQL.Exec(`UPDATE bookmarks SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?`, idx+1, now, id, targetUID)
 		}
 		return nil
 	})
@@ -1424,6 +1557,7 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 		Description *string `json:"description"`
 		AliasName   *string `json:"alias_name"`
 		SortOrder   *int    `json:"sort_order"`
+		IsLocked    *bool   `json:"is_locked"`
 	}
 	if err := decodeJSON(r, &req, 16384); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
@@ -1445,7 +1579,57 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 		if req.SortOrder != nil {
 			_, _ = s.store.SQL.Exec(`UPDATE groups SET sort_order = ?, updated_at = ? WHERE id = ?`, *req.SortOrder, nowISO(), id)
 		}
+		if req.IsLocked != nil {
+			lockInt := 0
+			if *req.IsLocked {
+				lockInt = 1
+			}
+			_, _ = s.store.SQL.Exec(`UPDATE groups SET is_locked = ?, updated_at = ? WHERE id = ?`, lockInt, nowISO(), id)
+		}
 		return nil
+	})
+	for _, g := range s.listGroups(ownerUID) {
+		if g.ID == id {
+			writeJSON(w, http.StatusOK, map[string]any{"group": g})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSetGroupLock(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, ok := parsePathID(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "Invalid group ID")
+		return
+	}
+	var ownerUID int64
+	if err := s.store.SQL.QueryRow(`SELECT user_id FROM groups WHERE id = ?`, id).Scan(&ownerUID); err != nil {
+		writeErr(w, http.StatusNotFound, "Group not found")
+		return
+	}
+	if !s.canEditBookmark(ctx.User, ownerUID) {
+		writeErr(w, http.StatusForbidden, "Permission denied")
+		return
+	}
+	var req struct {
+		IsLocked bool `json:"is_locked"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	lockInt := 0
+	if req.IsLocked {
+		lockInt = 1
+	}
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`UPDATE groups SET is_locked = ?, updated_at = ? WHERE id = ?`, lockInt, nowISO(), id)
+		return e
 	})
 	for _, g := range s.listGroups(ownerUID) {
 		if g.ID == id {
@@ -1493,12 +1677,17 @@ func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ownerUID int64
-	if err := s.store.SQL.QueryRow(`SELECT user_id FROM groups WHERE id = ?`, id).Scan(&ownerUID); err != nil {
+	var isLocked int
+	if err := s.store.SQL.QueryRow(`SELECT user_id, is_locked FROM groups WHERE id = ?`, id).Scan(&ownerUID, &isLocked); err != nil {
 		writeErr(w, http.StatusNotFound, "Group not found")
 		return
 	}
 	if !s.canEditBookmark(ctx.User, ownerUID) {
 		writeErr(w, http.StatusForbidden, "Permission denied")
+		return
+	}
+	if isLocked != 0 {
+		writeErr(w, http.StatusForbidden, "该分组已锁定禁止删除，请先解锁")
 		return
 	}
 	_ = s.store.WithWriteLock(func() error {

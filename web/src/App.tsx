@@ -1,14 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Globe, LogIn, LogOut, Moon, Sun } from 'lucide-react';
+import { ArrowUp, Globe, Keyboard, LogIn, LogOut, Moon, Sun } from 'lucide-react';
 import { AdminConsoleView } from './components/AdminConsoleView';
 import { AuthModal } from './components/AuthModal';
+import { type DesktopNavSignal } from './components/DesktopDashboard';
 import { ImportExportView } from './components/ImportExportView';
 import { PortalWorkspace } from './components/PortalWorkspace';
 import { PublicProfileView } from './components/PublicProfileView';
 import { SetupWizardView } from './components/SetupWizardView';
+import { ShortcutGestureModal } from './components/ShortcutGestureModal';
 import { ToastProvider, useToast } from './components/ToastProvider';
 import { t } from './i18n/translations';
 import { apiRequest, setAuthToken } from './lib/api';
+import {
+  DEFAULT_NAVIGATION_SHORTCUTS,
+  matchDesktopDigitShortcut,
+  matchesShortcutEvent,
+  normalizeNavigationShortcutsConfig,
+  type NavigationShortcutsConfig,
+} from './lib/workspaceRules';
 import type {
   HomepageTemplate,
   Locale,
@@ -20,6 +29,17 @@ import type {
 } from './types/nav';
 
 type AppPage = 'portal' | 'profile' | 'tools' | 'admin' | 'setup';
+const SHORTCUTS_STORAGE_KEY = 'nav_shortcuts_config_v1';
+
+function loadCachedShortcuts(): NavigationShortcutsConfig {
+  try {
+    const raw = localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+    if (!raw) return DEFAULT_NAVIGATION_SHORTCUTS;
+    return normalizeNavigationShortcutsConfig(JSON.parse(raw));
+  } catch {
+    return DEFAULT_NAVIGATION_SHORTCUTS;
+  }
+}
 
 function normalizeTemplate(raw?: string | null): HomepageTemplate {
   if (raw === 'command' || raw === 'bento' || raw === 'directory' || raw === 'compact' || raw === 'desktop') {
@@ -53,6 +73,7 @@ function NavAppShell() {
   const [profileUsername, setProfileUsername] = useState<string>(initialRoute.profileUser);
   const [activeCustomDomain, setActiveCustomDomain] = useState<string | null>(initialRoute.queryDomain);
   const [user, setUser] = useState<PublicUser | null>(null);
+  const [authBootstrapped, setAuthBootstrapped] = useState(false);
   const [site, setSite] = useState<SiteInfo | null>(null);
 
   const [siteGroups, setSiteGroups] = useState<ResolvedGroup[]>([]);
@@ -62,11 +83,14 @@ function NavAppShell() {
 
   const [scope, setScope] = useState<ScopeType>('site');
   const [template, setTemplate] = useState<HomepageTemplate>('desktop');
-  // Personal Desktop hides the top bar by default; users can expand it via "显示顶栏"
   const [immersiveMode, setImmersiveMode] = useState(true);
   const [searchIncludeSite, setSearchIncludeSite] = useState(true);
 
-  // Default to dark theme unless user explicitly chose light
+  const [shortcutsConfig, setShortcutsConfig] = useState<NavigationShortcutsConfig>(loadCachedShortcuts);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [savingShortcuts, setSavingShortcuts] = useState(false);
+  const [desktopNavSignal, setDesktopNavSignal] = useState<DesktopNavSignal | null>(null);
+
   const [dark, setDark] = useState<boolean>(() => {
     try {
       return localStorage.getItem('nav_theme') !== 'light';
@@ -86,7 +110,12 @@ function NavAppShell() {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  // Sync Tailwind v4 .dark class on <html>
+  const safeUpdateUser = useCallback((nextUser?: PublicUser | null) => {
+    if (nextUser && typeof nextUser.id === 'number') {
+      setUser(nextUser);
+    }
+  }, []);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     try {
@@ -171,7 +200,6 @@ function NavAppShell() {
         setSearchIncludeSite(meRes.user.search_include_site);
       }
 
-      // Check real Host header custom domain routing when landing on root without explicit ?domain=
       const parsed = parseInitialRoute();
       if (!parsed.queryDomain && parsed.page === 'portal' && meRes.site.initialized) {
         try {
@@ -188,6 +216,8 @@ function NavAppShell() {
       await refreshNavData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '初始化数据加载失败');
+    } finally {
+      setAuthBootstrapped(true);
     }
   }, [refreshNavData, toast]);
 
@@ -197,6 +227,7 @@ function NavAppShell() {
 
   const handleAuthenticated = async (authedUser: PublicUser) => {
     setUser(authedUser);
+    setAuthBootstrapped(true);
     setScope(authedUser.default_scope);
     const nextTpl = normalizeTemplate(authedUser.homepage_template);
     setTemplate(nextTpl);
@@ -207,9 +238,8 @@ function NavAppShell() {
     try {
       await refreshNavData();
     } catch {
-      // Non-fatal: keep login completion responsive
+      // Non-fatal
     }
-    // Stay on custom domain page if viewing one (it will auto-upgrade to full personal collection for the owner!)
     if (page === 'setup') {
       navigateTo('portal');
     } else if (!activeCustomDomain && page !== 'admin' && page !== 'tools' && page !== 'profile') {
@@ -236,11 +266,11 @@ function NavAppShell() {
     const nextDark = !dark;
     setDark(nextDark);
     if (user) {
-      void apiRequest<{ user: PublicUser }>('/api/me', {
+      void apiRequest<{ user?: PublicUser }>('/api/me', {
         method: 'PUT',
         body: { theme: nextDark ? 'dark' : 'light' },
       })
-        .then((res) => setUser(res.user))
+        .then((res) => safeUpdateUser(res.user))
         .catch(() => {
           // ignore
         });
@@ -268,6 +298,27 @@ function NavAppShell() {
     }
   };
 
+  const handleSwitchToDesktop = useCallback(() => {
+    navigateTo('portal');
+    setTemplate('desktop');
+    setScope(user ? 'mine' : 'site');
+    setImmersiveMode(true);
+  }, [navigateTo, user]);
+
+  const handleSwitchToWorkbench = useCallback(() => {
+    navigateTo('portal');
+    setTemplate('command');
+    setScope(user ? 'mine' : 'site');
+    setImmersiveMode(false);
+  }, [navigateTo, user]);
+
+  const handleSwitchToPublic = useCallback(() => {
+    navigateTo('portal');
+    setTemplate('command');
+    setScope('site');
+    setImmersiveMode(false);
+  }, [navigateTo]);
+
   const handleSetDefaultTemplate = async (nextTpl: HomepageTemplate) => {
     setTemplate(nextTpl);
     if (!user) {
@@ -275,11 +326,11 @@ function NavAppShell() {
       return;
     }
     try {
-      const res = await apiRequest<{ user: PublicUser }>('/api/me', {
+      const res = await apiRequest<{ user?: PublicUser }>('/api/me', {
         method: 'PUT',
         body: { homepage_template: nextTpl },
       });
-      setUser(res.user);
+      safeUpdateUser(res.user);
       const labelMap: Record<HomepageTemplate, string> = {
         desktop: t(locale, 'templateDesktop'),
         command: t(locale, 'templateCommand'),
@@ -297,16 +348,130 @@ function NavAppShell() {
     setSearchIncludeSite(val);
     if (user) {
       try {
-        const res = await apiRequest<{ user: PublicUser }>('/api/me', {
+        const res = await apiRequest<{ user?: PublicUser }>('/api/me', {
           method: 'PUT',
           body: { search_include_site: val },
         });
-        setUser(res.user);
+        safeUpdateUser(res.user);
       } catch {
         // ignore
       }
     }
   };
+
+  const syncShortcutsFromServer = useCallback((rawJson?: string | null) => {
+    if (!rawJson || !rawJson.trim()) return;
+    try {
+      const normalized = normalizeNavigationShortcutsConfig(JSON.parse(rawJson));
+      setShortcutsConfig(normalized);
+      localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSaveShortcuts = async (next: NavigationShortcutsConfig) => {
+    const normalized = normalizeNavigationShortcutsConfig(next);
+    setShortcutsConfig(normalized);
+    try {
+      localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // ignore
+    }
+    if (user) {
+      setSavingShortcuts(true);
+      try {
+        const res = await apiRequest<{ user?: PublicUser }>('/api/dashboard/settings', {
+          method: 'PUT',
+          body: { shortcuts_json: JSON.stringify(normalized) },
+        });
+        safeUpdateUser(res.user);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '云端同步快捷键失败，已保存在本地');
+        setSavingShortcuts(false);
+        return;
+      } finally {
+        setSavingShortcuts(false);
+      }
+    }
+    toast.success('快捷键与手势设置已保存');
+    setShortcutsModalOpen(false);
+  };
+
+  useEffect(() => {
+    if (!shortcutsConfig.enabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (authModalOpen || shortcutsModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (matchesShortcutEvent(shortcutsConfig.bindings.openShortcutGuide, e)) {
+        e.preventDefault();
+        setShortcutsModalOpen(true);
+        return;
+      }
+      if (matchesShortcutEvent(shortcutsConfig.bindings.switchToDesktop, e)) {
+        e.preventDefault();
+        handleSwitchToDesktop();
+        return;
+      }
+      if (matchesShortcutEvent(shortcutsConfig.bindings.switchToWorkbench, e)) {
+        e.preventDefault();
+        handleSwitchToWorkbench();
+        return;
+      }
+      if (matchesShortcutEvent(shortcutsConfig.bindings.switchToPublic, e)) {
+        e.preventDefault();
+        handleSwitchToPublic();
+        return;
+      }
+      if (matchesShortcutEvent(shortcutsConfig.bindings.prevDesktop, e)) {
+        e.preventDefault();
+        if (page !== 'portal' || template !== 'desktop') {
+          handleSwitchToDesktop();
+        }
+        setDesktopNavSignal((prev) => ({ seq: (prev?.seq || 0) + 1, kind: 'prev' }));
+        return;
+      }
+      if (matchesShortcutEvent(shortcutsConfig.bindings.nextDesktop, e)) {
+        e.preventDefault();
+        if (page !== 'portal' || template !== 'desktop') {
+          handleSwitchToDesktop();
+        }
+        setDesktopNavSignal((prev) => ({ seq: (prev?.seq || 0) + 1, kind: 'next' }));
+        return;
+      }
+      if (shortcutsConfig.enableDesktopDigitKeys) {
+        const idx = matchDesktopDigitShortcut(e);
+        if (idx !== null) {
+          e.preventDefault();
+          if (page !== 'portal' || template !== 'desktop') {
+            handleSwitchToDesktop();
+          }
+          setDesktopNavSignal((prev) => ({ seq: (prev?.seq || 0) + 1, kind: 'index', index: idx }));
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    authModalOpen,
+    shortcutsModalOpen,
+    shortcutsConfig,
+    page,
+    template,
+    handleSwitchToDesktop,
+    handleSwitchToWorkbench,
+    handleSwitchToPublic,
+  ]);
 
   const cycleLocale = () => {
     const order: Locale[] = ['zh-CN', 'en-US', 'ja-JP'];
@@ -319,11 +484,10 @@ function NavAppShell() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Strict 3-Zone Top Bar Contract (Full-Screen Adaptive Width) */}
       {!hideChrome && (
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm">
-          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-8">
-            {/* Zone 1: Single-line Brand Wordmark */}
+          <div className="w-full px-4 sm:px-6 lg:px-8 xl:px-10 h-14 flex items-center justify-between gap-6">
             <button
               type="button"
               onClick={() => navigateTo('portal')}
@@ -332,7 +496,6 @@ function NavAppShell() {
               {site?.site_name || 'nav'}
             </button>
 
-            {/* Zone 2: 4 Clean Single-Line Nav Links */}
             <nav aria-label="Main Navigation" className="hidden md:flex items-center gap-6 text-sm font-medium">
               <button
                 type="button"
@@ -386,8 +549,17 @@ function NavAppShell() {
               </button>
             </nav>
 
-            {/* Zone 3: Theme, Language & Primary Account Action */}
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShortcutsModalOpen(true)}
+                aria-label="快捷键与手势设置"
+                title={`快捷键与手势 (${shortcutsConfig.bindings.openShortcutGuide})`}
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Keyboard className="w-4 h-4" />
+              </button>
+
               <button
                 type="button"
                 onClick={cycleLocale}
@@ -440,7 +612,6 @@ function NavAppShell() {
             </div>
           </div>
 
-          {/* Mobile compact secondary nav row */}
           <nav
             aria-label="Mobile Navigation"
             className="md:hidden border-t border-slate-100 dark:border-slate-800 px-4 py-1.5 flex items-center justify-around text-xs font-medium"
@@ -500,6 +671,7 @@ function NavAppShell() {
         {page === 'portal' && (
           <PortalWorkspace
             user={user}
+            authReady={authBootstrapped}
             locale={locale}
             isDarkTheme={dark}
             siteGroups={siteGroups}
@@ -511,17 +683,21 @@ function NavAppShell() {
             defaultTemplate={user ? normalizeTemplate(user.homepage_template) : null}
             immersiveMode={immersiveMode}
             searchIncludeSite={searchIncludeSite}
+            shortcutsConfig={shortcutsConfig}
+            desktopNavSignal={desktopNavSignal}
             onChangeScope={setScope}
             onChangeTemplate={handleChangeTemplate}
             onSetDefaultTemplate={handleSetDefaultTemplate}
             onToggleImmersive={() => setImmersiveMode((v) => !v)}
-            onUserUpdated={(nextUser) => {
-              setUser(nextUser);
-            }}
+            onUserUpdated={safeUpdateUser}
             onToggleSearchIncludeSite={handleToggleSearchIncludeSite}
             onRefresh={refreshNavData}
             onOpenAuth={() => setAuthModalOpen(true)}
             onVisitProfile={(uname) => navigateTo('profile', uname)}
+            onOpenShortcuts={() => setShortcutsModalOpen(true)}
+            onSyncShortcutsFromServer={syncShortcutsFromServer}
+            onSwitchToWorkbench={handleSwitchToWorkbench}
+            onSwitchToPublic={handleSwitchToPublic}
           />
         )}
 
@@ -560,7 +736,7 @@ function NavAppShell() {
             site={site}
             locale={locale}
             onUserUpdated={(nextUser) => {
-              setUser(nextUser);
+              safeUpdateUser(nextUser);
               setScope(nextUser.default_scope);
               setTemplate(normalizeTemplate(nextUser.homepage_template));
               setSearchIncludeSite(nextUser.search_include_site);
@@ -587,17 +763,27 @@ function NavAppShell() {
         )}
       </div>
 
-      {/* Quiet Enterprise Footer (hidden in full-bleed Personal Desktop) */}
+      {/* Neutral Adaptive Footer (hidden in full-bleed Personal Desktop) */}
       {!isDesktopPortal && (
         <footer className="border-t border-slate-200/80 dark:border-slate-800/80 mt-10">
-          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span>{site?.site_name || 'nav'} · Enterprise Navigation Portal</span>
+          <div className="w-full px-4 sm:px-6 lg:px-8 xl:px-10 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span>{site?.site_name || 'nav'} · 导航工作台</span>
             <div className="flex items-center gap-4">
-              <button type="button" onClick={() => navigateTo('profile', 'alice')} className="hover:text-slate-900 dark:hover:text-white">
-                /alice 公开示例
+              <button
+                type="button"
+                onClick={() => setShortcutsModalOpen(true)}
+                className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white transition-colors"
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+                快捷键与手势
               </button>
-              <button type="button" onClick={() => navigateTo('tools')} className="hover:text-slate-900 dark:hover:text-white">
-                导入与导出
+              <button
+                type="button"
+                onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+                className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white transition-colors"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+                返回顶部
               </button>
             </div>
           </div>
@@ -609,6 +795,14 @@ function NavAppShell() {
         site={site}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
+      />
+
+      <ShortcutGestureModal
+        open={shortcutsModalOpen}
+        config={shortcutsConfig}
+        saving={savingShortcuts}
+        onClose={() => setShortcutsModalOpen(false)}
+        onSave={handleSaveShortcuts}
       />
     </div>
   );

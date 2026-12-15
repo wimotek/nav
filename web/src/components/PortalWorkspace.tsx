@@ -1,24 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   ArrowUpDown,
   Check,
+  ChevronDown,
   ChevronRight,
   Folder,
+  FolderOpen,
   FolderPlus,
   Globe,
   Home,
+  Keyboard,
   LayoutDashboard,
   LayoutGrid,
   Link2,
   List,
-  Loader2,
+  Lock,
   PanelsTopLeft,
   Plus,
   Search,
   ShieldCheck,
-  Sparkles,
   SquareStack,
   Star,
+  Trash2,
   Unlink,
   Unlock,
   User,
@@ -27,6 +31,13 @@ import {
 import { t } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
 import { compareBookmarks, getRatingSourceFullLabel } from '../lib/qualitySort';
+import {
+  computeExpandedTreeIdsForActiveGroup,
+  detectHorizontalSwipe,
+  toggleAccordionGroup,
+  toggleTreeNodeExpanded,
+  type NavigationShortcutsConfig,
+} from '../lib/workspaceRules';
 import type {
   BookmarkSortMode,
   HomepageTemplate,
@@ -37,12 +48,15 @@ import type {
   ScopeType,
 } from '../types/nav';
 import { BookmarkCard } from './BookmarkCard';
-import { DesktopDashboard } from './DesktopDashboard';
+import { ConfirmDialog } from './ConfirmDialog';
+import { DesktopDashboard, type DesktopNavSignal } from './DesktopDashboard';
 import { EndpointEditorList, type EndpointEditorItem } from './EndpointIcons';
+import { IconSvgEditor } from './IconSvgEditor';
 import { useToast } from './ToastProvider';
 
 interface PortalWorkspaceProps {
   user: PublicUser | null;
+  authReady?: boolean;
   locale: Locale;
   isDarkTheme: boolean;
   siteGroups: ResolvedGroup[];
@@ -54,6 +68,8 @@ interface PortalWorkspaceProps {
   defaultTemplate: HomepageTemplate | null;
   immersiveMode: boolean;
   searchIncludeSite: boolean;
+  shortcutsConfig?: NavigationShortcutsConfig;
+  desktopNavSignal?: DesktopNavSignal | null;
   onChangeScope: (scope: ScopeType) => void;
   onChangeTemplate: (tpl: HomepageTemplate) => void;
   onSetDefaultTemplate: (tpl: HomepageTemplate) => Promise<void>;
@@ -63,10 +79,15 @@ interface PortalWorkspaceProps {
   onRefresh: () => Promise<void>;
   onOpenAuth: () => void;
   onVisitProfile: (username: string) => void;
+  onOpenShortcuts?: () => void;
+  onSyncShortcutsFromServer?: (rawJson: string) => void;
+  onSwitchToWorkbench?: () => void;
+  onSwitchToPublic?: () => void;
 }
 
 export function PortalWorkspace({
   user,
+  authReady = true,
   locale,
   isDarkTheme,
   siteGroups,
@@ -78,6 +99,8 @@ export function PortalWorkspace({
   defaultTemplate,
   immersiveMode,
   searchIncludeSite,
+  shortcutsConfig,
+  desktopNavSignal,
   onChangeScope,
   onChangeTemplate,
   onSetDefaultTemplate,
@@ -87,15 +110,36 @@ export function PortalWorkspace({
   onRefresh,
   onOpenAuth,
   onVisitProfile,
+  onOpenShortcuts,
+  onSyncShortcutsFromServer,
+  onSwitchToWorkbench,
+  onSwitchToPublic,
 }: PortalWorkspaceProps) {
   const toast = useToast();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const swipeTouchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const prevSortModeRef = useRef<BookmarkSortMode>('quality');
+
   const [query, setQuery] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [sortMode, setSortMode] = useState<BookmarkSortMode>('quality');
   const [qualityFilter, setQualityFilter] = useState<'all' | 'pinned' | 'high' | 'manual' | 'machine' | 'unrated'>('all');
   const [probingId, setProbingId] = useState<number | null>(null);
   const [draggedId, setDraggedId] = useState<number | null>(null);
+
+  // Directory Tree: default ALL collapsed; selecting a group opens ONLY its ancestor branch
+  const [expandedTreeIds, setExpandedTreeIds] = useState<number[]>([]);
+
+  // All-Groups View mode: default 'accordion' (all groups collapsed, click to expand ONE group at a time)
+  const [allGroupsViewMode, setAllGroupsViewMode] = useState<'accordion' | 'cards' | 'expanded'>('accordion');
+  const [expandedAccordionGroupId, setExpandedAccordionGroupId] = useState<number | null>(null);
+  const [groupQuickFilter, setGroupQuickFilter] = useState('');
+
+  // Confirm delete dialog state (replaces instant one-click delete!)
+  const [confirmTarget, setConfirmTarget] = useState<
+    { kind: 'bookmark'; item: ResolvedBookmark } | { kind: 'group'; item: ResolvedGroup } | null
+  >(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   // Bookmark Modal state
   const [bmModalOpen, setBmModalOpen] = useState(false);
@@ -107,8 +151,10 @@ export function PortalWorkspace({
   const [probingLinkId, setProbingLinkId] = useState<number | null>(null);
   const [bmDesc, setBmDesc] = useState('');
   const [bmIcon, setBmIcon] = useState('');
+  const [bmIconSvg, setBmIconSvg] = useState('');
   const [bmPublic, setBmPublic] = useState(true);
   const [bmPinned, setBmPinned] = useState(false);
+  const [bmLocked, setBmLocked] = useState(false);
   const [bmRating, setBmRating] = useState<number>(0);
   const [bmRatingNote, setBmRatingNote] = useState('');
   const [bmRatingTouched, setBmRatingTouched] = useState(false);
@@ -133,27 +179,45 @@ export function PortalWorkspace({
   const activeBookmarks = scope === 'site' ? siteBookmarks : mineBookmarks;
   const canEditCurrentScope = scope === 'site' ? Boolean(isAdmin) : Boolean(user);
 
-  // Keyboard shortcut: press "/" to focus command search
+  const exitManualSortMode = () => {
+    setDraggedId(null);
+    setSortMode(prevSortModeRef.current === 'manual' ? 'quality' : prevSortModeRef.current);
+  };
+
+  // Keyboard shortcuts: "/" focuses search, "Escape" exits manual drag-sort edit mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.key === '/' &&
-        document.activeElement?.tagName !== 'INPUT' &&
-        document.activeElement?.tagName !== 'TEXTAREA' &&
-        document.activeElement?.tagName !== 'SELECT'
-      ) {
+      const tag = document.activeElement?.tagName;
+      if (e.key === 'Escape' && sortMode === 'manual' && !bmModalOpen && !grpModalOpen && !confirmTarget) {
+        e.preventDefault();
+        exitManualSortMode();
+        return;
+      }
+      if (e.key === '/' && !e.altKey && !e.ctrlKey && !e.metaKey && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
         e.preventDefault();
         searchInputRef.current?.focus();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [sortMode, bmModalOpen, grpModalOpen, confirmTarget]);
 
-  // Reset selected group when switching scope
+  // Reset selected group & collapse directory tree + accordion when switching scope
   useEffect(() => {
     setSelectedGroupId(null);
+    setExpandedTreeIds([]);
+    setExpandedAccordionGroupId(null);
+    setGroupQuickFilter('');
   }, [scope]);
+
+  // When selecting a group, auto-expand ONLY that group's ancestor branch in the directory tree
+  useEffect(() => {
+    if (selectedGroupId === null) {
+      setExpandedTreeIds([]);
+    } else {
+      setExpandedTreeIds(computeExpandedTreeIdsForActiveGroup(activeGroups, selectedGroupId));
+    }
+  }, [selectedGroupId, activeGroups]);
 
   // Build descendant set when a parent group is selected so clicking a parent shows its subgroup items too
   const selectedGroupTreeIds = useMemo(() => {
@@ -228,7 +292,7 @@ export function PortalWorkspace({
     [visibleBookmarks, query, qualityFilter],
   );
 
-  // Organize groups into hierarchical flat list with indentation depth
+  // Organize groups into hierarchical flat list with indentation depth & children indicator
   const orderedGroupTree = useMemo(() => {
     const byParent = new Map<number | null, ResolvedGroup[]>();
     for (const g of activeGroups) {
@@ -237,17 +301,24 @@ export function PortalWorkspace({
       list.push(g);
       byParent.set(pid, list);
     }
-    const result: Array<{ group: ResolvedGroup; depth: number }> = [];
-    const walk = (pid: number | null, depth: number) => {
+    const result: Array<{ group: ResolvedGroup; depth: number; hasChildren: boolean; ancestorIds: number[] }> = [];
+    const walk = (pid: number | null, depth: number, ancestors: number[]) => {
       const kids = byParent.get(pid) ?? [];
       for (const k of kids) {
-        result.push({ group: k, depth });
-        walk(k.id, depth + 1);
+        const subKids = byParent.get(k.id) ?? [];
+        result.push({ group: k, depth, hasChildren: subKids.length > 0, ancestorIds: ancestors });
+        walk(k.id, depth + 1, [...ancestors, k.id]);
       }
     };
-    walk(null, 0);
+    walk(null, 0, []);
     return result;
   }, [activeGroups]);
+
+  // Visible rows in the sidebar Directory Tree: children are hidden unless ALL their ancestors are expanded
+  const visibleSidebarTreeRows = useMemo(() => {
+    const expandedSet = new Set(expandedTreeIds);
+    return orderedGroupTree.filter((row) => row.ancestorIds.every((aid) => expandedSet.has(aid)));
+  }, [orderedGroupTree, expandedTreeIds]);
 
   const openCreateBookmark = () => {
     if (!user) {
@@ -261,8 +332,10 @@ export function PortalWorkspace({
     ]);
     setBmDesc('');
     setBmIcon('');
+    setBmIconSvg('');
     setBmPublic(true);
     setBmPinned(false);
+    setBmLocked(false);
     setBmRating(0);
     setBmRatingNote('');
     setBmRatingTouched(false);
@@ -293,8 +366,10 @@ export function PortalWorkspace({
     );
     setBmDesc(bm.description);
     setBmIcon(bm.icon_url);
+    setBmIconSvg('');
     setBmPublic(bm.is_public);
     setBmPinned(bm.is_pinned);
+    setBmLocked(Boolean(bm.is_locked));
     setBmRating(bm.rating);
     setBmRatingNote(bm.rating_note || '');
     setBmRatingTouched(false);
@@ -439,8 +514,10 @@ export function PortalWorkspace({
           links: cleanedLinks,
           description: bmDesc.trim(),
           icon_url: bmIcon.trim(),
+          icon_svg: bmIconSvg.trim() || undefined,
           is_public: bmPublic,
           is_pinned: bmPinned,
+          is_locked: bmLocked,
           group_ids: bmGroupIds,
         };
         if (bmRatingTouched) {
@@ -468,12 +545,14 @@ export function PortalWorkspace({
             links: cleanedLinks,
             description: bmDesc.trim(),
             icon_url: bmIcon.trim(),
+            icon_svg: bmIconSvg.trim() || undefined,
             is_public: bmPublic,
             is_pinned: bmPinned,
+            is_locked: bmLocked,
             rating: bmRating > 0 ? bmRating : undefined,
             rating_note: bmRatingNote.trim() || undefined,
             group_ids: bmGroupIds,
-            auto_fetch: !bmTitle.trim() || !bmIcon.trim(),
+            auto_fetch: !bmTitle.trim() || (!bmIcon.trim() && !bmIconSvg.trim()),
           },
         });
         toast.success('书签已添加');
@@ -590,19 +669,77 @@ export function PortalWorkspace({
     }
   };
 
-  const handleDeleteBookmark = async (bm: ResolvedBookmark) => {
+  const handleToggleLockBookmark = async (bm: ResolvedBookmark) => {
     try {
-      const res = await apiRequest<{ materializedCount: number }>(`/api/bookmarks/${bm.id}`, {
-        method: 'DELETE',
+      const nextLocked = !bm.is_locked;
+      await apiRequest(`/api/bookmarks/${bm.id}/lock`, {
+        method: 'PUT',
+        body: { is_locked: nextLocked },
       });
-      toast.success(
-        res.materializedCount > 0
-          ? `已删除「${bm.title}」，并自动物化 ${res.materializedCount} 条关联软链接`
-          : `已删除「${bm.title}」`,
-      );
+      toast.success(nextLocked ? `已锁定「${bm.title}」（禁止删除）` : `已解锁「${bm.title}」`);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新锁定状态失败');
+    }
+  };
+
+  const handleToggleLockGroup = async (g: ResolvedGroup) => {
+    try {
+      const nextLocked = !g.is_locked;
+      await apiRequest(`/api/groups/${g.id}/lock`, {
+        method: 'PUT',
+        body: { is_locked: nextLocked },
+      });
+      toast.success(nextLocked ? `已锁定分组「${g.effective_name}」（禁止删除）` : `已解锁分组「${g.effective_name}」`);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新分组锁定状态失败');
+    }
+  };
+
+  const handleRequestDeleteBookmark = (bm: ResolvedBookmark) => {
+    if (bm.is_locked) {
+      toast.warning(`「${bm.title}」已锁定禁止删除，请先点击锁图标解锁`);
+      return;
+    }
+    setConfirmTarget({ kind: 'bookmark', item: bm });
+  };
+
+  const handleRequestDeleteGroup = (g: ResolvedGroup) => {
+    if (g.is_locked) {
+      toast.warning(`分组「${g.effective_name}」已锁定禁止删除，请先解锁`);
+      return;
+    }
+    setConfirmTarget({ kind: 'group', item: g });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmTarget) return;
+    setConfirmBusy(true);
+    try {
+      if (confirmTarget.kind === 'bookmark') {
+        const bm = confirmTarget.item;
+        const res = await apiRequest<{ materializedCount: number }>(`/api/bookmarks/${bm.id}`, {
+          method: 'DELETE',
+        });
+        toast.success(
+          res.materializedCount > 0
+            ? `已删除「${bm.title}」，并自动物化 ${res.materializedCount} 条关联软链接`
+            : `已删除「${bm.title}」`,
+        );
+      } else {
+        const g = confirmTarget.item;
+        await apiRequest(`/api/groups/${g.id}`, { method: 'DELETE' });
+        if (selectedGroupId === g.id) setSelectedGroupId(null);
+        if (expandedAccordionGroupId === g.id) setExpandedAccordionGroupId(null);
+        toast.success(`已删除分组「${g.effective_name}」`);
+      }
+      setConfirmTarget(null);
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
@@ -628,20 +765,30 @@ export function PortalWorkspace({
 
   const handleDropReorder = async (targetId: number) => {
     if (!draggedId || draggedId === targetId || !canEditCurrentScope) return;
-    const ids = activeBookmarks.filter((b) => !b.is_projected).map((b) => b.id);
-    const fromIdx = ids.indexOf(draggedId);
-    const toIdx = ids.indexOf(targetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    ids.splice(fromIdx, 1);
-    ids.splice(toIdx, 0, draggedId);
+    const visIds = visibleBookmarks.filter((b) => !b.is_projected).map((b) => b.id);
+    const fromIdx = visIds.indexOf(draggedId);
+    const toIdx = visIds.indexOf(targetId);
+    if (fromIdx < 0 || toIdx < 0) {
+      setDraggedId(null);
+      return;
+    }
+    visIds.splice(fromIdx, 1);
+    visIds.splice(toIdx, 0, draggedId);
+    const remainingIds = activeBookmarks
+      .filter((b) => !b.is_projected && !visIds.includes(b.id))
+      .map((b) => b.id);
+    const finalIds = [...visIds, ...remainingIds];
     setDraggedId(null);
     try {
       await apiRequest('/api/bookmarks/reorder', {
         method: 'POST',
-        body: { ordered_ids: ids },
+        body: { ordered_ids: finalIds, ids: finalIds, scope },
       });
-      setSortMode('manual');
-      toast.success('拖拽排序已保存');
+      if (sortMode !== 'manual') {
+        prevSortModeRef.current = sortMode;
+        setSortMode('manual');
+      }
+      toast.success('拖拽排序已保存（可按 Esc 或点击顶部横幅退出排序编辑）');
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '排序保存失败');
@@ -661,10 +808,11 @@ export function PortalWorkspace({
     const remainingIds = activeBookmarks
       .filter((b) => !b.is_projected && !ids.includes(b.id))
       .map((b) => b.id);
+    const finalIds = [...ids, ...remainingIds];
     try {
       await apiRequest('/api/bookmarks/reorder', {
         method: 'POST',
-        body: { ordered_ids: [...ids, ...remainingIds] },
+        body: { ordered_ids: finalIds, ids: finalIds, scope },
       });
       toast.success(`已调整「${bm.title}」排序`);
       await onRefresh();
@@ -753,7 +901,8 @@ export function PortalWorkspace({
               onPinToDashboard={handlePinToDashboard}
               onProbe={handleProbeBookmark}
               onEdit={openEditBookmark}
-              onDelete={handleDeleteBookmark}
+              onDelete={handleRequestDeleteBookmark}
+              onToggleLock={handleToggleLockBookmark}
               onQuickRate={handleQuickRate}
               onTogglePin={handleTogglePin}
               onSetDefaultLink={handleSetDefaultLink}
@@ -773,10 +922,10 @@ export function PortalWorkspace({
 
     const gridCols =
       template === 'bento'
-        ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5'
+        ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5'
         : template === 'directory'
-          ? 'grid-cols-1 xl:grid-cols-2 gap-3'
-          : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4';
+          ? 'grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3'
+          : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4';
 
     return (
       <div className={`grid ${gridCols}`}>
@@ -794,7 +943,8 @@ export function PortalWorkspace({
             onPinToDashboard={handlePinToDashboard}
             onProbe={handleProbeBookmark}
             onEdit={openEditBookmark}
-            onDelete={handleDeleteBookmark}
+            onDelete={handleRequestDeleteBookmark}
+            onToggleLock={handleToggleLockBookmark}
             onQuickRate={handleQuickRate}
             onTogglePin={handleTogglePin}
             onSetDefaultLink={handleSetDefaultLink}
@@ -844,6 +994,7 @@ export function PortalWorkspace({
           effective_name: locale === 'en-US' ? 'Uncategorized' : '未分组',
           effective_icon: 'folder',
           is_mounted: false,
+          is_locked: false,
         },
         items: ungrouped,
       });
@@ -851,21 +1002,39 @@ export function PortalWorkspace({
     return sections;
   }, [orderedGroupTree, visibleBookmarks, selectedGroupId, query, qualityFilter, sortMode, scope, user, locale]);
 
+  const filteredGroupedSections = useMemo(() => {
+    if (!groupedSections) return null;
+    const gf = groupQuickFilter.trim().toLowerCase();
+    if (!gf) return groupedSections;
+    return groupedSections.filter(
+      ({ group }) =>
+        group.effective_name.toLowerCase().includes(gf) ||
+        (group.description || '').toLowerCase().includes(gf),
+    );
+  }, [groupedSections, groupQuickFilter]);
+
   // Personal Multi-Desktop View: renders full-bleed edge-to-edge with animated bottom dot switcher
   if (template === 'desktop') {
     return (
       <DesktopDashboard
         user={user}
+        authReady={authReady}
         locale={locale}
         isDarkTheme={isDarkTheme}
         siteBookmarks={siteBookmarks}
         mineBookmarks={mineBookmarks}
         isDefaultView={defaultTemplate === 'desktop'}
         immersiveMode={immersiveMode}
+        shortcutsConfig={shortcutsConfig}
+        desktopNavSignal={desktopNavSignal}
         onToggleImmersive={onToggleImmersive}
         onChangeTemplate={onChangeTemplate}
         onUserUpdated={onUserUpdated}
         onOpenAuth={onOpenAuth}
+        onOpenShortcuts={onOpenShortcuts}
+        onSyncShortcutsFromServer={onSyncShortcutsFromServer}
+        onOpenWorkbench={onSwitchToWorkbench}
+        onOpenPublic={onSwitchToPublic}
       />
     );
   }
@@ -884,7 +1053,34 @@ export function PortalWorkspace({
   const isCurrentDefault = Boolean(user && defaultTemplate === template);
 
   return (
-    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-5 space-y-5">
+    <div
+      data-testid="workbench-root"
+      onTouchStart={(e) => {
+        if (!shortcutsConfig?.gestures.enabled || !shortcutsConfig.gestures.swipeCrossToWorkbench) return;
+        const touch = e.touches[0];
+        if (!touch) return;
+        swipeTouchStartRef.current = { x: touch.clientX, y: touch.clientY, t: Date.now() };
+      }}
+      onTouchEnd={(e) => {
+        if (!swipeTouchStartRef.current || !shortcutsConfig?.gestures.enabled || !shortcutsConfig.gestures.swipeCrossToWorkbench) {
+          swipeTouchStartRef.current = null;
+          return;
+        }
+        const touch = e.changedTouches[0];
+        const start = swipeTouchStartRef.current;
+        swipeTouchStartRef.current = null;
+        if (!touch) return;
+        const dir = detectHorizontalSwipe({
+          deltaX: touch.clientX - start.x,
+          deltaY: touch.clientY - start.y,
+          thresholdPx: shortcutsConfig.gestures.swipeThresholdPx,
+        });
+        if (dir === 'right') {
+          onChangeTemplate('desktop');
+        }
+      }}
+      className="w-full px-4 sm:px-6 lg:px-8 xl:px-10 py-5 space-y-5"
+    >
       {/* Streamlined 2-Row Workspace Control Header */}
       <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 space-y-3">
         {/* Row 1: Scope + 5-Style Switcher + Default Toggle + Primary Actions */}
@@ -946,7 +1142,7 @@ export function PortalWorkspace({
             <div
               role="group"
               aria-label="Homepage Templates"
-              className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 overflow-x-auto max-w-full"
+              className="flex flex-wrap items-center gap-0.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 max-w-full"
             >
               {templates.map((tpl) => (
                 <button
@@ -1078,7 +1274,13 @@ export function PortalWorkspace({
               <select
                 aria-label="排序方式"
                 value={sortMode}
-                onChange={(e) => setSortMode(e.target.value as BookmarkSortMode)}
+                onChange={(e) => {
+                  const next = e.target.value as BookmarkSortMode;
+                  if (next === 'manual' && sortMode !== 'manual') {
+                    prevSortModeRef.current = sortMode;
+                  }
+                  setSortMode(next);
+                }}
                 className="px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
               >
                 <option value="quality">{t(locale, 'sortQuality')}</option>
@@ -1086,6 +1288,17 @@ export function PortalWorkspace({
                 <option value="clicks">{t(locale, 'sortClicks')}</option>
                 <option value="manual">{t(locale, 'sortManual')}</option>
               </select>
+              {onOpenShortcuts && (
+                <button
+                  type="button"
+                  onClick={onOpenShortcuts}
+                  title="快捷键与手势自定义 (Alt+/)"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  <Keyboard className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">快捷键</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1150,10 +1363,25 @@ export function PortalWorkspace({
         } gap-6 items-start`}
       >
         {showSidebarTree && (
-          <aside className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1 lg:sticky lg:top-20">
-            <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">分组目录</span>
-              <span className="text-[11px] font-mono tabular-nums text-slate-400">{orderedGroupTree.length}</span>
+          <aside
+            data-testid="directory-tree-sidebar"
+            className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1 lg:sticky lg:top-20"
+          >
+            <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">分组目录</span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-400">{orderedGroupTree.length}</span>
+              </div>
+              {expandedTreeIds.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="tree-collapse-all-btn"
+                  onClick={() => setExpandedTreeIds([])}
+                  className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                >
+                  收起全部
+                </button>
+              )}
             </div>
             <button
               type="button"
@@ -1168,46 +1396,100 @@ export function PortalWorkspace({
               <span className="text-xs font-mono tabular-nums text-slate-400">{activeBookmarks.length}</span>
             </button>
 
-            <div className="pt-1 space-y-0.5">
-              {orderedGroupTree.map(({ group, depth }) => {
+            <div className="pt-1 space-y-0.5 max-h-[calc(100vh-14rem)] overflow-y-auto">
+              {visibleSidebarTreeRows.map(({ group, depth, hasChildren }) => {
                 const count = activeBookmarks.filter((b) => b.group_ids.includes(group.id)).length;
                 const isSelected = selectedGroupId === group.id;
+                const isExpanded = expandedTreeIds.includes(group.id);
                 return (
                   <div
                     key={group.id}
-                    className="flex items-center gap-1"
+                    data-testid={`tree-node-${group.id}`}
+                    data-depth={depth}
+                    className="group/tree flex items-center gap-0.5"
                     style={{ paddingLeft: `${Math.min(depth, 4) * 14}px` }}
                   >
+                    {hasChildren ? (
+                      <button
+                        type="button"
+                        data-testid={`tree-toggle-${group.id}`}
+                        aria-expanded={isExpanded}
+                        aria-label={isExpanded ? `收起 ${group.effective_name}` : `展开 ${group.effective_name}`}
+                        onClick={() => setExpandedTreeIds((prev) => toggleTreeNodeExpanded(prev, group.id))}
+                        className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    ) : (
+                      <span className="w-5 shrink-0" aria-hidden="true" />
+                    )}
+
                     <button
                       type="button"
                       onClick={() => setSelectedGroupId(group.id)}
-                      className={`flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs sm:text-sm transition-colors ${
+                      className={`flex-1 min-w-0 flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg text-xs sm:text-[13px] transition-colors ${
                         isSelected
                           ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
                           : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
                       }`}
                     >
-                      <span className="flex items-center gap-2 min-w-0">
-                        {depth > 0 && <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />}
+                      <span className="flex items-center gap-1.5 min-w-0">
                         {group.is_mounted ? (
                           <Link2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                        ) : isExpanded || isSelected ? (
+                          <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
                         ) : (
                           <Folder className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                         )}
                         <span className="truncate">{group.effective_name}</span>
+                        {group.is_locked && (
+                          <Lock className="w-3 h-3 text-amber-500 shrink-0" aria-label="已锁定" />
+                        )}
                       </span>
-                      <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">{count}</span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">{count}</span>
                     </button>
-                    {canEditCurrentScope && group.is_mounted && !group.is_virtual && (
-                      <button
-                        type="button"
-                        onClick={() => handleDetachGroup(group)}
-                        title={t(locale, 'detachMount')}
-                        aria-label={`${t(locale, 'detachMount')} ${group.effective_name}`}
-                        className="p-1.5 rounded-md text-slate-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 shrink-0"
-                      >
-                        <Unlink className="w-3.5 h-3.5" />
-                      </button>
+
+                    {canEditCurrentScope && !group.is_virtual && group.id > 0 && (
+                      <div className="flex items-center shrink-0 opacity-0 group-hover/tree:opacity-100 focus-within:opacity-100 transition-opacity">
+                        {group.is_mounted && (
+                          <button
+                            type="button"
+                            onClick={() => handleDetachGroup(group)}
+                            title={t(locale, 'detachMount')}
+                            aria-label={`${t(locale, 'detachMount')} ${group.effective_name}`}
+                            className="p-1 rounded-md text-slate-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                          >
+                            <Unlink className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleLockGroup(group)}
+                          title={group.is_locked ? '解锁分组' : '锁定分组禁删'}
+                          aria-label={`${group.is_locked ? '解锁' : '锁定'}分组 ${group.effective_name}`}
+                          className={`p-1 rounded-md transition-colors ${
+                            group.is_locked
+                              ? 'text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+                              : 'text-slate-400 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {group.is_locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(group.is_locked)}
+                          onClick={() => handleRequestDeleteGroup(group)}
+                          title={group.is_locked ? '分组已锁定，请先解锁后再删除' : '删除分组'}
+                          aria-label={`删除分组 ${group.effective_name}`}
+                          className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 disabled:cursor-not-allowed"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 );
@@ -1216,7 +1498,30 @@ export function PortalWorkspace({
           </aside>
         )}
 
-        <main className="space-y-7 min-w-0">
+        <main className="space-y-6 min-w-0">
+          {/* Sticky Clear Exit Banner when in Manual Drag-Sort Edit Mode */}
+          {sortMode === 'manual' && canEditCurrentScope && (
+            <div
+              role="status"
+              data-testid="workbench-manual-sort-banner"
+              className="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-blue-600 text-white shadow-lg"
+            >
+              <div className="flex items-center gap-2 text-xs font-medium">
+                <ArrowUpDown className="w-4 h-4 shrink-0" />
+                <span>当前处于手动拖拽排序模式 · 拖动卡片或使用上下箭头调整顺序，自动保存</span>
+              </div>
+              <button
+                type="button"
+                data-testid="workbench-exit-sort-btn"
+                onClick={exitManualSortMode}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white text-blue-700 hover:bg-blue-50 text-xs font-semibold shadow-xs whitespace-nowrap shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+                退出排序编辑 (Esc)
+              </button>
+            </div>
+          )}
+
           {/* Pinned Quick-Launch Strip (Refined horizontal launcher in Command mode) */}
           {pinnedBookmarks.length > 0 && selectedGroupId === null && template === 'command' && (
             <section className="space-y-3">
@@ -1226,7 +1531,7 @@ export function PortalWorkspace({
                 </h2>
                 <span className="text-xs text-slate-400 font-mono tabular-nums">{pinnedBookmarks.length}</span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
                 {pinnedBookmarks.map((bm) => (
                   <a
                     key={`pin-${bm.id}`}
@@ -1266,39 +1571,330 @@ export function PortalWorkspace({
             </section>
           )}
 
-          {/* Grouped View or Filtered Group View */}
-          {groupedSections ? (
-            <div className="space-y-8">
-              {groupedSections.map(({ group, items }) => (
-                <section key={`sec-${group.id}`} className="space-y-3.5">
-                  <div className="flex items-center justify-between gap-3 pb-2 border-b border-slate-200/80 dark:border-slate-800">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {group.effective_name}
-                      </h2>
-                      {group.is_mounted && (
-                        <span className="text-xs text-indigo-600 dark:text-indigo-400 truncate">
-                          · {group.mounted_from_label || 'Mounted'}
-                        </span>
-                      )}
-                      {group.description && (
-                        <span className="hidden md:inline text-xs text-slate-400 truncate">
-                          · {group.description}
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
-                      {items.length}
-                    </span>
+          {/* Grouped View ("全部分组") with Smart Accordion / Index Cards / Expanded Switcher */}
+          {filteredGroupedSections ? (
+            <div className="space-y-4">
+              {/* All-Groups Organization Toolbar */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-200/80 dark:border-slate-800">
+                <div className="flex items-center flex-wrap gap-2">
+                  <div
+                    role="group"
+                    aria-label="全部分组展示方式"
+                    className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800/90 text-xs font-medium"
+                  >
+                    <button
+                      type="button"
+                      data-testid="all-groups-mode-accordion"
+                      onClick={() => setAllGroupsViewMode('accordion')}
+                      className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
+                        allGroupsViewMode === 'accordion'
+                          ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs font-semibold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      手风琴折叠
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="all-groups-mode-cards"
+                      onClick={() => setAllGroupsViewMode('cards')}
+                      className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
+                        allGroupsViewMode === 'cards'
+                          ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs font-semibold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      分组索引卡
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="all-groups-mode-expanded"
+                      onClick={() => setAllGroupsViewMode('expanded')}
+                      className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
+                        allGroupsViewMode === 'expanded'
+                          ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs font-semibold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      全部展开
+                    </button>
                   </div>
-                  {renderGroupBookmarks(items)}
-                </section>
-              ))}
+                  <span className="text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
+                    {filteredGroupedSections.length} 个分组 · {visibleBookmarks.length} 条
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="relative w-full sm:w-48">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={groupQuickFilter}
+                      onChange={(e) => setGroupQuickFilter(e.target.value)}
+                      placeholder="快速定位分组…"
+                      aria-label="快速定位分组"
+                      className="w-full pl-8 pr-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                    />
+                  </div>
+                  {allGroupsViewMode === 'accordion' && expandedAccordionGroupId !== null && (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedAccordionGroupId(null)}
+                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      收起当前组
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {filteredGroupedSections.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 px-6 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                  没有匹配的分组名称
+                </div>
+              ) : allGroupsViewMode === 'cards' ? (
+                /* Compact Category Index Hub (ideal when 10-50+ groups exist) */
+                <div
+                  data-testid="all-groups-cards-grid"
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3.5"
+                >
+                  {filteredGroupedSections.map(({ group, items }) => (
+                    <div
+                      key={`idx-card-${group.id}`}
+                      data-testid={`group-index-card-${group.id}`}
+                      className="group/card rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-sm transition-all p-4 flex flex-col justify-between gap-3"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (group.id > 0) {
+                                setSelectedGroupId(group.id);
+                              } else {
+                                setAllGroupsViewMode('accordion');
+                                setExpandedAccordionGroupId(0);
+                              }
+                            }}
+                            className="flex items-center gap-2 min-w-0 text-left"
+                          >
+                            {group.is_mounted ? (
+                              <Link2 className="w-4 h-4 text-indigo-500 shrink-0" />
+                            ) : (
+                              <Folder className="w-4 h-4 text-blue-500 shrink-0" />
+                            )}
+                            <span className="text-sm font-semibold text-slate-900 dark:text-white group-hover/card:text-blue-600 dark:group-hover/card:text-blue-400 truncate">
+                              {group.effective_name}
+                            </span>
+                            {group.is_locked && (
+                              <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                            )}
+                          </button>
+                          <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
+                            {items.length}
+                          </span>
+                        </div>
+                        {group.description && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
+                            {group.description}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
+                        <div className="flex items-center -space-x-1.5 overflow-hidden">
+                          {items.slice(0, 4).map((bm) => (
+                            <img
+                              key={bm.id}
+                              src={bm.icon_url}
+                              alt=""
+                              referrerPolicy="no-referrer"
+                              className="w-5 h-5 rounded-md ring-2 ring-white dark:ring-slate-900 bg-slate-100 dark:bg-slate-800 object-cover"
+                            />
+                          ))}
+                          {items.length > 4 && (
+                            <span className="pl-2.5 text-[11px] font-mono text-slate-400">
+                              +{items.length - 4}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (group.id > 0) {
+                              setSelectedGroupId(group.id);
+                            } else {
+                              setAllGroupsViewMode('accordion');
+                              setExpandedAccordionGroupId(0);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          进入
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : allGroupsViewMode === 'accordion' ? (
+                /* Default Accordion View: ALL groups collapsed by default; clicking opens ONLY that group */
+                <div data-testid="all-groups-accordion" className="space-y-2.5">
+                  {filteredGroupedSections.map(({ group, items }) => {
+                    const isExpanded = expandedAccordionGroupId === group.id;
+                    return (
+                      <section
+                        key={`acc-${group.id}`}
+                        data-testid={`accordion-group-${group.id}`}
+                        data-expanded={isExpanded ? 'true' : 'false'}
+                        className={`rounded-xl border transition-colors ${
+                          isExpanded
+                            ? 'border-blue-300/90 dark:border-blue-800/80 bg-white dark:bg-slate-900 shadow-xs'
+                            : 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3 px-4 py-3">
+                          <button
+                            type="button"
+                            data-testid={`accordion-toggle-${group.id}`}
+                            aria-expanded={isExpanded}
+                            onClick={() =>
+                              setExpandedAccordionGroupId((cur) => toggleAccordionGroup(cur, group.id))
+                            }
+                            className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            )}
+                            {group.is_mounted ? (
+                              <Link2 className="w-4 h-4 text-indigo-500 shrink-0" />
+                            ) : isExpanded ? (
+                              <FolderOpen className="w-4 h-4 text-blue-500 shrink-0" />
+                            ) : (
+                              <Folder className="w-4 h-4 text-slate-400 shrink-0" />
+                            )}
+                            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {group.effective_name}
+                            </h2>
+                            {group.is_locked && (
+                              <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 shrink-0">
+                                <Lock className="w-3 h-3" />
+                                已锁定
+                              </span>
+                            )}
+                            {group.is_mounted && (
+                              <span className="hidden sm:inline text-xs text-indigo-600 dark:text-indigo-400 truncate">
+                                · {group.mounted_from_label || 'Mounted'}
+                              </span>
+                            )}
+                            {group.description && (
+                              <span className="hidden md:inline text-xs text-slate-400 truncate">
+                                · {group.description}
+                              </span>
+                            )}
+                          </button>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-xs font-mono tabular-nums text-slate-400">
+                              {items.length} 项
+                            </span>
+                            {group.id > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedGroupId(group.id)}
+                                className="px-2 py-1 rounded-md text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
+                              >
+                                仅看此组
+                              </button>
+                            )}
+                            {canEditCurrentScope && !group.is_virtual && group.id > 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  data-testid={`group-lock-btn-${group.id}`}
+                                  onClick={() => void handleToggleLockGroup(group)}
+                                  title={group.is_locked ? '解锁分组' : '锁定分组禁删'}
+                                  aria-label={`${group.is_locked ? '解锁' : '锁定'}分组 ${group.effective_name}`}
+                                  className={`p-1.5 rounded-md transition-colors ${
+                                    group.is_locked
+                                      ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/40'
+                                      : 'text-slate-400 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  {group.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`group-delete-btn-${group.id}`}
+                                  disabled={Boolean(group.is_locked)}
+                                  onClick={() => handleRequestDeleteGroup(group)}
+                                  title={group.is_locked ? '分组已锁定，请先解锁后再删除' : '删除分组'}
+                                  aria-label={`删除分组 ${group.effective_name}`}
+                                  className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 disabled:cursor-not-allowed"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+                            {renderGroupBookmarks(items)}
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })}
+                </div>
+              ) : (
+                /* Full Expanded Mode (Opt-in) */
+                <div data-testid="all-groups-expanded" className="space-y-8">
+                  {filteredGroupedSections.map(({ group, items }) => (
+                    <section key={`sec-${group.id}`} className="space-y-3.5">
+                      <div className="flex items-center justify-between gap-3 pb-2 border-b border-slate-200/80 dark:border-slate-800">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {group.effective_name}
+                          </h2>
+                          {group.is_locked && <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
+                          {group.is_mounted && (
+                            <span className="text-xs text-indigo-600 dark:text-indigo-400 truncate">
+                              · {group.mounted_from_label || 'Mounted'}
+                            </span>
+                          )}
+                          {group.description && (
+                            <span className="hidden md:inline text-xs text-slate-400 truncate">
+                              · {group.description}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
+                          {items.length}
+                        </span>
+                      </div>
+                      {renderGroupBookmarks(items)}
+                    </section>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <section className="space-y-3.5">
               <div className="flex items-center justify-between pb-2 border-b border-slate-200/80 dark:border-slate-800">
                 <div className="flex items-center gap-2">
+                  {selectedGroupId !== null && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGroupId(null)}
+                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                    >
+                      ← 全部
+                    </button>
+                  )}
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {query.trim()
                       ? `搜索结果: “${query.trim()}”`
@@ -1312,11 +1908,6 @@ export function PortalWorkspace({
                               ? t(locale, 'sortClicks')
                               : t(locale, 'sortManual')}
                   </h2>
-                  {sortMode === 'manual' && canEditCurrentScope && (
-                    <span className="text-xs text-blue-600 dark:text-blue-400">
-                      · 可拖拽卡片或点击上下箭头调整顺序
-                    </span>
-                  )}
                 </div>
                 <span className="text-xs font-mono tabular-nums text-slate-400">{visibleBookmarks.length}</span>
               </div>
@@ -1392,6 +1983,20 @@ export function PortalWorkspace({
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                 />
               </div>
+
+              <IconSvgEditor
+                iconUrl={bmIcon}
+                iconSvg={bmIconSvg}
+                onChangeIconUrl={setBmIcon}
+                onChangeIconSvg={setBmIconSvg}
+                onAutoFetch={handleAutoFetchMeta}
+                fetching={bmFetching}
+                mcpContext={{
+                  targetType: scope === 'site' ? 'site_bookmark' : 'my_bookmark',
+                  targetId: editingBm?.id ?? null,
+                  title: bmTitle,
+                }}
+              />
 
               {/* Multi-group M:N selector */}
               <div className="space-y-1.5">
@@ -1493,7 +2098,7 @@ export function PortalWorkspace({
                 />
               </div>
 
-              <div className="flex items-center gap-6 pt-1">
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1509,6 +2114,14 @@ export function PortalWorkspace({
                     onChange={(e) => setBmPinned(e.target.checked)}
                   />
                   人工置顶推荐
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-amber-700 dark:text-amber-400 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bmLocked}
+                    onChange={(e) => setBmLocked(e.target.checked)}
+                  />
+                  锁定禁删
                 </label>
               </div>
 
@@ -1676,6 +2289,26 @@ export function PortalWorkspace({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmTarget)}
+        title={
+          confirmTarget?.kind === 'group'
+            ? `确认删除分组「${confirmTarget.item.effective_name}」？`
+            : `确认删除书签「${confirmTarget?.item.title || ''}」？`
+        }
+        description={
+          confirmTarget?.kind === 'group'
+            ? '删除分组后该分组内的书签会保留在未分组中，此操作不可撤销。如需防误删，可先点击锁图标锁定分组。'
+            : '删除后该书签将从当前列表中移除；如存在外部软链接引用，系统会自动将其物化保留。如需防误删，可先点击锁图标锁定。'
+        }
+        confirmLabel="确认删除"
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmTarget(null);
+        }}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }

@@ -13,6 +13,7 @@ type DashboardDesktop struct {
 	Name      string `json:"name"`
 	SortOrder int    `json:"sort_order"`
 	IsDefault bool   `json:"is_default"`
+	IsLocked  bool   `json:"is_locked"`
 	ItemCount int    `json:"item_count"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
@@ -44,6 +45,7 @@ type DashboardItem struct {
 	TileStyle    string                  `json:"tile_style"`
 	SortOrder    int                     `json:"sort_order"`
 	OpenInNewTab bool                    `json:"open_in_new_tab"`
+	IsLocked     bool                    `json:"is_locked"`
 	Links        []DashboardItemEndpoint `json:"links"`
 	HealthStatus string                  `json:"health_status,omitempty"`
 	CreatedAt    string                  `json:"created_at"`
@@ -60,6 +62,7 @@ type DashboardSettings struct {
 	ShowSearch      bool   `json:"show_search"`
 	ShowClock       bool   `json:"show_clock"`
 	CardDensity     string `json:"card_density"`
+	ShortcutsJSON   string `json:"shortcuts_json"`
 }
 
 func defaultDashboardSettings() DashboardSettings {
@@ -73,6 +76,7 @@ func defaultDashboardSettings() DashboardSettings {
 		ShowSearch:      true,
 		ShowClock:       false,
 		CardDensity:     "comfortable",
+		ShortcutsJSON:   "",
 	}
 }
 
@@ -81,11 +85,11 @@ func (s *Server) getDashboardSettings(userID int64) DashboardSettings {
 	var ds DashboardSettings
 	var showSearch, showClock int
 	err := s.store.SQL.QueryRow(
-		`SELECT wallpaper_preset, wallpaper_url, wallpaper_dim, wallpaper_blur, card_palette, columns, show_search, show_clock, card_density
+		`SELECT wallpaper_preset, wallpaper_url, wallpaper_dim, wallpaper_blur, card_palette, columns, show_search, show_clock, card_density, shortcuts_json
 		 FROM dashboard_settings WHERE user_id = ?`, userID,
 	).Scan(
 		&ds.WallpaperPreset, &ds.WallpaperURL, &ds.WallpaperDim, &ds.WallpaperBlur,
-		&ds.CardPalette, &ds.Columns, &showSearch, &showClock, &ds.CardDensity,
+		&ds.CardPalette, &ds.Columns, &showSearch, &showClock, &ds.CardDensity, &ds.ShortcutsJSON,
 	)
 	if err != nil {
 		return def
@@ -148,7 +152,7 @@ func (s *Server) ensureDefaultDesktop(userID int64) []DashboardDesktop {
 
 func (s *Server) listDesktopsRaw(userID int64) []DashboardDesktop {
 	rows, err := s.store.SQL.Query(
-		`SELECT d.id, d.user_id, d.name, d.sort_order, d.is_default,
+		`SELECT d.id, d.user_id, d.name, d.sort_order, d.is_default, d.is_locked,
 		        (SELECT COUNT(*) FROM dashboard_items i WHERE i.desktop_id = d.id) as item_count,
 		        d.created_at, d.updated_at
 		 FROM dashboard_desktops d WHERE d.user_id = ? ORDER BY d.sort_order ASC, d.id ASC`,
@@ -161,9 +165,10 @@ func (s *Server) listDesktopsRaw(userID int64) []DashboardDesktop {
 	out := make([]DashboardDesktop, 0)
 	for rows.Next() {
 		var d DashboardDesktop
-		var isDef int
-		if rows.Scan(&d.ID, &d.UserID, &d.Name, &d.SortOrder, &isDef, &d.ItemCount, &d.CreatedAt, &d.UpdatedAt) == nil {
+		var isDef, isLock int
+		if rows.Scan(&d.ID, &d.UserID, &d.Name, &d.SortOrder, &isDef, &isLock, &d.ItemCount, &d.CreatedAt, &d.UpdatedAt) == nil {
 			d.IsDefault = isDef != 0
+			d.IsLocked = isLock != 0
 			out = append(out, d)
 		}
 	}
@@ -172,7 +177,7 @@ func (s *Server) listDesktopsRaw(userID int64) []DashboardDesktop {
 
 func (s *Server) listDashboardItems(userID int64) []DashboardItem {
 	rows, err := s.store.SQL.Query(
-		`SELECT id, user_id, desktop_id, bookmark_id, title, url, subtitle, icon_url, tile_style, sort_order, open_in_new_tab, created_at, updated_at
+		`SELECT id, user_id, desktop_id, bookmark_id, title, url, subtitle, icon_url, tile_style, sort_order, open_in_new_tab, is_locked, created_at, updated_at
 		 FROM dashboard_items WHERE user_id = ? ORDER BY sort_order ASC, id ASC`,
 		userID,
 	)
@@ -185,16 +190,17 @@ func (s *Server) listDashboardItems(userID int64) []DashboardItem {
 	for rows.Next() {
 		var it DashboardItem
 		var bmID sql.NullInt64
-		var newTab int
+		var newTab, isLock int
 		if rows.Scan(
 			&it.ID, &it.UserID, &it.DesktopID, &bmID, &it.Title, &it.URL, &it.Subtitle,
-			&it.IconURL, &it.TileStyle, &it.SortOrder, &newTab, &it.CreatedAt, &it.UpdatedAt,
+			&it.IconURL, &it.TileStyle, &it.SortOrder, &newTab, &isLock, &it.CreatedAt, &it.UpdatedAt,
 		) == nil {
 			if bmID.Valid {
 				v := bmID.Int64
 				it.BookmarkID = &v
 			}
 			it.OpenInNewTab = newTab != 0
+			it.IsLocked = isLock != 0
 			if it.TileStyle == "" {
 				it.TileStyle = "auto"
 			}
@@ -403,7 +409,7 @@ func (s *Server) handleGetDashboard(w http.ResponseWriter, r *http.Request) {
 		"active_desktop_id": activeID,
 		"items":             items,
 		"settings":          settings,
-		"is_default":        false,
+		"is_default":        ctx.User.HomepageTemplate == "desktop",
 		"read_only":         false,
 	})
 }
@@ -479,6 +485,7 @@ func (s *Server) handleUpdateDesktop(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name      *string `json:"name"`
 		IsDefault *bool   `json:"is_default"`
+		IsLocked  *bool   `json:"is_locked"`
 	}
 	if err := decodeJSON(r, &req, 4096); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
@@ -492,6 +499,13 @@ func (s *Server) handleUpdateDesktop(w http.ResponseWriter, r *http.Request) {
 		if req.IsDefault != nil && *req.IsDefault {
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_desktops SET is_default = 0 WHERE user_id = ?`, ctx.User.ID)
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_desktops SET is_default = 1, updated_at = ? WHERE id = ? AND user_id = ?`, now, id, ctx.User.ID)
+		}
+		if req.IsLocked != nil {
+			lockInt := 0
+			if *req.IsLocked {
+				lockInt = 1
+			}
+			_, _ = s.store.SQL.Exec(`UPDATE dashboard_desktops SET is_locked = ?, updated_at = ? WHERE id = ? AND user_id = ?`, lockInt, now, id, ctx.User.ID)
 		}
 		return nil
 	})
@@ -519,6 +533,18 @@ func (s *Server) handleDeleteDesktop(w http.ResponseWriter, r *http.Request) {
 	desktops := s.ensureDefaultDesktop(ctx.User.ID)
 	if len(desktops) <= 1 {
 		writeErr(w, http.StatusBadRequest, "至少保留 1 个桌面，无法删除最后一个桌面")
+		return
+	}
+	for _, d := range desktops {
+		if d.ID == id && d.IsLocked {
+			writeErr(w, http.StatusForbidden, "该桌面已锁定禁止删除，请先解锁")
+			return
+		}
+	}
+	var lockedItemCount int
+	_ = s.store.SQL.QueryRow(`SELECT COUNT(*) FROM dashboard_items WHERE desktop_id = ? AND user_id = ? AND is_locked = 1`, id, ctx.User.ID).Scan(&lockedItemCount)
+	if lockedItemCount > 0 {
+		writeErr(w, http.StatusForbidden, "该桌面内包含已锁定的卡片，请先解锁后再删除桌面")
 		return
 	}
 	var fallbackID int64
@@ -555,8 +581,10 @@ func (s *Server) handleCreateDashboardItem(w http.ResponseWriter, r *http.Reques
 		Links        []BookmarkEndpointInput `json:"links"`
 		Subtitle     string                  `json:"subtitle"`
 		IconURL      string                  `json:"icon_url"`
+		IconSVG      string                  `json:"icon_svg"`
 		TileStyle    string                  `json:"tile_style"`
 		OpenInNewTab *bool                   `json:"open_in_new_tab"`
+		IsLocked     bool                    `json:"is_locked"`
 	}
 	if err := decodeJSON(r, &req, 256*1024); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
@@ -596,17 +624,22 @@ func (s *Server) handleCreateDashboardItem(w http.ResponseWriter, r *http.Reques
 	if req.OpenInNewTab != nil && !*req.OpenInNewTab {
 		newTab = 0
 	}
-	iconURL := strings.TrimSpace(req.IconURL)
-	if iconURL == "" {
-		iconURL = generateInitialIconURI(title)
+	isLock := 0
+	if req.IsLocked {
+		isLock = 1
+	}
+	iconURL, iconErr := resolveIconInput(req.IconURL, req.IconSVG, title)
+	if iconErr != nil {
+		writeErr(w, http.StatusBadRequest, iconErr.Error())
+		return
 	}
 	now := nowISO()
 	var newID int64
 	err := s.store.WithWriteLock(func() error {
 		res, e := s.store.SQL.Exec(
-			`INSERT INTO dashboard_items (desktop_id, user_id, title, url, canonical_url, subtitle, icon_url, tile_style, open_in_new_tab, sort_order, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 999, ?, ?)`,
-			desktopID, ctx.User.ID, title, rawURL, canonicalizeURL(rawURL), strings.TrimSpace(req.Subtitle), iconURL, tileStyle, newTab, now, now,
+			`INSERT INTO dashboard_items (desktop_id, user_id, title, url, canonical_url, subtitle, icon_url, tile_style, open_in_new_tab, is_locked, sort_order, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 999, ?, ?)`,
+			desktopID, ctx.User.ID, title, rawURL, canonicalizeURL(rawURL), strings.TrimSpace(req.Subtitle), iconURL, tileStyle, newTab, isLock, now, now,
 		)
 		if e != nil {
 			return e
@@ -710,13 +743,32 @@ func (s *Server) handleUpdateDashboardItem(w http.ResponseWriter, r *http.Reques
 		Links        []BookmarkEndpointInput `json:"links"`
 		Subtitle     *string                 `json:"subtitle"`
 		IconURL      *string                 `json:"icon_url"`
+		IconSVG      *string                 `json:"icon_svg"`
 		TileStyle    *string                 `json:"tile_style"`
 		OpenInNewTab *bool                   `json:"open_in_new_tab"`
+		IsLocked     *bool                   `json:"is_locked"`
 	}
 	if err := decodeJSON(r, &req, 256*1024); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
 		return
 	}
+	var resolvedIcon *string
+	if req.IconSVG != nil && strings.TrimSpace(*req.IconSVG) != "" {
+		safeURI, svgErr := sanitizeSVGIcon(*req.IconSVG)
+		if svgErr != nil {
+			writeErr(w, http.StatusBadRequest, svgErr.Error())
+			return
+		}
+		resolvedIcon = &safeURI
+	} else if req.IconURL != nil {
+		safeURI, iconErr := resolveIconInput(*req.IconURL, "", "")
+		if iconErr != nil {
+			writeErr(w, http.StatusBadRequest, iconErr.Error())
+			return
+		}
+		resolvedIcon = &safeURI
+	}
+
 	now := nowISO()
 	_ = s.store.WithWriteLock(func() error {
 		if req.DesktopID != nil && *req.DesktopID > 0 {
@@ -732,8 +784,8 @@ func (s *Server) handleUpdateDashboardItem(w http.ResponseWriter, r *http.Reques
 		if req.Subtitle != nil {
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET subtitle = ?, updated_at = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*req.Subtitle), now, id, ctx.User.ID)
 		}
-		if req.IconURL != nil {
-			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET icon_url = ?, updated_at = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*req.IconURL), now, id, ctx.User.ID)
+		if resolvedIcon != nil {
+			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET icon_url = ?, updated_at = ? WHERE id = ? AND user_id = ?`, *resolvedIcon, now, id, ctx.User.ID)
 		}
 		if req.TileStyle != nil {
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET tile_style = ?, updated_at = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*req.TileStyle), now, id, ctx.User.ID)
@@ -744,6 +796,13 @@ func (s *Server) handleUpdateDashboardItem(w http.ResponseWriter, r *http.Reques
 				v = 1
 			}
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET open_in_new_tab = ?, updated_at = ? WHERE id = ? AND user_id = ?`, v, now, id, ctx.User.ID)
+		}
+		if req.IsLocked != nil {
+			v := 0
+			if *req.IsLocked {
+				v = 1
+			}
+			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET is_locked = ?, updated_at = ? WHERE id = ? AND user_id = ?`, v, now, id, ctx.User.ID)
 		}
 		if len(req.Links) > 0 {
 			primary := req.Links[0].URL
@@ -774,6 +833,84 @@ func (s *Server) handleUpdateDashboardItem(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (s *Server) handleSetDashboardItemLock(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, ok := parsePathID(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "Invalid item ID")
+		return
+	}
+	var req struct {
+		IsLocked bool `json:"is_locked"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	lockInt := 0
+	if req.IsLocked {
+		lockInt = 1
+	}
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`UPDATE dashboard_items SET is_locked = ?, updated_at = ? WHERE id = ? AND user_id = ?`, lockInt, nowISO(), id, ctx.User.ID)
+		return e
+	})
+	items := s.listDashboardItems(ctx.User.ID)
+	var updated DashboardItem
+	for _, it := range items {
+		if it.ID == id {
+			updated = it
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"item": updated})
+}
+
+func (s *Server) handleSetDashboardItemIcon(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, ok := parsePathID(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "Invalid item ID")
+		return
+	}
+	var req struct {
+		IconURL string `json:"icon_url"`
+		IconSVG string `json:"icon_svg"`
+	}
+	if err := decodeJSON(r, &req, 128*1024); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	safeURI, iconErr := resolveIconInput(req.IconURL, req.IconSVG, "")
+	if iconErr != nil || safeURI == "" {
+		msg := "请提供有效的图标地址或 SVG 代码"
+		if iconErr != nil {
+			msg = iconErr.Error()
+		}
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`UPDATE dashboard_items SET icon_url = ?, updated_at = ? WHERE id = ? AND user_id = ?`, safeURI, nowISO(), id, ctx.User.ID)
+		return e
+	})
+	items := s.listDashboardItems(ctx.User.ID)
+	var updated DashboardItem
+	for _, it := range items {
+		if it.ID == id {
+			updated = it
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"item": updated})
+}
+
 func (s *Server) handleDeleteDashboardItem(w http.ResponseWriter, r *http.Request) {
 	ctx, ok := s.requireAuth(w, r)
 	if !ok {
@@ -782,6 +919,15 @@ func (s *Server) handleDeleteDashboardItem(w http.ResponseWriter, r *http.Reques
 	id, ok := parsePathID(r, "id")
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "Invalid item ID")
+		return
+	}
+	var isLocked int
+	if err := s.store.SQL.QueryRow(`SELECT is_locked FROM dashboard_items WHERE id = ? AND user_id = ?`, id, ctx.User.ID).Scan(&isLocked); err != nil {
+		writeErr(w, http.StatusNotFound, "Card not found")
+		return
+	}
+	if isLocked != 0 {
+		writeErr(w, http.StatusForbidden, "该卡片已锁定禁止删除，请先解锁")
 		return
 	}
 	_ = s.store.WithWriteLock(func() error {
@@ -801,15 +947,30 @@ func (s *Server) handleReorderDashboard(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		IDs []int64 `json:"ids"`
+		OrderedIDs []int64 `json:"ordered_ids"`
+		IDs        []int64 `json:"ids"`
+		DesktopID  *int64  `json:"desktop_id"`
 	}
 	if err := decodeJSON(r, &req, 65536); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
 		return
 	}
+	ids := req.OrderedIDs
+	if len(ids) == 0 {
+		ids = req.IDs
+	}
+	if len(ids) == 0 {
+		writeErr(w, http.StatusBadRequest, "ordered_ids or ids is required")
+		return
+	}
+	now := nowISO()
 	_ = s.store.WithWriteLock(func() error {
-		for idx, id := range req.IDs {
-			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET sort_order = ? WHERE id = ? AND user_id = ?`, idx+1, id, ctx.User.ID)
+		for idx, id := range ids {
+			if req.DesktopID != nil && *req.DesktopID > 0 {
+				_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ? AND desktop_id = ?`, idx+1, now, id, ctx.User.ID, *req.DesktopID)
+			} else {
+				_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?`, idx+1, now, id, ctx.User.ID)
+			}
 		}
 		return nil
 	})
@@ -822,16 +983,19 @@ func (s *Server) handleUpdateDashboardSettings(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		WallpaperPreset *string `json:"wallpaper_preset"`
-		WallpaperURL    *string `json:"wallpaper_url"`
-		WallpaperDim    *int    `json:"wallpaper_dim"`
-		WallpaperBlur   *int    `json:"wallpaper_blur"`
-		CardPalette     *string `json:"card_palette"`
-		Columns         *int    `json:"columns"`
-		ShowSearch      *bool   `json:"show_search"`
-		ShowClock       *bool   `json:"show_clock"`
-		CardDensity     *string `json:"card_density"`
-		ResetTileStyles bool    `json:"reset_tile_styles"`
+		WallpaperPreset   *string `json:"wallpaper_preset"`
+		WallpaperURL      *string `json:"wallpaper_url"`
+		WallpaperDim      *int    `json:"wallpaper_dim"`
+		WallpaperBlur     *int    `json:"wallpaper_blur"`
+		CardPalette       *string `json:"card_palette"`
+		Columns           *int    `json:"columns"`
+		ShowSearch        *bool   `json:"show_search"`
+		ShowClock         *bool   `json:"show_clock"`
+		CardDensity       *string `json:"card_density"`
+		ShortcutsJSON     *string `json:"shortcuts_json"`
+		SetAsDefault      *bool   `json:"set_as_default"`
+		ApplyPaletteToAll bool    `json:"apply_palette_to_all"`
+		ResetTileStyles   bool    `json:"reset_tile_styles"`
 	}
 	if err := decodeJSON(r, &req, 4*1024*1024); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
@@ -879,6 +1043,9 @@ func (s *Server) handleUpdateDashboardSettings(w http.ResponseWriter, r *http.Re
 	if req.CardDensity != nil && (*req.CardDensity == "comfortable" || *req.CardDensity == "compact") {
 		cur.CardDensity = *req.CardDensity
 	}
+	if req.ShortcutsJSON != nil && len(*req.ShortcutsJSON) <= 4000 {
+		cur.ShortcutsJSON = *req.ShortcutsJSON
+	}
 
 	ssInt, scInt := 0, 0
 	if cur.ShowSearch {
@@ -888,35 +1055,51 @@ func (s *Server) handleUpdateDashboardSettings(w http.ResponseWriter, r *http.Re
 		scInt = 1
 	}
 	now := nowISO()
+	shouldResetTiles := req.ResetTileStyles || req.ApplyPaletteToAll
 	_ = s.store.WithWriteLock(func() error {
 		if s.store.Driver == "mysql" {
 			_, _ = s.store.SQL.Exec(
-				`INSERT INTO dashboard_settings (user_id, wallpaper_preset, wallpaper_url, wallpaper_dim, wallpaper_blur, card_palette, columns, show_search, show_clock, card_density, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`INSERT INTO dashboard_settings (user_id, wallpaper_preset, wallpaper_url, wallpaper_dim, wallpaper_blur, card_palette, columns, show_search, show_clock, card_density, shortcuts_json, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				 ON DUPLICATE KEY UPDATE wallpaper_preset=VALUES(wallpaper_preset), wallpaper_url=VALUES(wallpaper_url), wallpaper_dim=VALUES(wallpaper_dim),
 				 wallpaper_blur=VALUES(wallpaper_blur), card_palette=VALUES(card_palette), columns=VALUES(columns), show_search=VALUES(show_search),
-				 show_clock=VALUES(show_clock), card_density=VALUES(card_density), updated_at=VALUES(updated_at)`,
+				 show_clock=VALUES(show_clock), card_density=VALUES(card_density), shortcuts_json=VALUES(shortcuts_json), updated_at=VALUES(updated_at)`,
 				ctx.User.ID, cur.WallpaperPreset, cur.WallpaperURL, cur.WallpaperDim, cur.WallpaperBlur,
-				cur.CardPalette, cur.Columns, ssInt, scInt, cur.CardDensity, now,
+				cur.CardPalette, cur.Columns, ssInt, scInt, cur.CardDensity, cur.ShortcutsJSON, now,
 			)
 		} else {
 			_, _ = s.store.SQL.Exec(
-				`INSERT INTO dashboard_settings (user_id, wallpaper_preset, wallpaper_url, wallpaper_dim, wallpaper_blur, card_palette, columns, show_search, show_clock, card_density, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`INSERT INTO dashboard_settings (user_id, wallpaper_preset, wallpaper_url, wallpaper_dim, wallpaper_blur, card_palette, columns, show_search, show_clock, card_density, shortcuts_json, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(user_id) DO UPDATE SET wallpaper_preset=excluded.wallpaper_preset, wallpaper_url=excluded.wallpaper_url, wallpaper_dim=excluded.wallpaper_dim,
 				 wallpaper_blur=excluded.wallpaper_blur, card_palette=excluded.card_palette, columns=excluded.columns, show_search=excluded.show_search,
-				 show_clock=excluded.show_clock, card_density=excluded.card_density, updated_at=excluded.updated_at`,
+				 show_clock=excluded.show_clock, card_density=excluded.card_density, shortcuts_json=excluded.shortcuts_json, updated_at=excluded.updated_at`,
 				ctx.User.ID, cur.WallpaperPreset, cur.WallpaperURL, cur.WallpaperDim, cur.WallpaperBlur,
-				cur.CardPalette, cur.Columns, ssInt, scInt, cur.CardDensity, now,
+				cur.CardPalette, cur.Columns, ssInt, scInt, cur.CardDensity, cur.ShortcutsJSON, now,
 			)
 		}
-		if req.ResetTileStyles {
+		if shouldResetTiles {
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET tile_style = 'auto', updated_at = ? WHERE user_id = ?`, now, ctx.User.ID)
+		}
+		if req.SetAsDefault != nil {
+			nextTpl := "command"
+			if *req.SetAsDefault {
+				nextTpl = "desktop"
+			}
+			_, _ = s.store.SQL.Exec(`UPDATE users SET homepage_template = ?, updated_at = ? WHERE id = ?`, nextTpl, now, ctx.User.ID)
 		}
 		return nil
 	})
-	resp := map[string]any{"settings": cur}
-	if req.ResetTileStyles {
+	updatedUser, err := s.getUserByID(ctx.User.ID)
+	if err != nil || updatedUser == nil {
+		updatedUser = ctx.User
+	}
+	resp := map[string]any{
+		"settings":   cur,
+		"is_default": updatedUser.HomepageTemplate == "desktop",
+		"user":       s.toPublicUser(updatedUser),
+	}
+	if shouldResetTiles {
 		resp["items"] = s.listDashboardItems(ctx.User.ID)
 	}
 	writeJSON(w, http.StatusOK, resp)

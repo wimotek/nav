@@ -97,6 +97,7 @@ export interface DashboardDesktop {
   name: string;
   sort_order: number;
   is_default: boolean;
+  is_locked?: boolean;
   item_count: number;
   created_at: string;
   updated_at: string;
@@ -114,6 +115,7 @@ export interface DashboardItem {
   tile_style: DashboardTileStyle;
   sort_order: number;
   open_in_new_tab: boolean;
+  is_locked?: boolean;
   links?: DashboardItemEndpoint[];
   health_status?: HealthStatus;
   created_at: string;
@@ -130,6 +132,7 @@ export interface DashboardSettings {
   show_search: boolean;
   show_clock: boolean;
   card_density: 'comfortable' | 'compact';
+  shortcuts_json?: string;
 }
 
 export interface DashboardResponse {
@@ -278,6 +281,7 @@ export interface ResolvedGroup {
   effective_icon: string;
   is_mounted: boolean;
   is_virtual?: boolean;
+  is_locked?: boolean;
   mounted_from_label?: string | null;
 }
 
@@ -295,6 +299,7 @@ export interface ResolvedBookmark {
   icon_url: string;
   is_public: boolean;
   is_pinned: boolean;
+  is_locked?: boolean;
   pin_source: PinSource;
   rating: number;
   rating_source: RatingSource;

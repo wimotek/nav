@@ -281,6 +281,60 @@ func allMCPTools() []mcpToolDef {
 				"properties": map[string]any{},
 			},
 		},
+		{
+			Name:          "set_site_bookmark_icon",
+			Description:   "为全站公共书签提交并安全清洗自定义 SVG 图标（或图标 URL），支持 AI 批量美化图标（管理员 + site:write）。",
+			ScopeGroup:    "public",
+			RequiredScope: "site:write",
+			AdminOnly:     true,
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"bookmark_id"},
+				"properties": map[string]any{
+					"bookmark_id": map[string]any{"type": "integer"},
+					"icon_svg":    map[string]any{"type": "string", "description": "完整 <svg ...>...</svg> 源码（最大 32KB，自动安全校验防 XSS）"},
+					"icon_url":    map[string]any{"type": "string", "description": "可选：图标 URL 或 data:image URI"},
+				},
+			},
+		},
+		{
+			Name:          "batch_set_bookmark_icons",
+			Description:   "批量为多条公共或个人书签设置自定义 SVG 图标或图标 URL（严格校验权限与 SVG 安全白名单）。",
+			ScopeGroup:    "public",
+			RequiredScope: "mcp",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"items"},
+				"properties": map[string]any{
+					"scope": map[string]any{"type": "string", "enum": []string{"site", "mine"}, "description": "目标作用域，默认 mine"},
+					"items": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"bookmark_id"},
+							"properties": map[string]any{
+								"bookmark_id": map[string]any{"type": "integer"},
+								"icon_svg":    map[string]any{"type": "string"},
+								"icon_url":    map[string]any{"type": "string"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Name:          "list_bookmarks_for_icon_curation",
+			Description:   "筛选缺少图标或仍使用默认首字母占位图标的书签清单，便于 AI 批量绘制与提交 SVG 图标。",
+			ScopeGroup:    "public",
+			RequiredScope: "mcp",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"scope":               map[string]any{"type": "string", "enum": []string{"site", "mine"}, "description": "作用域，默认 mine"},
+					"only_missing_custom": map[string]any{"type": "boolean", "description": "仅返回缺少自定义图标的书签，默认 true"},
+				},
+			},
+		},
 
 		// ---- Personal Collection & Multi-Desktop Tools ----
 		{
@@ -464,7 +518,7 @@ func allMCPTools() []mcpToolDef {
 		},
 		{
 			Name:          "add_desktop_card",
-			Description:   "向指定的个人桌面添加一张快捷启动磁贴卡片，支持多连接地址与备注（不传 desktop_id 时添加到默认桌面）。",
+			Description:   "向指定的个人桌面添加一张快捷启动磁贴卡片，支持多连接地址、自定义 SVG 图标与备注（不传 desktop_id 时添加到默认桌面）。",
 			ScopeGroup:    "personal",
 			RequiredScope: "personal:write",
 			InputSchema: map[string]any{
@@ -476,7 +530,39 @@ func allMCPTools() []mcpToolDef {
 					"url":        map[string]any{"type": "string", "description": "默认 URL（若传 links 可省略）"},
 					"links":      linksSchema,
 					"subtitle":   map[string]any{"type": "string"},
+					"icon_svg":   map[string]any{"type": "string", "description": "可选：完整 <svg>...</svg> 图标代码"},
+					"icon_url":   map[string]any{"type": "string"},
 					"tile_style": map[string]any{"type": "string", "enum": []string{"auto", "dark", "light", "glass", "ocean", "emerald", "amber", "violet"}},
+				},
+			},
+		},
+		{
+			Name:          "set_my_bookmark_icon",
+			Description:   "为当前用户的个人书签提交自定义 SVG 图标（自动安全清洗防 XSS，需 personal:write）。",
+			ScopeGroup:    "personal",
+			RequiredScope: "personal:write",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"bookmark_id"},
+				"properties": map[string]any{
+					"bookmark_id": map[string]any{"type": "integer"},
+					"icon_svg":    map[string]any{"type": "string", "description": "完整 <svg ...>...</svg> 源码"},
+					"icon_url":    map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:          "set_desktop_card_icon",
+			Description:   "为当前用户的个人桌面卡片提交自定义 SVG 图标或图标 URL（需 personal:write）。",
+			ScopeGroup:    "personal",
+			RequiredScope: "personal:write",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"item_id"},
+				"properties": map[string]any{
+					"item_id":  map[string]any{"type": "integer", "description": "桌面卡片 ID"},
+					"icon_svg": map[string]any{"type": "string", "description": "完整 <svg ...>...</svg> 源码"},
+					"icon_url": map[string]any{"type": "string"},
 				},
 			},
 		},
@@ -547,6 +633,13 @@ func mcpPromptsList() []mcpPromptDef {
 			Description: "公共导航质量巡检与 AI 批量评分标准工作流（严格跳过人工精修条目）",
 			Arguments:   []mcpPromptArg{},
 		},
+		{
+			Name:        "curate_svg_icons",
+			Description: "AI 批量设计并提交精美自定义 SVG 书签图标的标准工作流",
+			Arguments: []mcpPromptArg{
+				{Name: "scope", Description: "目标作用域：mine 或 site", Required: false},
+			},
+		},
 	}
 }
 
@@ -611,6 +704,26 @@ func buildMCPPromptMessages(name string, args map[string]any) map[string]any {
 							"Step 2: 对疑似异常或待评估链接调用 probe_link_health 验证实际可达性。\n" +
 							"Step 3: 按 1-5 星标准（5★ 核心高频且高可用；4★ 重要团队工具；3★ 常规可用资源；2★ 边缘/描述缺失；1★ 不可达/待下线）调用 batch_rate_site_bookmarks 写入评分与简明中文理由。\n" +
 							"Step 4: 汇总汇报更新条数、被保护跳过的人工精修条数，以及建议清理或修复的死链清单。",
+					},
+				},
+			},
+		}
+	case "curate_svg_icons":
+		sc := mcpStringArg(args, "scope")
+		if sc != "site" {
+			sc = "mine"
+		}
+		return map[string]any{
+			"description": "AI 批量设计与提交 SVG 书签图标工作流",
+			"messages": []map[string]any{
+				{
+					"role": "user",
+					"content": map[string]any{
+						"type": "text",
+						"text": "请为导航书签批量设计并提交清晰、克制、现代风格的自定义 SVG 图标（scope=" + sc + "）：\n" +
+							"1. 先调用 list_bookmarks_for_icon_curation 列出缺少精美图标的条目。\n" +
+							"2. 为每个服务设计 64x64 viewBox 的矢量 SVG 图标（仅使用 svg/g/path/rect/circle/polygon/linearGradient 等基础标签，禁止 script/style/外链）。\n" +
+							"3. 调用 set_my_bookmark_icon / set_site_bookmark_icon 或 batch_set_bookmark_icons 提交 SVG，并返回更新汇总。",
 					},
 				},
 			},
@@ -1083,11 +1196,15 @@ func (s *Server) mcpDeleteGroup(expectedUID int64, args map[string]any, notFound
 		return nil, &mcpRPCError{Code: -32602, Message: "group_id 参数无效"}
 	}
 	var ownerUID int64
-	if err := s.store.SQL.QueryRow(`SELECT user_id FROM groups WHERE id = ?`, groupID).Scan(&ownerUID); err != nil {
+	var isLocked int
+	if err := s.store.SQL.QueryRow(`SELECT user_id, is_locked FROM groups WHERE id = ?`, groupID).Scan(&ownerUID, &isLocked); err != nil {
 		return nil, &mcpRPCError{Code: -32601, Message: notFoundMsg}
 	}
 	if ownerUID != expectedUID {
 		return nil, &mcpRPCError{Code: -32003, Message: wrongOwnerMsg}
+	}
+	if isLocked != 0 {
+		return nil, &mcpRPCError{Code: -32003, Message: "该分组已锁定禁止删除，请先解锁"}
 	}
 	_ = s.store.WithWriteLock(func() error {
 		_, _ = s.store.SQL.Exec(`DELETE FROM bookmark_groups WHERE group_id = ?`, groupID)
@@ -1129,7 +1246,10 @@ func (s *Server) mcpCreateBookmark(ctx AuthContext, targetUID int64, args map[st
 		}
 	}
 	desc := strings.TrimSpace(mcpStringArg(args, "description"))
-	iconURL := generateInitialIconURI(title)
+	iconURL, iconErr := resolveIconInput(mcpStringArg(args, "icon_url"), mcpStringArg(args, "icon_svg"), title)
+	if iconErr != nil {
+		return nil, &mcpRPCError{Code: -32602, Message: iconErr.Error()}
+	}
 	isPub := 1
 	if targetUID != 0 && !mcpBoolArg(args, "is_public", true) {
 		isPub = 0
@@ -1203,6 +1323,20 @@ func (s *Server) mcpUpdateBookmark(expectedUID int64, args map[string]any, notFo
 	if d, has := mcpOptStringArg(args, "description"); has {
 		desc = strings.TrimSpace(d)
 	}
+	iconURL := cur.IconURL
+	if rawSVG, hasSVG := mcpOptStringArg(args, "icon_svg"); hasSVG && strings.TrimSpace(rawSVG) != "" {
+		safeURI, svgErr := sanitizeSVGIcon(rawSVG)
+		if svgErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: svgErr.Error()}
+		}
+		iconURL = safeURI
+	} else if rawIconURL, hasIconURL := mcpOptStringArg(args, "icon_url"); hasIconURL {
+		safeURI, iconErr := resolveIconInput(rawIconURL, "", title)
+		if iconErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: iconErr.Error()}
+		}
+		iconURL = safeURI
+	}
 	isPub := 0
 	if cur.IsPublic {
 		isPub = 1
@@ -1223,8 +1357,8 @@ func (s *Server) mcpUpdateBookmark(expectedUID int64, args map[string]any, notFo
 
 	err = s.store.WithWriteLock(func() error {
 		_, e := s.store.SQL.Exec(
-			`UPDATE bookmarks SET source_id = NULL, title = ?, url = ?, canonical_url = ?, description = ?, is_public = ?, updated_at = ? WHERE id = ?`,
-			title, rawURL, canonicalizeURL(rawURL), desc, isPub, now, bookmarkID,
+			`UPDATE bookmarks SET source_id = NULL, title = ?, url = ?, canonical_url = ?, description = ?, icon_url = ?, is_public = ?, updated_at = ? WHERE id = ?`,
+			title, rawURL, canonicalizeURL(rawURL), desc, iconURL, isPub, now, bookmarkID,
 		)
 		if e != nil {
 			return e
@@ -1463,6 +1597,9 @@ func (s *Server) executeMCPTool(reqCtx context.Context, ctx AuthContext, ip, too
 		}
 		if cur.UserID != 0 {
 			return nil, &mcpRPCError{Code: -32003, Message: "目标书签不属于公共收藏夹，请改用个人工具"}
+		}
+		if cur.IsLocked {
+			return nil, &mcpRPCError{Code: -32003, Message: "该书签已锁定禁止删除，请先解锁"}
 		}
 		var materialized int64
 		_ = s.store.WithWriteLock(func() error {
@@ -1741,6 +1878,9 @@ func (s *Server) executeMCPTool(reqCtx context.Context, ctx AuthContext, ip, too
 		if cur.UserID != ctx.User.ID {
 			return nil, &mcpRPCError{Code: -32003, Message: "仅允许操作当前 Token 所属用户的个人书签"}
 		}
+		if cur.IsLocked {
+			return nil, &mcpRPCError{Code: -32003, Message: "该书签已锁定禁止删除，请先解锁"}
+		}
 		_ = s.store.WithWriteLock(func() error {
 			_, _ = s.store.SQL.Exec(`DELETE FROM bookmark_groups WHERE bookmark_id = ?`, bookmarkID)
 			_, _ = s.store.SQL.Exec(`DELETE FROM bookmark_links WHERE bookmark_id = ?`, bookmarkID)
@@ -1880,7 +2020,10 @@ func (s *Server) executeMCPTool(reqCtx context.Context, ctx AuthContext, ip, too
 			tileStyle = "auto"
 		}
 		subtitle := strings.TrimSpace(mcpStringArg(args, "subtitle"))
-		iconURL := generateInitialIconURI(title)
+		iconURL, iconErr := resolveIconInput(mcpStringArg(args, "icon_url"), mcpStringArg(args, "icon_svg"), title)
+		if iconErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: iconErr.Error()}
+		}
 		now := nowISO()
 		var newID int64
 		err := s.store.WithWriteLock(func() error {
@@ -1904,6 +2047,173 @@ func (s *Server) executeMCPTool(reqCtx context.Context, ctx AuthContext, ip, too
 			}
 		}
 		return DashboardItem{ID: newID, UserID: ctx.User.ID, DesktopID: desktopID, Title: title, URL: rawURL}, nil
+
+	case "set_site_bookmark_icon":
+		if e := mcpAssertAuthorized(ctx, toolName, "site:write", true); e != nil {
+			return nil, e
+		}
+		bookmarkID, ok := mcpInt64Arg(args, "bookmark_id")
+		if !ok || bookmarkID <= 0 {
+			return nil, &mcpRPCError{Code: -32602, Message: "bookmark_id 参数无效"}
+		}
+		cur, err := s.getRawBookmark(bookmarkID)
+		if err != nil || cur.UserID != 0 {
+			return nil, &mcpRPCError{Code: -32601, Message: "公共书签不存在"}
+		}
+		safeURI, iconErr := resolveIconInput(mcpStringArg(args, "icon_url"), mcpStringArg(args, "icon_svg"), "")
+		if iconErr != nil || safeURI == "" {
+			msg := "请提供有效的 icon_svg 或 icon_url"
+			if iconErr != nil {
+				msg = iconErr.Error()
+			}
+			return nil, &mcpRPCError{Code: -32602, Message: msg}
+		}
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`UPDATE bookmarks SET icon_url = ?, updated_at = ? WHERE id = ?`, safeURI, nowISO(), bookmarkID)
+			return e
+		})
+		updated, _ := s.getRawBookmark(bookmarkID)
+		s.writeAudit(&ctx.User.ID, ctx.User.Username, "mcp.set_site_bookmark_icon", "site_bookmark", fmt.Sprintf("%d", bookmarkID), "MCP 更新公共书签自定义 SVG 图标", ip)
+		return map[string]any{"ok": true, "bookmark": updated}, nil
+
+	case "set_my_bookmark_icon":
+		if e := mcpAssertAuthorized(ctx, toolName, "personal:write", false); e != nil {
+			return nil, e
+		}
+		bookmarkID, ok := mcpInt64Arg(args, "bookmark_id")
+		if !ok || bookmarkID <= 0 {
+			return nil, &mcpRPCError{Code: -32602, Message: "bookmark_id 参数无效"}
+		}
+		cur, err := s.getRawBookmark(bookmarkID)
+		if err != nil || cur.UserID != ctx.User.ID {
+			return nil, &mcpRPCError{Code: -32601, Message: "个人书签不存在或无权操作"}
+		}
+		safeURI, iconErr := resolveIconInput(mcpStringArg(args, "icon_url"), mcpStringArg(args, "icon_svg"), "")
+		if iconErr != nil || safeURI == "" {
+			msg := "请提供有效的 icon_svg 或 icon_url"
+			if iconErr != nil {
+				msg = iconErr.Error()
+			}
+			return nil, &mcpRPCError{Code: -32602, Message: msg}
+		}
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`UPDATE bookmarks SET icon_url = ?, updated_at = ? WHERE id = ?`, safeURI, nowISO(), bookmarkID)
+			return e
+		})
+		updated, _ := s.getRawBookmark(bookmarkID)
+		return map[string]any{"ok": true, "bookmark": updated}, nil
+
+	case "set_desktop_card_icon":
+		if e := mcpAssertAuthorized(ctx, toolName, "personal:write", false); e != nil {
+			return nil, e
+		}
+		itemID, ok := mcpInt64Arg(args, "item_id")
+		if !ok || itemID <= 0 {
+			return nil, &mcpRPCError{Code: -32602, Message: "item_id 参数无效"}
+		}
+		safeURI, iconErr := resolveIconInput(mcpStringArg(args, "icon_url"), mcpStringArg(args, "icon_svg"), "")
+		if iconErr != nil || safeURI == "" {
+			msg := "请提供有效的 icon_svg 或 icon_url"
+			if iconErr != nil {
+				msg = iconErr.Error()
+			}
+			return nil, &mcpRPCError{Code: -32602, Message: msg}
+		}
+		var affected int64
+		_ = s.store.WithWriteLock(func() error {
+			res, e := s.store.SQL.Exec(`UPDATE dashboard_items SET icon_url = ?, updated_at = ? WHERE id = ? AND user_id = ?`, safeURI, nowISO(), itemID, ctx.User.ID)
+			if res != nil {
+				affected, _ = res.RowsAffected()
+			}
+			return e
+		})
+		if affected == 0 {
+			return nil, &mcpRPCError{Code: -32601, Message: "桌面卡片不存在或无权操作"}
+		}
+		for _, it := range s.listDashboardItems(ctx.User.ID) {
+			if it.ID == itemID {
+				return map[string]any{"ok": true, "item": it}, nil
+			}
+		}
+		return map[string]any{"ok": true, "item_id": itemID}, nil
+
+	case "batch_set_bookmark_icons":
+		scope := strings.TrimSpace(mcpStringArg(args, "scope"))
+		expectedUID := ctx.User.ID
+		if scope == "site" {
+			if e := mcpAssertAuthorized(ctx, toolName, "site:write", true); e != nil {
+				return nil, e
+			}
+			expectedUID = 0
+		} else {
+			if e := mcpAssertAuthorized(ctx, toolName, "personal:write", false); e != nil {
+				return nil, e
+			}
+		}
+		rawItems, _ := args["items"].([]any)
+		updatedCount := 0
+		failedCount := 0
+		results := make([]map[string]any, 0, len(rawItems))
+		for _, entry := range rawItems {
+			obj, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			bid, _ := mcpInt64Arg(obj, "bookmark_id")
+			cur, err := s.getRawBookmark(bid)
+			if err != nil || cur.UserID != expectedUID {
+				failedCount++
+				results = append(results, map[string]any{"bookmark_id": bid, "updated": false, "error": "书签不存在或无权操作"})
+				continue
+			}
+			safeURI, iconErr := resolveIconInput(mcpStringArg(obj, "icon_url"), mcpStringArg(obj, "icon_svg"), "")
+			if iconErr != nil || safeURI == "" {
+				failedCount++
+				msg := "缺少有效图标"
+				if iconErr != nil {
+					msg = iconErr.Error()
+				}
+				results = append(results, map[string]any{"bookmark_id": bid, "updated": false, "error": msg})
+				continue
+			}
+			_ = s.store.WithWriteLock(func() error {
+				_, e := s.store.SQL.Exec(`UPDATE bookmarks SET icon_url = ?, updated_at = ? WHERE id = ?`, safeURI, nowISO(), bid)
+				return e
+			})
+			updatedCount++
+			results = append(results, map[string]any{"bookmark_id": bid, "updated": true})
+		}
+		return map[string]any{"updated_count": updatedCount, "failed_count": failedCount, "results": results}, nil
+
+	case "list_bookmarks_for_icon_curation":
+		scope := strings.TrimSpace(mcpStringArg(args, "scope"))
+		targetUID := ctx.User.ID
+		if scope == "site" {
+			if e := mcpAssertAuthorized(ctx, toolName, "site:read", false); e != nil {
+				return nil, e
+			}
+			targetUID = 0
+		} else {
+			if e := mcpAssertAuthorized(ctx, toolName, "personal:read", false); e != nil {
+				return nil, e
+			}
+		}
+		onlyMissing := mcpBoolArg(args, "only_missing_custom", true)
+		out := make([]map[string]any, 0)
+		for _, b := range s.listBookmarks(targetUID, false) {
+			isDefault := b.IconURL == "" || strings.HasPrefix(b.IconURL, "data:image/svg+xml;base64,")
+			if onlyMissing && !isDefault {
+				continue
+			}
+			out = append(out, map[string]any{
+				"id":          b.ID,
+				"title":       b.Title,
+				"url":         b.URL,
+				"description": b.Description,
+				"icon_url":    b.IconURL,
+			})
+		}
+		return map[string]any{"scope": scope, "count": len(out), "bookmarks": out}, nil
 
 	case "search_bookmarks":
 		if e := mcpAssertAuthorized(ctx, toolName, "personal:read", false); e != nil {
