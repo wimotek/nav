@@ -686,14 +686,40 @@ func (s *Server) handleAddDashboardFromBookmark(w http.ResponseWriter, r *http.R
 	}
 	desktops := s.ensureDefaultDesktop(ctx.User.ID)
 	desktopID := desktops[0].ID
+	for _, d := range desktops {
+		if d.IsDefault {
+			desktopID = d.ID
+			break
+		}
+	}
 	if req.DesktopID != nil && *req.DesktopID > 0 {
+		found := false
 		for _, d := range desktops {
 			if d.ID == *req.DesktopID {
 				desktopID = d.ID
+				found = true
 				break
 			}
 		}
+		if !found {
+			writeErr(w, http.StatusNotFound, "目标桌面不存在")
+			return
+		}
 	}
+
+	// Deduplicate within the target desktop
+	existingItems := s.listDashboardItems(ctx.User.ID)
+	for _, it := range existingItems {
+		if it.DesktopID == desktopID && ((it.BookmarkID != nil && *it.BookmarkID == bm.ID) || canonicalizeURL(it.URL) == bm.CanonicalURL) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"item":         it,
+				"deduplicated": true,
+				"desktops":     s.listDesktopsRaw(ctx.User.ID),
+			})
+			return
+		}
+	}
+
 	style := strings.TrimSpace(req.TileStyle)
 	if style == "" {
 		style = "auto"
@@ -701,10 +727,12 @@ func (s *Server) handleAddDashboardFromBookmark(w http.ResponseWriter, r *http.R
 	now := nowISO()
 	var newID int64
 	_ = s.store.WithWriteLock(func() error {
+		var maxOrder int
+		_ = s.store.SQL.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM dashboard_items WHERE user_id = ? AND desktop_id = ?`, ctx.User.ID, desktopID).Scan(&maxOrder)
 		res, e := s.store.SQL.Exec(
 			`INSERT INTO dashboard_items (desktop_id, user_id, bookmark_id, title, url, canonical_url, subtitle, icon_url, tile_style, open_in_new_tab, sort_order, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 999, ?, ?)`,
-			desktopID, ctx.User.ID, bm.ID, bm.Title, bm.URL, bm.CanonicalURL, bm.Description, bm.IconURL, style, now, now,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+			desktopID, ctx.User.ID, bm.ID, bm.Title, bm.URL, bm.CanonicalURL, bm.Description, bm.IconURL, style, maxOrder+1, now, now,
 		)
 		if e != nil {
 			return e
@@ -721,8 +749,9 @@ func (s *Server) handleAddDashboardFromBookmark(w http.ResponseWriter, r *http.R
 		}
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"item":     created,
-		"desktops": s.listDesktopsRaw(ctx.User.ID),
+		"item":         created,
+		"deduplicated": false,
+		"desktops":     s.listDesktopsRaw(ctx.User.ID),
 	})
 }
 
@@ -752,6 +781,14 @@ func (s *Server) handleUpdateDashboardItem(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
 		return
 	}
+	if req.DesktopID != nil && *req.DesktopID > 0 {
+		var ownedCount int
+		_ = s.store.SQL.QueryRow(`SELECT COUNT(*) FROM dashboard_desktops WHERE id = ? AND user_id = ?`, *req.DesktopID, ctx.User.ID).Scan(&ownedCount)
+		if ownedCount == 0 {
+			writeErr(w, http.StatusNotFound, "目标桌面不存在或无权访问")
+			return
+		}
+	}
 	var resolvedIcon *string
 	if req.IconSVG != nil && strings.TrimSpace(*req.IconSVG) != "" {
 		safeURI, svgErr := sanitizeSVGIcon(*req.IconSVG)
@@ -772,7 +809,13 @@ func (s *Server) handleUpdateDashboardItem(w http.ResponseWriter, r *http.Reques
 	now := nowISO()
 	_ = s.store.WithWriteLock(func() error {
 		if req.DesktopID != nil && *req.DesktopID > 0 {
-			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET desktop_id = ?, updated_at = ? WHERE id = ? AND user_id = ?`, *req.DesktopID, now, id, ctx.User.ID)
+			var curDesktopID int64
+			_ = s.store.SQL.QueryRow(`SELECT desktop_id FROM dashboard_items WHERE id = ? AND user_id = ?`, id, ctx.User.ID).Scan(&curDesktopID)
+			if curDesktopID != *req.DesktopID {
+				var maxOrder int
+				_ = s.store.SQL.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM dashboard_items WHERE user_id = ? AND desktop_id = ?`, ctx.User.ID, *req.DesktopID).Scan(&maxOrder)
+				_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET desktop_id = ?, sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?`, *req.DesktopID, maxOrder+1, now, id, ctx.User.ID)
+			}
 		}
 		if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*req.Title), now, id, ctx.User.ID)

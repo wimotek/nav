@@ -215,6 +215,10 @@ export function DesktopDashboard({
   >(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
+  // Move card to another desktop modal state
+  const [movingItem, setMovingItem] = useState<DashboardItem | null>(null);
+  const [movingBusyDesktopId, setMovingBusyDesktopId] = useState<number | null>(null);
+
   // Multi-Desktop Manager Popover / Modal
   const [desktopManagerOpen, setDesktopManagerOpen] = useState(false);
   const [newDesktopName, setNewDesktopName] = useState('');
@@ -760,6 +764,8 @@ export function DesktopDashboard({
 
   const handleImportBookmark = async (bm: ResolvedBookmark) => {
     if (!requireSignedIn()) return;
+    const targetDesktopId = formDesktopId || activeDesktopId;
+    const targetDesktopName = desktops.find((d) => d.id === targetDesktopId)?.name || activeDesktop?.name || '个人桌面';
     setImportingId(bm.id);
     try {
       const res = await apiRequest<{
@@ -768,19 +774,45 @@ export function DesktopDashboard({
         desktops?: DashboardDesktop[];
       }>('/api/dashboard/items/from-bookmark', {
         method: 'POST',
-        body: { bookmark_id: bm.id, desktop_id: activeDesktopId },
+        body: { bookmark_id: bm.id, desktop_id: targetDesktopId },
       });
       if (res.deduplicated) {
-        toast.info(`「${bm.title}」已在当前桌面中`);
+        toast.info(`「${bm.title}」已在「${targetDesktopName}」中`);
       } else {
         setItems((prev) => [...prev, res.item]);
         if (res.desktops) setDesktops(res.desktops);
-        toast.success(`已添加「${res.item.title}」到「${activeDesktop?.name || '个人桌面'}」`);
+        toast.success(`已添加「${res.item.title}」到「${targetDesktopName}」`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '导入失败');
     } finally {
       setImportingId(null);
+    }
+  };
+
+  const handleMoveCardToDesktop = async (item: DashboardItem, targetDesktop: DashboardDesktop) => {
+    if (!requireSignedIn()) return;
+    if (item.desktop_id === targetDesktop.id) {
+      setMovingItem(null);
+      return;
+    }
+    setMovingBusyDesktopId(targetDesktop.id);
+    try {
+      const res = await apiRequest<{ item: DashboardItem; desktops?: DashboardDesktop[] }>(
+        `/api/dashboard/items/${item.id}`,
+        {
+          method: 'PUT',
+          body: { desktop_id: targetDesktop.id },
+        },
+      );
+      setItems((prev) => prev.map((it) => (it.id === res.item.id ? res.item : it)));
+      if (res.desktops) setDesktops(res.desktops);
+      setMovingItem(null);
+      toast.success(`已将「${item.title}」移动到「${targetDesktop.name}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '移动卡片失败');
+    } finally {
+      setMovingBusyDesktopId(null);
     }
   };
 
@@ -1629,6 +1661,22 @@ export function DesktopDashboard({
                                 >
                                   {item.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
                                 </button>
+                                {desktops.length > 1 && (
+                                  <button
+                                    type="button"
+                                    data-testid={`desktop-card-move-btn-${item.id}`}
+                                    onClick={() => setMovingItem(item)}
+                                    aria-label={`移动卡片 ${item.title} 到其他桌面`}
+                                    title="移动到其他桌面"
+                                    className={`p-1 rounded-md transition-colors ${
+                                      styleCfg.isLightCard
+                                        ? 'text-slate-600 hover:bg-slate-200/80'
+                                        : 'text-white/80 hover:bg-white/15'
+                                    }`}
+                                  >
+                                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(item)}
@@ -2395,6 +2443,27 @@ export function DesktopDashboard({
               </form>
             ) : (
               <div className="p-6 space-y-4">
+                {desktops.length > 1 && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      添加到目标桌面
+                    </label>
+                    <select
+                      data-testid="import-target-desktop-select"
+                      value={formDesktopId || activeDesktopId}
+                      onChange={(e) => setFormDesktopId(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+                    >
+                      {desktops.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                          {d.is_default ? '（默认）' : ''} · {items.filter((it) => it.desktop_id === d.id).length} 张卡片
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -2411,7 +2480,13 @@ export function DesktopDashboard({
                     <div className="py-8 text-center text-xs text-slate-400">未找到匹配的书签</div>
                   ) : (
                     importableBookmarks.map((bm) => {
-                      const alreadyAdded = existingUrlSet.has(bm.url.replace(/\/+$/, '').toLowerCase());
+                      const targetDeskId = formDesktopId || activeDesktopId;
+                      const bmNormUrl = bm.url.replace(/\/+$/, '').toLowerCase();
+                      const alreadyAdded = items.some(
+                        (it) =>
+                          it.desktop_id === targetDeskId &&
+                          (it.bookmark_id === bm.id || it.url.replace(/\/+$/, '').toLowerCase() === bmNormUrl),
+                      );
                       return (
                         <div
                           key={bm.id}
@@ -2895,6 +2970,95 @@ export function DesktopDashboard({
                   </button>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Move Card to Another Desktop Modal */}
+      {movingItem && (
+        <div
+          data-testid="move-card-desktop-modal"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="移动卡片到其他桌面"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && movingBusyDesktopId === null) {
+              setMovingItem(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">移动到其他桌面</h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  选择卡片「{movingItem.title}」的新目标桌面
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMovingItem(null)}
+                aria-label="关闭移动弹窗"
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-2 max-h-[60vh] overflow-y-auto">
+              {desktops.map((desk) => {
+                const isCurrent = desk.id === movingItem.desktop_id;
+                const busy = movingBusyDesktopId === desk.id;
+                const deskCount = items.filter((it) => it.desktop_id === desk.id).length;
+                return (
+                  <button
+                    key={desk.id}
+                    type="button"
+                    data-testid={`move-to-desktop-option-${desk.id}`}
+                    disabled={isCurrent || movingBusyDesktopId !== null}
+                    onClick={() => void handleMoveCardToDesktop(movingItem, desk)}
+                    className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
+                      isCurrent
+                        ? 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-800/40 opacity-65 cursor-default'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 hover:border-blue-400 dark:hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/25'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Monitor className="w-4 h-4 text-blue-500 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {desk.name}
+                          </span>
+                          {desk.is_default && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 shrink-0">
+                              默认
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                          {deskCount} 张卡片
+                        </span>
+                      </div>
+                    </div>
+                    <span className="text-xs font-medium shrink-0 text-blue-600 dark:text-blue-400">
+                      {busy ? '移动中…' : isCurrent ? '当前桌面' : '移到此桌面'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setMovingItem(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
             </div>
           </div>
         </div>

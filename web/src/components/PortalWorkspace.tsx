@@ -33,13 +33,16 @@ import { apiRequest } from '../lib/api';
 import { compareBookmarks, getRatingSourceFullLabel } from '../lib/qualitySort';
 import {
   computeExpandedTreeIdsForActiveGroup,
+  computeHorizontalGroupNav,
   detectHorizontalSwipe,
-  toggleAccordionGroup,
+  getDescendantGroupIds,
   toggleTreeNodeExpanded,
   type NavigationShortcutsConfig,
 } from '../lib/workspaceRules';
 import type {
   BookmarkSortMode,
+  DashboardDesktop,
+  DashboardItem,
   HomepageTemplate,
   Locale,
   PublicUser,
@@ -130,10 +133,11 @@ export function PortalWorkspace({
   // Directory Tree: default ALL collapsed; selecting a group opens ONLY its ancestor branch
   const [expandedTreeIds, setExpandedTreeIds] = useState<number[]>([]);
 
-  // All-Groups View mode: default 'accordion' (all groups collapsed, click to expand ONE group at a time)
-  const [allGroupsViewMode, setAllGroupsViewMode] = useState<'accordion' | 'cards' | 'expanded'>('accordion');
-  const [expandedAccordionGroupId, setExpandedAccordionGroupId] = useState<number | null>(null);
-  const [groupQuickFilter, setGroupQuickFilter] = useState('');
+  // Multi-Desktop Target Picker Modal when clicking "添加到个人桌面"
+  const [desktopPickerBookmark, setDesktopPickerBookmark] = useState<ResolvedBookmark | null>(null);
+  const [desktopPickerList, setDesktopPickerList] = useState<DashboardDesktop[]>([]);
+  const [desktopPickerExistingIds, setDesktopPickerExistingIds] = useState<number[]>([]);
+  const [desktopPickerBusyId, setDesktopPickerBusyId] = useState<number | null>(null);
 
   // Confirm delete dialog state (replaces instant one-click delete!)
   const [confirmTarget, setConfirmTarget] = useState<
@@ -202,12 +206,10 @@ export function PortalWorkspace({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [sortMode, bmModalOpen, grpModalOpen, confirmTarget]);
 
-  // Reset selected group & collapse directory tree + accordion when switching scope
+  // Reset selected group & collapse directory tree when switching scope
   useEffect(() => {
     setSelectedGroupId(null);
     setExpandedTreeIds([]);
-    setExpandedAccordionGroupId(null);
-    setGroupQuickFilter('');
   }, [scope]);
 
   // When selecting a group, auto-expand ONLY that group's ancestor branch in the directory tree
@@ -319,6 +321,34 @@ export function PortalWorkspace({
     const expandedSet = new Set(expandedTreeIds);
     return orderedGroupTree.filter((row) => row.ancestorIds.every((aid) => expandedSet.has(aid)));
   }, [orderedGroupTree, expandedTreeIds]);
+
+  // Cumulative subtree bookmark counts so parent categories (e.g., 跨境电商, AI) show total items including subcategories
+  const groupSubtreeCountMap = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const g of activeGroups) {
+      const ids = getDescendantGroupIds(activeGroups, g.id);
+      let count = 0;
+      for (const b of activeBookmarks) {
+        if (b.group_ids.some((gid) => ids.has(gid))) count += 1;
+      }
+      map.set(g.id, count);
+    }
+    return map;
+  }, [activeGroups, activeBookmarks]);
+
+  const groupHasChildrenSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const row of orderedGroupTree) {
+      if (row.hasChildren) set.add(row.group.id);
+    }
+    return set;
+  }, [orderedGroupTree]);
+
+  // Cascading horizontal group nav: Row 1 shows ONLY root categories; Row 2+ shows ONLY the selected branch's children
+  const horizontalGroupNav = useMemo(
+    () => computeHorizontalGroupNav(activeGroups, selectedGroupId),
+    [activeGroups, selectedGroupId],
+  );
 
   const openCreateBookmark = () => {
     if (!user) {
@@ -731,7 +761,6 @@ export function PortalWorkspace({
         const g = confirmTarget.item;
         await apiRequest(`/api/groups/${g.id}`, { method: 'DELETE' });
         if (selectedGroupId === g.id) setSelectedGroupId(null);
-        if (expandedAccordionGroupId === g.id) setExpandedAccordionGroupId(null);
         toast.success(`已删除分组「${g.effective_name}」`);
       }
       setConfirmTarget(null);
@@ -743,23 +772,57 @@ export function PortalWorkspace({
     }
   };
 
+  const addBookmarkToTargetDesktop = async (bm: ResolvedBookmark, desktopId?: number, desktopName?: string) => {
+    const res = await apiRequest<{ deduplicated: boolean }>('/api/dashboard/items/from-bookmark', {
+      method: 'POST',
+      body: desktopId ? { bookmark_id: bm.id, desktop_id: desktopId } : { bookmark_id: bm.id },
+    });
+    const label = desktopName ? `「${desktopName}」` : '个人桌面';
+    toast.success(
+      res.deduplicated ? `「${bm.title}」已在${label}中` : `已将「${bm.title}」加入${label}`,
+    );
+    return res;
+  };
+
   const handlePinToDashboard = async (bm: ResolvedBookmark) => {
     if (!user) {
       onOpenAuth();
       return;
     }
     try {
-      const res = await apiRequest<{ deduplicated: boolean }>('/api/dashboard/items/from-bookmark', {
-        method: 'POST',
-        body: { bookmark_id: bm.id },
-      });
-      toast.success(
-        res.deduplicated
-          ? `「${bm.title}」已在你的默认个人桌面中`
-          : `已将「${bm.title}」加入个人桌面`,
-      );
+      const dash = await apiRequest<{ desktops?: DashboardDesktop[]; items?: DashboardItem[] }>('/api/dashboard');
+      const desktops = Array.isArray(dash.desktops) ? dash.desktops : [];
+      if (desktops.length > 1) {
+        const items = Array.isArray(dash.items) ? dash.items : [];
+        const normUrl = bm.url.replace(/\/+$/, '').toLowerCase();
+        const existingDesktopIds = Array.from(
+          new Set(
+            items
+              .filter((it) => it.bookmark_id === bm.id || it.url.replace(/\/+$/, '').toLowerCase() === normUrl)
+              .map((it) => it.desktop_id),
+          ),
+        );
+        setDesktopPickerList(desktops);
+        setDesktopPickerExistingIds(existingDesktopIds);
+        setDesktopPickerBookmark(bm);
+        return;
+      }
+      await addBookmarkToTargetDesktop(bm, desktops[0]?.id, desktops[0]?.name);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加入个人桌面失败');
+    }
+  };
+
+  const handleConfirmAddToDesktop = async (targetDesktop: DashboardDesktop) => {
+    if (!desktopPickerBookmark) return;
+    setDesktopPickerBusyId(targetDesktop.id);
+    try {
+      await addBookmarkToTargetDesktop(desktopPickerBookmark, targetDesktop.id, targetDesktop.name);
+      setDesktopPickerBookmark(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加入个人桌面失败');
+    } finally {
+      setDesktopPickerBusyId(null);
     }
   };
 
@@ -1001,17 +1064,6 @@ export function PortalWorkspace({
     }
     return sections;
   }, [orderedGroupTree, visibleBookmarks, selectedGroupId, query, qualityFilter, sortMode, scope, user, locale]);
-
-  const filteredGroupedSections = useMemo(() => {
-    if (!groupedSections) return null;
-    const gf = groupQuickFilter.trim().toLowerCase();
-    if (!gf) return groupedSections;
-    return groupedSections.filter(
-      ({ group }) =>
-        group.effective_name.toLowerCase().includes(gf) ||
-        (group.description || '').toLowerCase().includes(gf),
-    );
-  }, [groupedSections, groupQuickFilter]);
 
   // Personal Multi-Desktop View: renders full-bleed edge-to-edge with animated bottom dot switcher
   if (template === 'desktop') {
@@ -1304,51 +1356,122 @@ export function PortalWorkspace({
         </div>
       </section>
 
-      {/* Horizontal Category Bar for Sidebar-Free Views (Command & Bento) */}
+      {/* Cascading Root-First Horizontal Category Navigation (Command & Bento) */}
       {showHorizontalGroupTabs && (
-        <div className="flex items-center justify-between gap-4 border-b border-slate-200/80 dark:border-slate-800 pb-2.5 overflow-x-auto">
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setSelectedGroupId(null)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                selectedGroupId === null
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {t(locale, 'allGroups')}
-              <span className="ml-1.5 font-mono tabular-nums opacity-75">{activeBookmarks.length}</span>
-            </button>
-            {orderedGroupTree.map(({ group, depth }) => {
-              const count = activeBookmarks.filter((b) => b.group_ids.includes(group.id)).length;
-              const isSelected = selectedGroupId === group.id;
-              return (
-                <button
-                  key={group.id}
-                  type="button"
-                  onClick={() => setSelectedGroupId(group.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                    isSelected
-                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-semibold'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {depth > 0 && <ChevronRight className="w-3 h-3 opacity-50" />}
-                  {group.is_mounted && <Link2 className="w-3 h-3 text-indigo-500" />}
-                  <span>{group.effective_name}</span>
-                  <span className="font-mono tabular-nums text-[11px] opacity-60">{count}</span>
-                </button>
-              );
-            })}
+        <div
+          data-testid="horizontal-group-nav"
+          className="space-y-2 border-b border-slate-200/80 dark:border-slate-800 pb-3"
+        >
+          {/* Tier 1: All Groups + Top-level Root Categories ONLY (child categories stay collapsed until parent clicked) */}
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                data-testid="horizontal-nav-all"
+                onClick={() => setSelectedGroupId(null)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  selectedGroupId === null
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {t(locale, 'allGroups')}
+                <span className="ml-1.5 font-mono tabular-nums opacity-80">{activeBookmarks.length}</span>
+              </button>
+              {horizontalGroupNav.rootGroups.map((group) => {
+                const count = groupSubtreeCountMap.get(group.id) ?? 0;
+                const hasKids = groupHasChildrenSet.has(group.id);
+                const isActiveBranch = horizontalGroupNav.activeAncestorIds.includes(group.id);
+                const isExactSelected = selectedGroupId === group.id;
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    data-testid={`horizontal-root-group-${group.id}`}
+                    aria-expanded={hasKids ? isActiveBranch : undefined}
+                    onClick={() => setSelectedGroupId(isExactSelected ? null : group.id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                      isActiveBranch
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-semibold ring-1 ring-blue-200 dark:ring-blue-800/80'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {group.is_mounted && <Link2 className="w-3 h-3 text-indigo-500" />}
+                    <span>{group.effective_name}</span>
+                    <span className="font-mono tabular-nums text-[11px] opacity-65">{count}</span>
+                    {hasKids &&
+                      (isActiveBranch ? (
+                        <ChevronDown className="w-3 h-3 opacity-75" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3 opacity-55" />
+                      ))}
+                  </button>
+                );
+              })}
+            </div>
+
+            {user && user.usage && user.limits && scope === 'mine' && (
+              <span className="hidden md:inline text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap shrink-0 pt-1.5">
+                {user.tier.toUpperCase()} · {user.usage.bookmarks}/
+                {user.limits.bookmarks === 0 ? '∞' : user.limits.bookmarks} 书签
+              </span>
+            )}
           </div>
 
-          {user && user.usage && user.limits && scope === 'mine' && (
-            <span className="hidden md:inline text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap shrink-0">
-              {user.tier.toUpperCase()} · {user.usage.bookmarks}/
-              {user.limits.bookmarks === 0 ? '∞' : user.limits.bookmarks} 书签
-            </span>
-          )}
+          {/* Tier 2+: Contextual Child Categories — ONLY shown for the currently selected parent group */}
+          {horizontalGroupNav.childTiers.map((tier, tierIdx) => (
+            <div
+              key={`tier-${tier.parentGroup.id}`}
+              data-testid={`horizontal-child-tier-${tier.parentGroup.id}`}
+              className="flex flex-wrap items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50/90 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800"
+            >
+              <span className="text-[11px] font-medium text-slate-400 px-1.5 whitespace-nowrap">
+                {tierIdx === 0 ? `${tier.parentGroup.effective_name} 子分类:` : `${tier.parentGroup.effective_name}:`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedGroupId(tier.parentGroup.id)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  selectedGroupId === tier.parentGroup.id
+                    ? 'bg-blue-600 text-white font-semibold'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                }`}
+              >
+                全部
+                <span className="ml-1 font-mono tabular-nums opacity-75">
+                  {groupSubtreeCountMap.get(tier.parentGroup.id) ?? 0}
+                </span>
+              </button>
+              {tier.children.map((child) => {
+                const count = groupSubtreeCountMap.get(child.id) ?? 0;
+                const childHasKids = groupHasChildrenSet.has(child.id);
+                const isChildBranch = horizontalGroupNav.activeAncestorIds.includes(child.id);
+                return (
+                  <button
+                    key={child.id}
+                    type="button"
+                    data-testid={`horizontal-child-group-${child.id}`}
+                    onClick={() => setSelectedGroupId(child.id)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                      isChildBranch
+                        ? 'bg-blue-600 text-white font-semibold shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {child.is_mounted && <Link2 className="w-3 h-3 opacity-80" />}
+                    <span>{child.effective_name}</span>
+                    <span className="font-mono tabular-nums text-[11px] opacity-75">{count}</span>
+                    {childHasKids &&
+                      (isChildBranch ? (
+                        <ChevronDown className="w-3 h-3 opacity-80" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3 opacity-60" />
+                      ))}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </div>
       )}
 
@@ -1571,316 +1694,69 @@ export function PortalWorkspace({
             </section>
           )}
 
-          {/* Grouped View ("全部分组") with Smart Accordion / Index Cards / Expanded Switcher */}
-          {filteredGroupedSections ? (
-            <div className="space-y-4">
-              {/* All-Groups Organization Toolbar */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-200/80 dark:border-slate-800">
-                <div className="flex items-center flex-wrap gap-2">
-                  <div
-                    role="group"
-                    aria-label="全部分组展示方式"
-                    className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800/90 text-xs font-medium"
-                  >
-                    <button
-                      type="button"
-                      data-testid="all-groups-mode-accordion"
-                      onClick={() => setAllGroupsViewMode('accordion')}
-                      className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
-                        allGroupsViewMode === 'accordion'
-                          ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs font-semibold'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      手风琴折叠
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="all-groups-mode-cards"
-                      onClick={() => setAllGroupsViewMode('cards')}
-                      className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
-                        allGroupsViewMode === 'cards'
-                          ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs font-semibold'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      分组索引卡
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="all-groups-mode-expanded"
-                      onClick={() => setAllGroupsViewMode('expanded')}
-                      className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
-                        allGroupsViewMode === 'expanded'
-                          ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-xs font-semibold'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      全部展开
-                    </button>
-                  </div>
-                  <span className="text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
-                    {filteredGroupedSections.length} 个分组 · {visibleBookmarks.length} 条
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <div className="relative w-full sm:w-48">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="search"
-                      value={groupQuickFilter}
-                      onChange={(e) => setGroupQuickFilter(e.target.value)}
-                      placeholder="快速定位分组…"
-                      aria-label="快速定位分组"
-                      className="w-full pl-8 pr-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
-                    />
-                  </div>
-                  {allGroupsViewMode === 'accordion' && expandedAccordionGroupId !== null && (
-                    <button
-                      type="button"
-                      onClick={() => setExpandedAccordionGroupId(null)}
-                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
-                    >
-                      收起当前组
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {filteredGroupedSections.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 px-6 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  没有匹配的分组名称
-                </div>
-              ) : allGroupsViewMode === 'cards' ? (
-                /* Compact Category Index Hub (ideal when 10-50+ groups exist) */
-                <div
-                  data-testid="all-groups-cards-grid"
-                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3.5"
-                >
-                  {filteredGroupedSections.map(({ group, items }) => (
-                    <div
-                      key={`idx-card-${group.id}`}
-                      data-testid={`group-index-card-${group.id}`}
-                      className="group/card rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-sm transition-all p-4 flex flex-col justify-between gap-3"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-start justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (group.id > 0) {
-                                setSelectedGroupId(group.id);
-                              } else {
-                                setAllGroupsViewMode('accordion');
-                                setExpandedAccordionGroupId(0);
-                              }
-                            }}
-                            className="flex items-center gap-2 min-w-0 text-left"
-                          >
-                            {group.is_mounted ? (
-                              <Link2 className="w-4 h-4 text-indigo-500 shrink-0" />
-                            ) : (
-                              <Folder className="w-4 h-4 text-blue-500 shrink-0" />
-                            )}
-                            <span className="text-sm font-semibold text-slate-900 dark:text-white group-hover/card:text-blue-600 dark:group-hover/card:text-blue-400 truncate">
-                              {group.effective_name}
-                            </span>
-                            {group.is_locked && (
-                              <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                            )}
-                          </button>
-                          <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
-                            {items.length}
-                          </span>
-                        </div>
-                        {group.description && (
-                          <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
-                            {group.description}
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
-                        <div className="flex items-center -space-x-1.5 overflow-hidden">
-                          {items.slice(0, 4).map((bm) => (
-                            <img
-                              key={bm.id}
-                              src={bm.icon_url}
-                              alt=""
-                              referrerPolicy="no-referrer"
-                              className="w-5 h-5 rounded-md ring-2 ring-white dark:ring-slate-900 bg-slate-100 dark:bg-slate-800 object-cover"
-                            />
-                          ))}
-                          {items.length > 4 && (
-                            <span className="pl-2.5 text-[11px] font-mono text-slate-400">
-                              +{items.length - 4}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (group.id > 0) {
-                              setSelectedGroupId(group.id);
-                            } else {
-                              setAllGroupsViewMode('accordion');
-                              setExpandedAccordionGroupId(0);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
-                        >
-                          进入
-                          <ArrowRight className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : allGroupsViewMode === 'accordion' ? (
-                /* Default Accordion View: ALL groups collapsed by default; clicking opens ONLY that group */
-                <div data-testid="all-groups-accordion" className="space-y-2.5">
-                  {filteredGroupedSections.map(({ group, items }) => {
-                    const isExpanded = expandedAccordionGroupId === group.id;
-                    return (
-                      <section
-                        key={`acc-${group.id}`}
-                        data-testid={`accordion-group-${group.id}`}
-                        data-expanded={isExpanded ? 'true' : 'false'}
-                        className={`rounded-xl border transition-colors ${
-                          isExpanded
-                            ? 'border-blue-300/90 dark:border-blue-800/80 bg-white dark:bg-slate-900 shadow-xs'
-                            : 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:border-slate-300 dark:hover:border-slate-700'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-3 px-4 py-3">
-                          <button
-                            type="button"
-                            data-testid={`accordion-toggle-${group.id}`}
-                            aria-expanded={isExpanded}
-                            onClick={() =>
-                              setExpandedAccordionGroupId((cur) => toggleAccordionGroup(cur, group.id))
-                            }
-                            className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
-                          >
-                            {isExpanded ? (
-                              <ChevronDown className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                            ) : (
-                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                            )}
-                            {group.is_mounted ? (
-                              <Link2 className="w-4 h-4 text-indigo-500 shrink-0" />
-                            ) : isExpanded ? (
-                              <FolderOpen className="w-4 h-4 text-blue-500 shrink-0" />
-                            ) : (
-                              <Folder className="w-4 h-4 text-slate-400 shrink-0" />
-                            )}
-                            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {group.effective_name}
-                            </h2>
-                            {group.is_locked && (
-                              <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 shrink-0">
-                                <Lock className="w-3 h-3" />
-                                已锁定
-                              </span>
-                            )}
-                            {group.is_mounted && (
-                              <span className="hidden sm:inline text-xs text-indigo-600 dark:text-indigo-400 truncate">
-                                · {group.mounted_from_label || 'Mounted'}
-                              </span>
-                            )}
-                            {group.description && (
-                              <span className="hidden md:inline text-xs text-slate-400 truncate">
-                                · {group.description}
-                              </span>
-                            )}
-                          </button>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span className="text-xs font-mono tabular-nums text-slate-400">
-                              {items.length} 项
-                            </span>
-                            {group.id > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => setSelectedGroupId(group.id)}
-                                className="px-2 py-1 rounded-md text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
-                              >
-                                仅看此组
-                              </button>
-                            )}
-                            {canEditCurrentScope && !group.is_virtual && group.id > 0 && (
-                              <>
-                                <button
-                                  type="button"
-                                  data-testid={`group-lock-btn-${group.id}`}
-                                  onClick={() => void handleToggleLockGroup(group)}
-                                  title={group.is_locked ? '解锁分组' : '锁定分组禁删'}
-                                  aria-label={`${group.is_locked ? '解锁' : '锁定'}分组 ${group.effective_name}`}
-                                  className={`p-1.5 rounded-md transition-colors ${
-                                    group.is_locked
-                                      ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/40'
-                                      : 'text-slate-400 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                  }`}
-                                >
-                                  {group.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`group-delete-btn-${group.id}`}
-                                  disabled={Boolean(group.is_locked)}
-                                  onClick={() => handleRequestDeleteGroup(group)}
-                                  title={group.is_locked ? '分组已锁定，请先解锁后再删除' : '删除分组'}
-                                  aria-label={`删除分组 ${group.effective_name}`}
-                                  className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 disabled:cursor-not-allowed"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-
-                        {isExpanded && (
-                          <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80">
-                            {renderGroupBookmarks(items)}
-                          </div>
-                        )}
-                      </section>
-                    );
-                  })}
-                </div>
-              ) : (
-                /* Full Expanded Mode (Opt-in) */
-                <div data-testid="all-groups-expanded" className="space-y-8">
-                  {filteredGroupedSections.map(({ group, items }) => (
-                    <section key={`sec-${group.id}`} className="space-y-3.5">
-                      <div className="flex items-center justify-between gap-3 pb-2 border-b border-slate-200/80 dark:border-slate-800">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                            {group.effective_name}
-                          </h2>
-                          {group.is_locked && <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
-                          {group.is_mounted && (
-                            <span className="text-xs text-indigo-600 dark:text-indigo-400 truncate">
-                              · {group.mounted_from_label || 'Mounted'}
-                            </span>
-                          )}
-                          {group.description && (
-                            <span className="hidden md:inline text-xs text-slate-400 truncate">
-                              · {group.description}
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
-                          {items.length}
+          {/* Direct Card View by Group (restored clean card layout without accordion/index-card wrapper) */}
+          {groupedSections ? (
+            <div data-testid="grouped-cards-view" className="space-y-8">
+              {groupedSections.map(({ group, items }) => (
+                <section key={`sec-${group.id}`} className="space-y-3.5">
+                  <div className="flex items-center justify-between gap-3 pb-2 border-b border-slate-200/80 dark:border-slate-800">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {group.effective_name}
+                      </h2>
+                      {group.is_locked && (
+                        <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 shrink-0">
+                          <Lock className="w-3 h-3" />
+                          已锁定
                         </span>
-                      </div>
-                      {renderGroupBookmarks(items)}
-                    </section>
-                  ))}
-                </div>
-              )}
+                      )}
+                      {group.is_mounted && (
+                        <span className="text-xs text-indigo-600 dark:text-indigo-400 truncate">
+                          · {group.mounted_from_label || 'Mounted'}
+                        </span>
+                      )}
+                      {group.description && (
+                        <span className="hidden md:inline text-xs text-slate-400 truncate">
+                          · {group.description}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-xs font-mono tabular-nums text-slate-400 mr-1">{items.length}</span>
+                      {canEditCurrentScope && !group.is_virtual && group.id > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`group-lock-btn-${group.id}`}
+                            onClick={() => void handleToggleLockGroup(group)}
+                            title={group.is_locked ? '解锁分组' : '锁定分组禁删'}
+                            aria-label={`${group.is_locked ? '解锁' : '锁定'}分组 ${group.effective_name}`}
+                            className={`p-1.5 rounded-md transition-colors ${
+                              group.is_locked
+                                ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/40'
+                                : 'text-slate-400 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {group.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`group-delete-btn-${group.id}`}
+                            disabled={Boolean(group.is_locked)}
+                            onClick={() => handleRequestDeleteGroup(group)}
+                            title={group.is_locked ? '分组已锁定，请先解锁后再删除' : '删除分组'}
+                            aria-label={`删除分组 ${group.effective_name}`}
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30 disabled:cursor-not-allowed"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {renderGroupBookmarks(items)}
+                </section>
+              ))}
             </div>
           ) : (
             <section className="space-y-3.5">
@@ -2286,6 +2162,112 @@ export function PortalWorkspace({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Target Desktop Picker Modal when adding a bookmark to Personal Desktop */}
+      {desktopPickerBookmark && (
+        <div
+          data-testid="add-to-desktop-modal"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="选择要加入的个人桌面"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && desktopPickerBusyId === null) {
+              setDesktopPickerBookmark(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">添加到个人桌面</h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  选择将「{desktopPickerBookmark.title}」加入哪个桌面
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDesktopPickerBookmark(null)}
+                aria-label="关闭桌面选择弹窗"
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-2 max-h-[60vh] overflow-y-auto">
+              {desktopPickerList.map((desk) => {
+                const alreadyIn = desktopPickerExistingIds.includes(desk.id);
+                const busy = desktopPickerBusyId === desk.id;
+                return (
+                  <button
+                    key={desk.id}
+                    type="button"
+                    data-testid={`pick-desktop-option-${desk.id}`}
+                    disabled={desktopPickerBusyId !== null}
+                    onClick={() => void handleConfirmAddToDesktop(desk)}
+                    className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
+                      alreadyIn
+                        ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 hover:bg-emerald-50 dark:hover:bg-emerald-950/35'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 hover:border-blue-400 dark:hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/25'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <LayoutDashboard className="w-4 h-4 text-blue-500 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {desk.name}
+                          </span>
+                          {desk.is_default && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 shrink-0">
+                              默认
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                          {desk.item_count ?? 0} 张卡片
+                        </span>
+                      </div>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs font-medium shrink-0 ${
+                        alreadyIn
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-blue-600 dark:text-blue-400'
+                      }`}
+                    >
+                      {busy ? (
+                        '加入中…'
+                      ) : alreadyIn ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          已在此桌面
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="w-3.5 h-3.5" />
+                          加入此桌面
+                        </>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDesktopPickerBookmark(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </div>
       )}

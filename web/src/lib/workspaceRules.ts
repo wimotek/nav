@@ -1,8 +1,8 @@
 /**
  * Pure, testable frontend domain helpers for:
  * 1. Directory tree default-collapsed state & active-branch auto-expansion
- * 2. Multi-group "全部分组" accordion & overview hub state
- * 3. Customizable keyboard shortcuts & touch/wheel swipe gesture matching
+ * 2. Cascading horizontal group navigation (root groups only by default; expand ONLY selected branch's children)
+ * 3. Customizable keyboard shortcuts (Alt+W view cycling, no Alt+D) & touch/wheel swipe gesture matching
  */
 
 export interface TreeGroupNode {
@@ -30,6 +30,32 @@ export function getGroupAncestorPath(groups: TreeGroupNode[], targetGroupId: num
 }
 
 /**
+ * Returns the set of a group ID plus all of its descendant group IDs.
+ */
+export function getDescendantGroupIds(groups: TreeGroupNode[], rootGroupId: number): Set<number> {
+  const childrenByParent = new Map<number | null, number[]>();
+  for (const g of groups) {
+    const pid = g.parent_id !== null && groups.some((x) => x.id === g.parent_id) ? g.parent_id : null;
+    const list = childrenByParent.get(pid) ?? [];
+    list.push(g.id);
+    childrenByParent.set(pid, list);
+  }
+  const result = new Set<number>([rootGroupId]);
+  const queue = [rootGroupId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const kids = childrenByParent.get(cur) ?? [];
+    for (const kid of kids) {
+      if (!result.has(kid)) {
+        result.add(kid);
+        queue.push(kid);
+      }
+    }
+  }
+  return result;
+}
+
+/**
  * Computes which directory tree nodes should be expanded when selecting a group.
  * By default ("只展开当前组"), ONLY the selected group and its ancestors are expanded.
  */
@@ -54,14 +80,85 @@ export function toggleTreeNodeExpanded(expandedIds: number[], groupId: number): 
   return Array.from(set);
 }
 
-export type GroupDisplayMode = 'accordion' | 'cards' | 'expanded';
+export interface HorizontalGroupNavTier<T extends TreeGroupNode = TreeGroupNode> {
+  parentGroup: T;
+  children: T[];
+}
+
+export interface HorizontalGroupNavState<T extends TreeGroupNode = TreeGroupNode> {
+  rootGroups: T[];
+  activeAncestorIds: number[];
+  /**
+   * Contextual child rows for the active branch ONLY.
+   * Empty when "全部分组" (selectedGroupId === null) is active or when the selected root group has no children.
+   */
+  childTiers: HorizontalGroupNavTier<T>[];
+}
 
 /**
- * In accordion mode, clicking a collapsed group expands ONLY that group (auto-collapsing others);
- * clicking the already-expanded group collapses it back to all-collapsed.
+ * Computes the cascading horizontal group navigation rows:
+ * - Row 1: Top-level (root) groups ONLY (no sprawling flattened child tabs).
+ * - Row 2+: ONLY the children of the currently selected group's ancestor branch.
  */
-export function toggleAccordionGroup(currentOpenId: number | null, clickedGroupId: number): number | null {
-  return currentOpenId === clickedGroupId ? null : clickedGroupId;
+export function computeHorizontalGroupNav<T extends TreeGroupNode>(
+  groups: T[],
+  selectedGroupId: number | null,
+): HorizontalGroupNavState<T> {
+  const validIds = new Set(groups.map((g) => g.id));
+  const byId = new Map<number, T>(groups.map((g) => [g.id, g]));
+  const childrenByParent = new Map<number | null, T[]>();
+
+  for (const g of groups) {
+    const pid = g.parent_id !== null && validIds.has(g.parent_id) ? g.parent_id : null;
+    const list = childrenByParent.get(pid) ?? [];
+    list.push(g);
+    childrenByParent.set(pid, list);
+  }
+
+  const rootGroups = childrenByParent.get(null) ?? [];
+  const activeAncestorIds = getGroupAncestorPath(groups, selectedGroupId);
+  const childTiers: HorizontalGroupNavTier<T>[] = [];
+
+  for (const ancId of activeAncestorIds) {
+    const parentGroup = byId.get(ancId);
+    const kids = childrenByParent.get(ancId) ?? [];
+    if (parentGroup && kids.length > 0) {
+      childTiers.push({ parentGroup, children: kids });
+    }
+  }
+
+  return { rootGroups, activeAncestorIds, childTiers };
+}
+
+// ============================================================
+// View Cycling Logic (Alt+W)
+// ============================================================
+
+export type CycledViewTarget = 'desktop' | 'workbench' | 'public';
+
+/**
+ * Determines the next view when pressing the global cycle shortcut (default Alt+W):
+ * - Logged-in: Personal Desktop -> Personal Workbench -> Public Browse -> Personal Desktop
+ * - Guest: Home Desktop -> Public Browse -> Home Desktop
+ */
+export function getNextCycledViewTarget(params: {
+  page: string;
+  template: string;
+  scope: 'site' | 'mine';
+  isLoggedIn: boolean;
+}): CycledViewTarget {
+  const { page, template, scope, isLoggedIn } = params;
+  if (!isLoggedIn) {
+    if (page === 'portal' && template === 'desktop') return 'public';
+    return 'desktop';
+  }
+  if (page === 'portal' && template === 'desktop') {
+    return 'workbench';
+  }
+  if (page === 'portal' && template !== 'desktop' && scope === 'mine') {
+    return 'public';
+  }
+  return 'desktop';
 }
 
 // ============================================================
@@ -69,16 +166,15 @@ export function toggleAccordionGroup(currentOpenId: number | null, clickedGroupI
 // ============================================================
 
 export type ShortcutActionId =
-  | 'switchToDesktop'
-  | 'switchToWorkbench'
+  | 'cycleView'
   | 'switchToPublic'
   | 'prevDesktop'
   | 'nextDesktop'
   | 'openShortcutGuide';
 
 export interface ShortcutBindings {
-  switchToDesktop: string;
-  switchToWorkbench: string;
+  /** Cycle between Personal Desktop -> Personal Workbench -> Public Browse */
+  cycleView: string;
   switchToPublic: string;
   prevDesktop: string;
   nextDesktop: string;
@@ -107,8 +203,7 @@ export const DEFAULT_NAVIGATION_SHORTCUTS: NavigationShortcutsConfig = {
   enabled: true,
   enableDesktopDigitKeys: true,
   bindings: {
-    switchToDesktop: 'Alt+D',
-    switchToWorkbench: 'Alt+W',
+    cycleView: 'Alt+W',
     switchToPublic: 'Alt+P',
     prevDesktop: 'Alt+ArrowLeft',
     nextDesktop: 'Alt+ArrowRight',
@@ -127,7 +222,7 @@ export interface ParsedShortcut {
   ctrl: boolean;
   meta: boolean;
   shift: boolean;
-  key: string; // normalized lowercase key name, e.g. 'd', 'w', 'arrowleft', '/'
+  key: string; // normalized lowercase key name, e.g. 'w', 'arrowleft', '/'
 }
 
 const KEY_ALIASES: Record<string, string> = {
@@ -196,8 +291,6 @@ export function formatShortcutFromEvent(ev: {
     return null;
   }
 
-  // On macOS Option+Key produces special unicode characters (e.g. Option+W -> "∑"),
-  // so recover the physical Latin letter/digit from `code` when Alt is pressed.
   let displayKey = rawKey;
   if (ev.altKey && ev.code) {
     if (/^Key[A-Z]$/.test(ev.code)) {
@@ -247,7 +340,6 @@ export function matchesShortcutEvent(combo: string, ev: KeyEventLike): boolean {
   const eventKey = normalizeShortcutKey(ev.key || '');
   if (eventKey === parsed.key) return true;
 
-  // Fallback for macOS Option+Letter unicode output via ev.code
   if (ev.altKey && ev.code) {
     if (/^Key[A-Z]$/.test(ev.code) && ev.code.slice(3).toLowerCase() === parsed.key) {
       return true;
@@ -288,13 +380,13 @@ export function detectHorizontalSwipe(params: {
   const absX = Math.abs(params.deltaX);
   const absY = Math.abs(params.deltaY);
   const threshold = Math.max(36, params.thresholdPx);
-  // Require strongly horizontal gesture (|dx| >= threshold and |dx| > 1.5 * |dy|)
   if (absX < threshold || absX <= absY * 1.5) return null;
   return params.deltaX < 0 ? 'left' : 'right';
 }
 
 /**
  * Normalizes / merges a partial or JSON-stored shortcuts config safely with defaults.
+ * Migrates legacy switchToWorkbench into cycleView and drops removed Alt+D (switchToDesktop).
  */
 export function normalizeNavigationShortcutsConfig(raw: unknown): NavigationShortcutsConfig {
   let obj: Record<string, unknown> | null = null;
@@ -310,11 +402,13 @@ export function normalizeNavigationShortcutsConfig(raw: unknown): NavigationShor
   } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     obj = raw as Record<string, unknown>;
   }
-  if (!obj) return {
-    ...DEFAULT_NAVIGATION_SHORTCUTS,
-    bindings: { ...DEFAULT_NAVIGATION_SHORTCUTS.bindings },
-    gestures: { ...DEFAULT_NAVIGATION_SHORTCUTS.gestures },
-  };
+  if (!obj) {
+    return {
+      ...DEFAULT_NAVIGATION_SHORTCUTS,
+      bindings: { ...DEFAULT_NAVIGATION_SHORTCUTS.bindings },
+      gestures: { ...DEFAULT_NAVIGATION_SHORTCUTS.gestures },
+    };
+  }
 
   const rawBindings =
     obj['bindings'] && typeof obj['bindings'] === 'object' && !Array.isArray(obj['bindings'])
@@ -325,8 +419,8 @@ export function normalizeNavigationShortcutsConfig(raw: unknown): NavigationShor
       ? (obj['gestures'] as Record<string, unknown>)
       : {};
 
-  const pickBinding = (k: ShortcutActionId): string => {
-    const val = rawBindings[k];
+  const pickBinding = (k: ShortcutActionId, legacyKey?: string): string => {
+    const val = rawBindings[k] ?? (legacyKey ? rawBindings[legacyKey] : undefined);
     if (typeof val === 'string' && val.trim() && parseShortcut(val.trim())) {
       return val.trim();
     }
@@ -342,8 +436,7 @@ export function normalizeNavigationShortcutsConfig(raw: unknown): NavigationShor
     enabled: obj['enabled'] !== false,
     enableDesktopDigitKeys: obj['enableDesktopDigitKeys'] !== false,
     bindings: {
-      switchToDesktop: pickBinding('switchToDesktop'),
-      switchToWorkbench: pickBinding('switchToWorkbench'),
+      cycleView: pickBinding('cycleView', 'switchToWorkbench'),
       switchToPublic: pickBinding('switchToPublic'),
       prevDesktop: pickBinding('prevDesktop'),
       nextDesktop: pickBinding('nextDesktop'),

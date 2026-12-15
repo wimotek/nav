@@ -16,9 +16,8 @@ interface ShortcutGestureModalProps {
 }
 
 const ACTION_ROWS: Array<{ id: ShortcutActionId; label: string; hint: string }> = [
-  { id: 'switchToDesktop', label: '切换到个人桌面', hint: '随时一键回到多桌面磁贴视图' },
-  { id: 'switchToWorkbench', label: '切换到个人工作台', hint: '进入分组目录树与书签管理工作台' },
-  { id: 'switchToPublic', label: '切换到公共浏览', hint: '浏览全站公开企业导航与推荐资源' },
+  { id: 'cycleView', label: '循环切换视图', hint: '在「个人桌面 → 个人工作台 → 公共浏览」之间循环切换' },
+  { id: 'switchToPublic', label: '直达公共浏览', hint: '一键浏览全站公开企业导航与推荐资源' },
   { id: 'prevDesktop', label: '上一个个人桌面', hint: '在多个自定义桌面之间向左切换' },
   { id: 'nextDesktop', label: '下一个个人桌面', hint: '在多个自定义桌面之间向右切换' },
   { id: 'openShortcutGuide', label: '打开快捷键与手势设置', hint: '呼出本自定义面板' },

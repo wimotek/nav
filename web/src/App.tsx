@@ -13,6 +13,7 @@ import { t } from './i18n/translations';
 import { apiRequest, setAuthToken } from './lib/api';
 import {
   DEFAULT_NAVIGATION_SHORTCUTS,
+  getNextCycledViewTarget,
   matchDesktopDigitShortcut,
   matchesShortcutEvent,
   normalizeNavigationShortcutsConfig,
@@ -319,6 +320,22 @@ function NavAppShell() {
     setImmersiveMode(false);
   }, [navigateTo]);
 
+  const handleCycleView = useCallback(() => {
+    const next = getNextCycledViewTarget({
+      page,
+      template,
+      scope,
+      isLoggedIn: Boolean(user),
+    });
+    if (next === 'desktop') {
+      handleSwitchToDesktop();
+    } else if (next === 'workbench') {
+      handleSwitchToWorkbench();
+    } else {
+      handleSwitchToPublic();
+    }
+  }, [page, template, scope, user, handleSwitchToDesktop, handleSwitchToWorkbench, handleSwitchToPublic]);
+
   const handleSetDefaultTemplate = async (nextTpl: HomepageTemplate) => {
     setTemplate(nextTpl);
     if (!user) {
@@ -418,14 +435,9 @@ function NavAppShell() {
         setShortcutsModalOpen(true);
         return;
       }
-      if (matchesShortcutEvent(shortcutsConfig.bindings.switchToDesktop, e)) {
+      if (matchesShortcutEvent(shortcutsConfig.bindings.cycleView, e)) {
         e.preventDefault();
-        handleSwitchToDesktop();
-        return;
-      }
-      if (matchesShortcutEvent(shortcutsConfig.bindings.switchToWorkbench, e)) {
-        e.preventDefault();
-        handleSwitchToWorkbench();
+        handleCycleView();
         return;
       }
       if (matchesShortcutEvent(shortcutsConfig.bindings.switchToPublic, e)) {
@@ -468,8 +480,8 @@ function NavAppShell() {
     shortcutsConfig,
     page,
     template,
+    handleCycleView,
     handleSwitchToDesktop,
-    handleSwitchToWorkbench,
     handleSwitchToPublic,
   ]);
 
