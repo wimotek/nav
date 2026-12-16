@@ -35,7 +35,11 @@ import {
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { ApiError, apiRequest } from '../lib/api';
-import { openCenteredOAuthPopup } from '../lib/oauthPopup';
+import {
+  OAUTH_BROADCAST_CHANNEL,
+  openCenteredOAuthPopup,
+  parseOAuthBridgeMessage,
+} from '../lib/oauthPopup';
 import type {
   AdminSessionDeviceInfo,
   AnalyticsData,
@@ -237,18 +241,28 @@ export function AdminConsoleView({
     setPrefTheme(user.theme || 'system');
   }, [user]);
 
+  const oauthLinkCloseTimerRef = useRef<number | null>(null);
+  const oauthLinkActiveRef = useRef(false);
+  const oauthLinkHandledRef = useRef(false);
+
   const stopOAuthLinkPolling = useCallback(() => {
     if (oauthPollRef.current !== null) {
       window.clearInterval(oauthPollRef.current);
       oauthPollRef.current = null;
     }
+    if (oauthLinkCloseTimerRef.current !== null) {
+      window.clearTimeout(oauthLinkCloseTimerRef.current);
+      oauthLinkCloseTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
-    const onMessage = async (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (!oauthPopupRef.current || event.source !== oauthPopupRef.current) return;
-      if (event.data?.type === 'OAUTH_LINK_SUCCESS' || event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+    const handleBridgePayload = async (raw: unknown) => {
+      const parsed = parseOAuthBridgeMessage(raw);
+      if (!parsed || oauthLinkHandledRef.current) return;
+      if (parsed.kind === 'link_success' || parsed.kind === 'auth_success') {
+        oauthLinkHandledRef.current = true;
+        oauthLinkActiveRef.current = false;
         stopOAuthLinkPolling();
         oauthPopupRef.current = null;
         setOauthLinking(false);
@@ -261,16 +275,46 @@ export function AdminConsoleView({
         } catch (err) {
           toast.error(err instanceof Error ? err.message : '刷新绑定状态失败');
         }
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+      } else if (parsed.kind === 'error') {
+        oauthLinkHandledRef.current = true;
+        oauthLinkActiveRef.current = false;
         stopOAuthLinkPolling();
         oauthPopupRef.current = null;
         setOauthLinking(false);
-        toast.error(String(event.data.error || 'Wimotek OAuth 绑定失败'));
+        toast.error(parsed.error || 'Wimotek OAuth 绑定失败');
       }
     };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (oauthPopupRef.current && event.source && event.source !== oauthPopupRef.current) return;
+      if (!oauthLinkActiveRef.current && !oauthPopupRef.current) return;
+      void handleBridgePayload(event.data);
+    };
     window.addEventListener('message', onMessage);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(OAUTH_BROADCAST_CHANNEL);
+        channel.onmessage = (event: MessageEvent) => {
+          if (!oauthLinkActiveRef.current) return;
+          void handleBridgePayload(event.data);
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
     return () => {
       window.removeEventListener('message', onMessage);
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // ignore
+        }
+      }
       stopOAuthLinkPolling();
     };
   }, [onUserUpdated, stopOAuthLinkPolling, toast]);
@@ -367,32 +411,45 @@ export function AdminConsoleView({
 
   const handleLinkWimotekOAuth = async () => {
     setOauthLinking(true);
+    oauthLinkHandledRef.current = false;
+    oauthLinkActiveRef.current = true;
     try {
       const { url } = await apiRequest<{ url: string }>('/api/auth/wimotek/url?mode=link');
       const popup = openCenteredOAuthPopup(url, 'wimotek_oauth_link_popup', { width: 560, height: 680 });
       if (!popup) {
+        oauthLinkActiveRef.current = false;
         setOauthLinking(false);
         toast.error('浏览器拦截了授权弹窗，请允许弹窗后重试');
         return;
       }
       oauthPopupRef.current = popup;
       stopOAuthLinkPolling();
-      oauthPollRef.current = window.setInterval(async () => {
+      oauthPollRef.current = window.setInterval(() => {
         if (!popup.closed) return;
-        stopOAuthLinkPolling();
-        oauthPopupRef.current = null;
-        setOauthLinking(false);
-        try {
-          const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
-          if (me.user && me.user.oauth_provider === 'wimotek') {
-            onUserUpdated(me.user);
-            toast.success('Wimotek OAuth 账号绑定成功');
-          }
-        } catch {
-          // User closed popup without completing
+        if (oauthPollRef.current !== null) {
+          window.clearInterval(oauthPollRef.current);
+          oauthPollRef.current = null;
         }
-      }, 500);
+        oauthLinkCloseTimerRef.current = window.setTimeout(async () => {
+          oauthLinkCloseTimerRef.current = null;
+          if (oauthLinkHandledRef.current) return;
+          oauthLinkActiveRef.current = false;
+          oauthPopupRef.current = null;
+          setOauthLinking(false);
+          try {
+            const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
+            if (me.user && me.user.oauth_provider === 'wimotek') {
+              oauthLinkHandledRef.current = true;
+              onUserUpdated(me.user);
+              toast.success('Wimotek OAuth 账号绑定成功');
+            }
+          } catch {
+            // User closed popup without completing
+          }
+        }, 350);
+      }, 400);
     } catch (err) {
+      oauthLinkActiveRef.current = false;
       setOauthLinking(false);
       toast.error(err instanceof Error ? err.message : '发起 Wimotek OAuth 绑定失败');
     }

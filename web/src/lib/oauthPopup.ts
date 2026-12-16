@@ -99,3 +99,85 @@ export function openCenteredOAuthPopup(
   }
   return popup;
 }
+
+export const OAUTH_BROADCAST_CHANNEL = 'nav_oauth_result';
+
+export type ParsedOAuthBridgeMessage =
+  | { kind: 'auth_success'; returnTo?: string }
+  | { kind: 'link_success'; returnTo?: string }
+  | {
+      kind: 'pending_onboarding';
+      pendingToken: string;
+      allowNewUserRegistration?: boolean;
+      returnTo?: string;
+      profile?: {
+        provider: string;
+        email: string;
+        name: string;
+        preferred_username: string;
+      };
+    }
+  | { kind: 'error'; error: string; isLinkError: boolean };
+
+/**
+ * Normalizes OAuth callback messages from both Node and Go backends
+ * (supporting postMessage and same-origin BroadcastChannel, plus legacy field names).
+ */
+export function parseOAuthBridgeMessage(raw: unknown): ParsedOAuthBridgeMessage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as Record<string, unknown>;
+  const type = typeof data['type'] === 'string' ? data['type'] : '';
+  const returnTo = typeof data['returnTo'] === 'string' ? data['returnTo'] : undefined;
+
+  if (type === 'OAUTH_AUTH_SUCCESS') {
+    return { kind: 'auth_success', returnTo };
+  }
+  if (type === 'OAUTH_LINK_SUCCESS') {
+    return { kind: 'link_success', returnTo };
+  }
+  if (type === 'OAUTH_PENDING_ONBOARDING' || type === 'OAUTH_ONBOARDING_REQUIRED') {
+    const token =
+      typeof data['pendingToken'] === 'string' && data['pendingToken'].trim()
+        ? data['pendingToken'].trim()
+        : typeof data['pending_token'] === 'string' && data['pending_token'].trim()
+          ? data['pending_token'].trim()
+          : '';
+    if (!token) return null;
+
+    const rawProfile =
+      data['profile'] && typeof data['profile'] === 'object'
+        ? (data['profile'] as Record<string, unknown>)
+        : null;
+    const profile = rawProfile
+      ? {
+          provider: String(rawProfile['provider'] || 'wimotek'),
+          email: String(rawProfile['email'] || ''),
+          name: String(rawProfile['name'] || ''),
+          preferred_username: String(rawProfile['preferred_username'] || ''),
+        }
+      : undefined;
+
+    const allowNewUserRegistration =
+      typeof data['allowNewUserRegistration'] === 'boolean'
+        ? data['allowNewUserRegistration']
+        : typeof data['allow_registration'] === 'boolean'
+          ? data['allow_registration']
+          : undefined;
+
+    return {
+      kind: 'pending_onboarding',
+      pendingToken: token,
+      allowNewUserRegistration,
+      returnTo,
+      profile,
+    };
+  }
+  if (type === 'OAUTH_AUTH_ERROR' || type === 'OAUTH_LINK_ERROR') {
+    return {
+      kind: 'error',
+      error: typeof data['error'] === 'string' && data['error'].trim() ? data['error'].trim() : 'wimotek/OAuth 认证失败',
+      isLinkError: type === 'OAUTH_LINK_ERROR',
+    };
+  }
+  return null;
+}

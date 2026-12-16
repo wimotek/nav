@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { KeyRound, Link2, Mail, RefreshCw, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { ApiError, apiRequest, setAuthToken } from '../lib/api';
-import { openCenteredOAuthPopup } from '../lib/oauthPopup';
+import {
+  OAUTH_BROADCAST_CHANNEL,
+  openCenteredOAuthPopup,
+  parseOAuthBridgeMessage,
+} from '../lib/oauthPopup';
 import type { PublicUser, SiteInfo } from '../types/nav';
 import { useToast } from './ToastProvider';
 
@@ -66,17 +70,24 @@ export function AuthModal({
 
   const popupRef = useRef<Window | null>(null);
   const pollRef = useRef<number | null>(null);
+  const closeGraceTimerRef = useRef<number | null>(null);
+  const oauthSessionActiveRef = useRef(false);
+  const oauthHandledRef = useRef(false);
 
   const stopPolling = () => {
     if (pollRef.current !== null) {
       window.clearInterval(pollRef.current);
       pollRef.current = null;
     }
+    if (closeGraceTimerRef.current !== null) {
+      window.clearTimeout(closeGraceTimerRef.current);
+      closeGraceTimerRef.current = null;
+    }
   };
 
   const applyPendingOnboarding = (payload: PendingOidcOnboarding) => {
     setPendingOidc(payload);
-    setOidcStep(payload.allowNewUserRegistration ? 'bind' : 'bind');
+    setOidcStep('bind');
     setBindUsername(payload.profile.email || payload.profile.preferred_username || '');
     setBindPassword('');
     setRegUsername(payload.profile.preferred_username || '');
@@ -85,10 +96,46 @@ export function AuthModal({
     setError(null);
   };
 
+  const fetchPendingOnboardingByToken = async (
+    token: string,
+    fallback?: { allowNewUserRegistration?: boolean; returnTo?: string },
+  ): Promise<PendingOidcOnboarding> => {
+    const res = await apiRequest<{
+      profile?: { provider?: string; email?: string; name?: string; preferred_username?: string };
+      provider?: string;
+      email?: string;
+      name?: string;
+      preferred_username?: string;
+      allowNewUserRegistration?: boolean;
+      allow_registration?: boolean;
+      returnTo?: string;
+    }>(`/api/auth/oidc/pending/${encodeURIComponent(token)}`);
+    const rawProfile = res.profile || res;
+    const allowReg =
+      typeof res.allowNewUserRegistration === 'boolean'
+        ? res.allowNewUserRegistration
+        : typeof res.allow_registration === 'boolean'
+          ? res.allow_registration
+          : fallback?.allowNewUserRegistration !== false;
+    return {
+      token,
+      allowNewUserRegistration: allowReg,
+      returnTo: res.returnTo || fallback?.returnTo,
+      profile: {
+        provider: String(rawProfile.provider || 'wimotek'),
+        email: String(rawProfile.email || ''),
+        name: String(rawProfile.name || ''),
+        preferred_username: String(rawProfile.preferred_username || ''),
+      },
+    };
+  };
+
   // Reset transient loading/OAuth states whenever modal opens or closes
   useEffect(() => {
     stopPolling();
     popupRef.current = null;
+    oauthSessionActiveRef.current = false;
+    oauthHandledRef.current = false;
     setSubmitting(false);
     setOauthConnecting(false);
     setError(null);
@@ -116,19 +163,10 @@ export function AuthModal({
     let active = true;
     setLoadingPending(true);
     setError(null);
-    void apiRequest<{
-      profile: { provider: string; email: string; name: string; preferred_username: string };
-      allowNewUserRegistration: boolean;
-      returnTo?: string;
-    }>(`/api/auth/oidc/pending/${encodeURIComponent(initialPendingToken)}`)
-      .then((res) => {
+    void fetchPendingOnboardingByToken(initialPendingToken)
+      .then((payload) => {
         if (!active) return;
-        applyPendingOnboarding({
-          token: initialPendingToken,
-          allowNewUserRegistration: res.allowNewUserRegistration,
-          returnTo: res.returnTo,
-          profile: res.profile,
-        });
+        applyPendingOnboarding(payload);
       })
       .catch((err) => {
         if (!active) return;
@@ -143,51 +181,90 @@ export function AuthModal({
     };
   }, [open, initialPendingToken, onClearPendingToken]);
 
-  // Strict same-origin postMessage listener for Wimotek OAuth popup
+  // Same-origin postMessage + BroadcastChannel listener for Wimotek OAuth popup
   useEffect(() => {
     if (!open) return;
-    const onMessage = async (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        stopPolling();
-        popupRef.current = null;
-        setOauthConnecting(false);
+
+    const handleBridgePayload = async (raw: unknown) => {
+      const parsed = parseOAuthBridgeMessage(raw);
+      if (!parsed || oauthHandledRef.current) return;
+      oauthHandledRef.current = true;
+      oauthSessionActiveRef.current = false;
+      stopPolling();
+      popupRef.current = null;
+      setOauthConnecting(false);
+
+      if (parsed.kind === 'auth_success') {
         try {
           const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
           if (me.user) {
             toast.success(`已通过 wimotek/OAuth 登录：${me.user.display_name}`);
-            await onAuthenticated(me.user, typeof event.data.returnTo === 'string' ? event.data.returnTo : undefined);
+            await onAuthenticated(me.user, parsed.returnTo);
             onClose();
+          } else {
+            setError('登录已完成但未能读取浏览器登录态 Cookie，请检查站点 HTTPS/Cookie 配置后重试');
           }
         } catch (err) {
           setError(err instanceof Error ? err.message : '恢复登录态失败，请重试');
         }
-      } else if (event.data?.type === 'OAUTH_PENDING_ONBOARDING' && event.data?.pendingToken) {
-        stopPolling();
-        popupRef.current = null;
-        setOauthConnecting(false);
-        applyPendingOnboarding({
-          token: String(event.data.pendingToken),
-          allowNewUserRegistration: event.data.allowNewUserRegistration !== false,
-          returnTo: typeof event.data.returnTo === 'string' ? event.data.returnTo : undefined,
-          profile: {
-            provider: 'wimotek',
-            email: String(event.data.profile?.email || ''),
-            name: String(event.data.profile?.name || ''),
-            preferred_username: String(event.data.profile?.preferred_username || ''),
-          },
-        });
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        stopPolling();
-        popupRef.current = null;
-        setOauthConnecting(false);
-        setError(String(event.data.error || 'wimotek/OAuth 认证失败'));
+      } else if (parsed.kind === 'pending_onboarding') {
+        if (parsed.profile) {
+          applyPendingOnboarding({
+            token: parsed.pendingToken,
+            allowNewUserRegistration: parsed.allowNewUserRegistration !== false,
+            returnTo: parsed.returnTo,
+            profile: parsed.profile,
+          });
+        } else {
+          setLoadingPending(true);
+          try {
+            const payload = await fetchPendingOnboardingByToken(parsed.pendingToken, {
+              allowNewUserRegistration: parsed.allowNewUserRegistration,
+              returnTo: parsed.returnTo,
+            });
+            applyPendingOnboarding(payload);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : '加载 OIDC 登录引导信息失败，请重试');
+          } finally {
+            setLoadingPending(false);
+          }
+        }
+      } else if (parsed.kind === 'error') {
+        setError(parsed.error || 'wimotek/OAuth 认证失败');
       }
     };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (popupRef.current && event.source && event.source !== popupRef.current) return;
+      if (!oauthSessionActiveRef.current && !popupRef.current) return;
+      void handleBridgePayload(event.data);
+    };
+
     window.addEventListener('message', onMessage);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(OAUTH_BROADCAST_CHANNEL);
+        channel.onmessage = (event: MessageEvent) => {
+          if (!oauthSessionActiveRef.current) return;
+          void handleBridgePayload(event.data);
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
     return () => {
       window.removeEventListener('message', onMessage);
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // ignore
+        }
+      }
       stopPolling();
     };
   }, [open, onAuthenticated, onClose, toast]);
@@ -339,6 +416,8 @@ export function AuthModal({
   const handleWimotekOAuth = async (forceReauth = false) => {
     setError(null);
     setOauthConnecting(true);
+    oauthHandledRef.current = false;
+    oauthSessionActiveRef.current = true;
     try {
       const params = new URLSearchParams();
       if (returnTo) params.set('returnTo', returnTo);
@@ -352,29 +431,41 @@ export function AuthModal({
       );
       const popup = openCenteredOAuthPopup(url, 'wimotek_oauth_popup', { width: 560, height: 680 });
       if (!popup) {
+        oauthSessionActiveRef.current = false;
         setOauthConnecting(false);
         setError('浏览器拦截了登录弹窗，请允许弹窗后重试。');
         return;
       }
       popupRef.current = popup;
       stopPolling();
-      pollRef.current = window.setInterval(async () => {
+      pollRef.current = window.setInterval(() => {
         if (!popup.closed) return;
-        stopPolling();
-        popupRef.current = null;
-        setOauthConnecting(false);
-        try {
-          const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
-          if (me.user) {
-            toast.success(`已通过 wimotek/OAuth 登录：${me.user.display_name}`);
-            await onAuthenticated(me.user, returnTo || undefined);
-            onClose();
-          }
-        } catch {
-          // User closed manually
+        if (pollRef.current !== null) {
+          window.clearInterval(pollRef.current);
+          pollRef.current = null;
         }
-      }, 500);
+        // Grace period so postMessage / BroadcastChannel arriving right as the popup closes is never dropped
+        closeGraceTimerRef.current = window.setTimeout(async () => {
+          closeGraceTimerRef.current = null;
+          if (oauthHandledRef.current) return;
+          oauthSessionActiveRef.current = false;
+          popupRef.current = null;
+          setOauthConnecting(false);
+          try {
+            const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
+            if (me.user) {
+              oauthHandledRef.current = true;
+              toast.success(`已通过 wimotek/OAuth 登录：${me.user.display_name}`);
+              await onAuthenticated(me.user, returnTo || undefined);
+              onClose();
+            }
+          } catch {
+            // User closed popup manually
+          }
+        }, 350);
+      }, 400);
     } catch (err) {
+      oauthSessionActiveRef.current = false;
       setOauthConnecting(false);
       setError(
         err instanceof Error

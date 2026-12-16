@@ -867,15 +867,24 @@ func (s *Server) handleWimotekURL(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	setNoStoreAuthHeaders(w)
-	errParam := r.URL.Query().Get("error")
-	code := r.URL.Query().Get("code")
-	state := r.URL.Query().Get("state")
+	errParam := strings.TrimSpace(r.URL.Query().Get("error"))
+	errDesc := strings.TrimSpace(r.URL.Query().Get("error_description"))
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
 
 	var cookieNonce string
 	if c, err := r.Cookie(oauthStateCookie); err == nil {
 		cookieNonce = c.Value
 	}
-	http.SetCookie(w, &http.Cookie{Name: oauthStateCookie, Value: "", Path: "/auth/callback", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthStateCookie,
+		Value:    "",
+		Path:     "/auth/callback",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 
 	s.oauthMu.Lock()
 	pending, exists := s.oauthStates[state]
@@ -890,7 +899,29 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	oauthCfg := s.getEffectiveOAuthConfig(r)
 	nonceMatch := exists && len(pending.nonce) > 0 && subtle.ConstantTimeCompare([]byte(pending.nonce), []byte(cookieNonce)) == 1
 	if errParam != "" || code == "" || !exists || !nonceMatch || time.Now().After(pending.expiresAt) || !oauthCfg.Configured {
-		renderOAuthHTML(w, http.StatusBadRequest, false, "Invalid OAuth state", mode, "", "/")
+		reason := "OAuth state 校验失败或已过期，请重新点击登录"
+		switch {
+		case errParam != "":
+			if errDesc != "" {
+				reason = errParam + ": " + errDesc
+			} else {
+				reason = errParam
+			}
+		case code == "":
+			reason = "授权服务未返回 authorization code"
+		case !oauthCfg.Configured:
+			reason = "wimotek/OAuth 尚未完成配置"
+		case cookieNonce == "":
+			reason = "OAuth 状态 Cookie 缺失（请确认站点 HTTPS 与 Cookie 配置正常后重试）"
+		case !exists || time.Now().After(pending.expiresAt):
+			reason = "OAuth 登录会话已过期，请重新发起登录"
+		}
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       false,
+			ErrMsg:   reason,
+			Mode:     mode,
+			ReturnTo: "/",
+		})
 		return
 	}
 
@@ -900,7 +931,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	meta, err := s.discoverOidcMetadata(r.Context(), oauthCfg.Issuer, false)
 	if err != nil {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "OIDC discovery failed", mode, "", "/")
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       false,
+			ErrMsg:   "OIDC Discovery 获取失败：" + err.Error(),
+			Mode:     mode,
+			ReturnTo: "/",
+		})
 		return
 	}
 
@@ -917,7 +953,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	tokReq.Header.Set("Accept", "application/json")
 	resp, err := http.DefaultClient.Do(tokReq)
 	if err != nil {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "Token exchange failed", mode, "", "/")
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       false,
+			ErrMsg:   "Token 交换失败：" + err.Error(),
+			Mode:     mode,
+			ReturnTo: "/",
+		})
 		return
 	}
 	defer resp.Body.Close()
@@ -935,9 +976,14 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 			msg = tokData.Error
 		}
 		if msg == "" {
-			msg = "OAuth token error"
+			msg = fmt.Sprintf("OAuth token error (HTTP %d)", resp.StatusCode)
 		}
-		renderOAuthHTML(w, http.StatusBadGateway, false, msg, mode, "", "/")
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       false,
+			ErrMsg:   msg,
+			Mode:     mode,
+			ReturnTo: "/",
+		})
 		return
 	}
 
@@ -951,7 +997,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	if tokData.IDToken != "" {
 		claims, verifyErr := s.verifyOidcIDToken(r.Context(), tokData.IDToken, meta, oauthCfg.ClientID, pending.oidcNonce)
 		if verifyErr != nil {
-			renderOAuthHTML(w, http.StatusBadGateway, false, verifyErr.Error(), mode, "", "/")
+			renderOAuthHTML(w, oauthCallbackRenderOpts{
+				OK:       false,
+				ErrMsg:   "ID Token 校验失败：" + verifyErr.Error(),
+				Mode:     mode,
+				ReturnTo: "/",
+			})
 			return
 		}
 		profile.Sub, _ = claims["sub"].(string)
@@ -989,7 +1040,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if profile.Sub == "" {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "Missing user subject", mode, "", "/")
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       false,
+			ErrMsg:   "未能从 OIDC 令牌或 UserInfo 获取用户标识 (sub)",
+			Mode:     mode,
+			ReturnTo: "/",
+		})
 		return
 	}
 
@@ -1001,7 +1057,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 			profile.Sub, pending.linkUserID,
 		).Scan(&taken)
 		if taken > 0 {
-			renderOAuthHTML(w, http.StatusConflict, false, "该 wimotek/OAuth 账号已绑定至其他用户", "link", "", "/")
+			renderOAuthHTML(w, oauthCallbackRenderOpts{
+				OK:       false,
+				ErrMsg:   "该 wimotek/OAuth 账号已绑定至其他用户",
+				Mode:     "link",
+				ReturnTo: "/",
+			})
 			return
 		}
 		linkErr := s.store.WithWriteLock(func() error {
@@ -1023,7 +1084,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 			return e
 		})
 		if linkErr != nil {
-			renderOAuthHTML(w, http.StatusInternalServerError, false, "绑定 wimotek/OAuth 账号失败", "link", "", "/")
+			renderOAuthHTML(w, oauthCallbackRenderOpts{
+				OK:       false,
+				ErrMsg:   "绑定 wimotek/OAuth 账号失败",
+				Mode:     "link",
+				ReturnTo: "/",
+			})
 			return
 		}
 		s.syncLegacyUserOAuthColumns(pending.linkUserID)
@@ -1031,7 +1097,11 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 			s.writeAudit(&linkedUser.ID, linkedUser.Username, "auth.oauth_linked", "user", fmt.Sprintf("%d", linkedUser.ID),
 				"手动绑定 wimotek/OAuth 账号", clientIP(r))
 		}
-		renderOAuthHTML(w, http.StatusOK, true, "", "link", "", pending.returnTo)
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       true,
+			Mode:     "link",
+			ReturnTo: pending.returnTo,
+		})
 		return
 	}
 
@@ -1050,62 +1120,144 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	if existingUID > 0 {
 		u, uErr := s.getUserByID(existingUID)
 		if uErr != nil || u == nil || !u.IsActive {
-			renderOAuthHTML(w, http.StatusForbidden, false, "账号已被管理员禁用", "login", "", "/")
+			renderOAuthHTML(w, oauthCallbackRenderOpts{
+				OK:       false,
+				ErrMsg:   "账号已被管理员禁用或不存在",
+				Mode:     "login",
+				ReturnTo: "/",
+			})
 			return
 		}
 		token, rememberDays, _ := s.createSessionWithOidc(u.ID, true, r, tokData.IDToken)
 		s.writeAudit(&u.ID, u.Username, "auth.oauth_login", "user", fmt.Sprintf("%d", u.ID),
 			"通过 wimotek/OAuth (OIDC) 单点登录成功", clientIP(r))
 		http.SetCookie(w, s.sessionCookie(r, token, true, rememberDays))
-		renderOAuthHTML(w, http.StatusOK, true, "", "login", "", pending.returnTo)
+		renderOAuthHTML(w, oauthCallbackRenderOpts{
+			OK:       true,
+			Mode:     "login",
+			ReturnTo: pending.returnTo,
+		})
 		return
 	}
 
 	// First-time OIDC user -> hand off to explicit bind-or-register onboarding modal
+	cleanEmail := strings.ToLower(strings.TrimSpace(profile.Email))
+	cleanName := strings.TrimSpace(profile.Name)
+	cleanPreferred := strings.TrimSpace(profile.PreferredUsername)
+	if cleanName == "" {
+		if cleanPreferred != "" {
+			cleanName = cleanPreferred
+		} else if at := strings.Index(cleanEmail, "@"); at > 0 {
+			cleanName = cleanEmail[:at]
+		} else {
+			cleanName = "SSO User"
+		}
+	}
+	if cleanPreferred == "" {
+		if at := strings.Index(cleanEmail, "@"); at > 0 {
+			cleanPreferred = cleanEmail[:at]
+		} else if len(profile.Sub) >= 6 {
+			cleanPreferred = "wmk_" + profile.Sub[:6]
+		} else {
+			cleanPreferred = "wmk_user"
+		}
+	}
+	cleanReturnTo := sanitizeReturnTo(pending.returnTo, "/")
 	pendingToken := s.createPendingOidcOnboarding(pendingOidcProfile{
 		Provider:          "wimotek",
 		Sub:               profile.Sub,
-		Email:             strings.ToLower(strings.TrimSpace(profile.Email)),
-		Name:              strings.TrimSpace(profile.Name),
-		PreferredUsername: strings.TrimSpace(profile.PreferredUsername),
+		Email:             cleanEmail,
+		Name:              cleanName,
+		PreferredUsername: cleanPreferred,
 		IDToken:           tokData.IDToken,
-		ReturnTo:          sanitizeReturnTo(pending.returnTo, "/"),
+		ReturnTo:          cleanReturnTo,
 	})
-	renderOAuthHTML(w, http.StatusOK, true, "", "onboarding", pendingToken, sanitizeReturnTo(pending.returnTo, "/"))
+	renderOAuthHTML(w, oauthCallbackRenderOpts{
+		OK:                       true,
+		Mode:                     "onboarding",
+		PendingToken:             pendingToken,
+		AllowNewUserRegistration: oauthCfg.AllowNewUserRegistration,
+		Profile: &oauthCallbackProfile{
+			Provider:          "wimotek",
+			Email:             cleanEmail,
+			Name:              cleanName,
+			PreferredUsername: cleanPreferred,
+		},
+		ReturnTo: cleanReturnTo,
+	})
 }
 
-func renderOAuthHTML(w http.ResponseWriter, status int, ok bool, errMsg, mode, pendingToken, returnTo string) {
+type oauthCallbackProfile struct {
+	Provider          string `json:"provider"`
+	Email             string `json:"email"`
+	Name              string `json:"name"`
+	PreferredUsername string `json:"preferred_username"`
+}
+
+type oauthCallbackRenderOpts struct {
+	OK                       bool
+	ErrMsg                   string
+	Mode                     string
+	PendingToken             string
+	AllowNewUserRegistration bool
+	Profile                  *oauthCallbackProfile
+	ReturnTo                 string
+}
+
+func renderOAuthHTML(w http.ResponseWriter, opts oauthCallbackRenderOpts) {
 	setNoStoreAuthHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	var msg, ev string
-	switch mode {
+	// Always respond HTTP 200 for OAuth callback HTML so CDNs/proxies (e.g. ESA/Cloudflare/Nginx)
+	// never intercept error pages and break postMessage / BroadcastChannel handoff to the opener.
+	w.WriteHeader(http.StatusOK)
+
+	safeReturnTo := sanitizeReturnTo(opts.ReturnTo, "/")
+	var msg string
+	payload := map[string]any{
+		"returnTo": safeReturnTo,
+	}
+
+	switch opts.Mode {
 	case "link":
-		msg = "wimotek/OAuth 账号绑定成功，正在返回..."
-		ev = "OAUTH_LINK_SUCCESS"
-		if !ok {
-			msg = "wimotek/OAuth 账号绑定失败：" + html.EscapeString(errMsg)
-			ev = "OAUTH_LINK_ERROR"
+		if opts.OK {
+			msg = "wimotek/OAuth 账号绑定成功，正在返回..."
+			payload["type"] = "OAUTH_LINK_SUCCESS"
+		} else {
+			msg = "wimotek/OAuth 账号绑定失败：" + html.EscapeString(opts.ErrMsg)
+			payload["type"] = "OAUTH_AUTH_ERROR"
+			payload["error"] = opts.ErrMsg
 		}
 	case "onboarding":
 		msg = "首次 OIDC 登录，请在原页面完成账号绑定或注册..."
-		ev = "OAUTH_ONBOARDING_REQUIRED"
+		payload["type"] = "OAUTH_PENDING_ONBOARDING"
+		payload["pendingToken"] = opts.PendingToken
+		payload["pending_token"] = opts.PendingToken
+		payload["allowNewUserRegistration"] = opts.AllowNewUserRegistration
+		if opts.Profile != nil {
+			payload["profile"] = opts.Profile
+		}
 	default:
-		msg = "登录成功，正在返回..."
-		ev = "OAUTH_AUTH_SUCCESS"
-		if !ok {
-			msg = "OAuth 登录失败：" + html.EscapeString(errMsg)
-			ev = "OAUTH_AUTH_ERROR"
+		if opts.OK {
+			msg = "登录成功，正在返回..."
+			payload["type"] = "OAUTH_AUTH_SUCCESS"
+		} else {
+			msg = "OAuth 登录失败：" + html.EscapeString(opts.ErrMsg)
+			payload["type"] = "OAUTH_AUTH_ERROR"
+			payload["error"] = opts.ErrMsg
 		}
 	}
-	fallbackRedirect := sanitizeReturnTo(returnTo, "/")
-	if mode == "onboarding" && pendingToken != "" {
-		fallbackRedirect = "/?oidc_onboarding=" + url.QueryEscape(pendingToken) + "&returnTo=" + url.QueryEscape(fallbackRedirect)
+
+	fallbackRedirect := safeReturnTo
+	if opts.Mode == "onboarding" && opts.PendingToken != "" {
+		fallbackRedirect = "/?oidc_pending=" + url.QueryEscape(opts.PendingToken) + "&returnTo=" + url.QueryEscape(safeReturnTo)
 	}
+	payloadJSON, _ := json.Marshal(payload)
+	redirectJSON, _ := json.Marshal(fallbackRedirect)
+
 	_, _ = fmt.Fprintf(
 		w,
-		`<!doctype html><html><body style="font-family:sans-serif;padding:24px"><p>%s</p><script>if(window.opener){window.opener.postMessage({type:%q,error:%q,pending_token:%q,returnTo:%q},window.location.origin);window.close();}else{window.location.replace(%q);}</script></body></html>`,
-		msg, ev, errMsg, pendingToken, sanitizeReturnTo(returnTo, "/"), fallbackRedirect,
+		`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>wimotek/OAuth 认证处理中</title></head><body style="font-family:sans-serif;padding:24px;color:#0f172a"><p>%s</p><script>(function(){var msg=%s;var delivered=false;try{if(typeof BroadcastChannel!=='undefined'){var bc=new BroadcastChannel('nav_oauth_result');bc.postMessage(msg);setTimeout(function(){try{bc.close();}catch(e){}},100);delivered=true;}}catch(e){}try{if(window.opener&&!window.opener.closed){window.opener.postMessage(msg,window.location.origin);delivered=true;}}catch(e){}if(window.opener||delivered){setTimeout(function(){window.close();},120);}else{window.location.replace(%s);}})();</script></body></html>`,
+		msg, string(payloadJSON), string(redirectJSON),
 	)
 }
 
@@ -1119,11 +1271,19 @@ func (s *Server) handleGetPendingOidc(w http.ResponseWriter, r *http.Request) {
 	}
 	oauthCfg := s.getEffectiveOAuthConfig(r)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"profile": map[string]string{
+			"provider":           p.Provider,
+			"email":              p.Email,
+			"name":               p.Name,
+			"preferred_username": p.PreferredUsername,
+		},
+		"allowNewUserRegistration": oauthCfg.AllowNewUserRegistration,
+		"returnTo":                 p.ReturnTo,
+		// Legacy top-level keys kept for backwards compatibility
 		"provider":           p.Provider,
 		"email":              p.Email,
 		"name":               p.Name,
 		"preferred_username": p.PreferredUsername,
-		"returnTo":           p.ReturnTo,
 		"allow_registration": oauthCfg.AllowNewUserRegistration,
 	})
 }

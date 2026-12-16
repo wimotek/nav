@@ -11,6 +11,7 @@ import { ShortcutGestureModal } from './components/ShortcutGestureModal';
 import { ToastProvider, useToast } from './components/ToastProvider';
 import { t } from './i18n/translations';
 import { apiRequest, setAuthToken } from './lib/api';
+import { formatDocumentTitle } from './lib/documentTitle';
 import {
   getNextThemeMode,
   getThemeModeLabel,
@@ -78,7 +79,8 @@ function parseInitialRoute(): {
   const queryDomain = params.get('domain')?.trim() || null;
   const openLogin = params.get('login') === '1';
   const returnTo = sanitizeClientReturnTo(params.get('returnTo'));
-  const oidcPendingToken = params.get('oidc_pending')?.trim() || null;
+  const oidcPendingToken =
+    params.get('oidc_pending')?.trim() || params.get('oidc_onboarding')?.trim() || null;
   const verifyEmailToken = params.get('verify_email')?.trim() || null;
   if (params.get('setup') === '1') {
     return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null };
@@ -239,6 +241,7 @@ function NavAppShell() {
     const url = new URL(window.location.href);
     url.searchParams.delete('login');
     url.searchParams.delete('oidc_pending');
+    url.searchParams.delete('oidc_onboarding');
     url.searchParams.delete('verify_email');
     if (url.searchParams.has('returnTo')) {
       url.searchParams.delete('returnTo');
@@ -255,6 +258,27 @@ function NavAppShell() {
       // ignore
     }
   }, [locale]);
+
+  // Dynamically sync browser tab title and OpenGraph/meta description with site_name & active view
+  useEffect(() => {
+    const nextTitle = formatDocumentTitle({
+      siteName: site?.site_name,
+      siteTagline: site?.site_tagline,
+      page,
+      profileUsername,
+      customDomain: activeCustomDomain,
+    });
+    document.title = nextTitle;
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.setAttribute('content', nextTitle);
+    const nextDesc = site?.site_tagline?.trim();
+    if (nextDesc) {
+      const metaDesc = document.querySelector('meta[name="description"]');
+      if (metaDesc) metaDesc.setAttribute('content', nextDesc);
+      const ogDesc = document.querySelector('meta[property="og:description"]');
+      if (ogDesc) ogDesc.setAttribute('content', nextDesc);
+    }
+  }, [site?.site_name, site?.site_tagline, page, profileUsername, activeCustomDomain]);
 
   const navigateTo = useCallback((nextPage: AppPage, username = '') => {
     setPage(nextPage);
@@ -1116,7 +1140,8 @@ function NavAppShell() {
                   oauth_linked: linked,
                   wimotek_oauth_enabled: configured,
                   wimotek_issuer: updated.oauth_issuer || updated.wimotek_issuer || prev.wimotek_issuer,
-                  wimotek_redirect_uri: updated.oauth_redirect_uri || prev.wimotek_redirect_uri,
+                  wimotek_redirect_uri:
+                    updated.wimotek_redirect_uri || updated.oauth_redirect_uri || prev.wimotek_redirect_uri,
                   oauth_allow_registration: Boolean(
                     updated.registration_enabled && updated.oauth_allow_registration !== false,
                   ),

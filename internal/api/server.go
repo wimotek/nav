@@ -461,11 +461,19 @@ func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); fwd != "" {
-		first := strings.TrimSpace(strings.Split(fwd, ",")[0])
-		if strings.EqualFold(first, "https") {
-			return true
+	for _, hdr := range []string{"X-Forwarded-Proto", "X-Forwarded-Scheme", "X-Scheme"} {
+		if val := strings.TrimSpace(r.Header.Get(hdr)); val != "" {
+			first := strings.TrimSpace(strings.Split(val, ",")[0])
+			if strings.EqualFold(first, "https") {
+				return true
+			}
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Front-End-Https")), "on") {
+		return true
+	}
+	if fwd := strings.ToLower(r.Header.Get("Forwarded")); strings.Contains(fwd, "proto=https") {
+		return true
 	}
 	return false
 }
