@@ -226,6 +226,7 @@ export interface PublicUser {
   role: UserRole;
   tier: UserTier;
   is_active: boolean;
+  email_verified?: boolean;
   default_scope: ScopeType;
   search_include_site: boolean;
   homepage_template: HomepageTemplate;
@@ -257,6 +258,8 @@ export interface SiteInfo {
   site_name: string;
   site_tagline: string;
   registration_enabled: boolean;
+  email_verification_required: boolean;
+  smtp_configured?: boolean;
   remember_login_days: number; // default 30, 0 = permanent
   turnstile_enabled: boolean;
   turnstile_site_key: string;
@@ -275,6 +278,7 @@ export interface SiteSettings {
   site_tagline: string;
   issuer_url: string;
   registration_enabled: boolean;
+  email_verification_required: boolean;
   free_user_limit: number;
   remember_login_days: number; // default 30, 0 = permanent
   allow_lan_probe: boolean;
@@ -286,6 +290,26 @@ export interface SiteSettings {
   db_driver: 'sqlite3' | 'mysql';
   cache_driver: 'sql' | 'redis';
   redis_url: string;
+  redis_host: string;
+  redis_port: number;
+  redis_db: number;
+  redis_username: string;
+  redis_tls: boolean;
+  redis_key_prefix: string;
+  redis_default_ttl: number;
+  redis_password_configured?: boolean;
+  redis_password_source?: 'db' | 'env' | 'none';
+  sql_cache_entries?: number;
+  smtp_enabled: boolean;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_secure: 'tls' | 'starttls' | 'none';
+  smtp_user: string;
+  smtp_from_email: string;
+  smtp_from_name: string;
+  smtp_pass_configured?: boolean;
+  smtp_pass_source?: 'db' | 'env' | 'none';
+  smtp_ready?: boolean;
   wimotek_oauth_enabled: boolean;
   wimotek_issuer: string;
   oauth_issuer: string;

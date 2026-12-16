@@ -194,7 +194,7 @@ export function ImportExportView({
                 className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               >
                 <option value="mine">我的个人收藏</option>
-                {isAdmin && <option value="site">企业公共导航 (user_id=0)</option>}
+                {isAdmin && <option value="site">公共导航 (user_id=0)</option>}
               </select>
             </div>
 
@@ -288,7 +288,7 @@ export function ImportExportView({
                 className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               >
                 <option value="mine">我的个人收藏</option>
-                <option value="site">企业公共导航</option>
+                <option value="site">公共导航</option>
               </select>
             </div>
 

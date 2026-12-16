@@ -21,6 +21,14 @@ type Config struct {
 	DBDriver             string // sqlite3 | mysql
 	DBDSN                string
 	RedisURL             string
+	RedisPassword        string
+	SMTPHost             string
+	SMTPPort             int
+	SMTPSecure           string // tls | starttls | none
+	SMTPUser             string
+	SMTPPass             string
+	SMTPFromEmail        string
+	SMTPFromName         string
 	IssuerURL            string
 	AllowLanProbe        bool
 	BackupRetentionCount int
@@ -50,6 +58,21 @@ func Load() Config {
 	oauthClientID := getEnv("OAUTH_CLIENT_ID", strings.TrimSpace(os.Getenv("WIMOTEK_CLIENT_ID")))
 	oauthClientSecret := getEnv("OAUTH_CLIENT_SECRET", strings.TrimSpace(os.Getenv("WIMOTEK_CLIENT_SECRET")))
 
+	smtpPort := getIntEnv("SMTP_PORT", 465)
+	if smtpPort < 1 || smtpPort > 65535 {
+		smtpPort = 465
+	}
+	smtpSecure := strings.ToLower(strings.TrimSpace(os.Getenv("SMTP_SECURE")))
+	if smtpSecure != "tls" && smtpSecure != "starttls" && smtpSecure != "none" {
+		if smtpPort == 465 {
+			smtpSecure = "tls"
+		} else if smtpPort == 25 {
+			smtpSecure = "none"
+		} else {
+			smtpSecure = "starttls"
+		}
+	}
+
 	return Config{
 		ListenAddr:           getEnv("NAV_LISTEN_ADDR", ":8443"),
 		DataDir:              dataDir,
@@ -63,7 +86,15 @@ func Load() Config {
 		KeepRoot:             strings.EqualFold(os.Getenv("NAV_KEEP_ROOT"), "true"),
 		DBDriver:             strings.ToLower(getEnv("NAV_DB_DRIVER", "sqlite3")),
 		DBDSN:                getEnv("NAV_DB_DSN", filepath.Join(dataDir, "nav.db")),
-		RedisURL:             os.Getenv("NAV_REDIS_URL"),
+		RedisURL:             strings.TrimSpace(os.Getenv("NAV_REDIS_URL")),
+		RedisPassword:        strings.TrimSpace(os.Getenv("NAV_REDIS_PASSWORD")),
+		SMTPHost:             strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:             smtpPort,
+		SMTPSecure:           smtpSecure,
+		SMTPUser:             strings.TrimSpace(os.Getenv("SMTP_USER")),
+		SMTPPass:             strings.TrimSpace(os.Getenv("SMTP_PASS")),
+		SMTPFromEmail:        strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
+		SMTPFromName:         getEnv("SMTP_FROM_NAME", "nav"),
 		IssuerURL:            strings.TrimRight(getEnv("APP_URL", "https://localhost:8443"), "/"),
 		AllowLanProbe:        strings.EqualFold(os.Getenv("NAV_ALLOW_LAN_PROBE"), "true"),
 		BackupRetentionCount: retention,

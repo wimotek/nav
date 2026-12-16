@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { KeyRound, Link2, RefreshCw, ShieldCheck, UserPlus, X } from 'lucide-react';
-import { apiRequest, setAuthToken } from '../lib/api';
+import { KeyRound, Link2, Mail, RefreshCw, ShieldCheck, UserPlus, X } from 'lucide-react';
+import { ApiError, apiRequest, setAuthToken } from '../lib/api';
 import type { PublicUser, SiteInfo } from '../types/nav';
 import { useToast } from './ToastProvider';
 
@@ -47,6 +47,12 @@ export function AuthModal({
   const [oauthConnecting, setOauthConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Registration email verification step (6-digit code + resend cooldown)
+  const [verifyEmailStep, setVerifyEmailStep] = useState<{ email: string; message?: string } | null>(null);
+  const [verifyCode, setVerifyCode] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [resending, setResending] = useState(false);
+
   // First-time OIDC user onboarding state (bind existing local account OR register new account)
   const [pendingOidc, setPendingOidc] = useState<PendingOidcOnboarding | null>(null);
   const [oidcStep, setOidcStep] = useState<'bind' | 'register'>('bind');
@@ -88,8 +94,20 @@ export function AuthModal({
     if (!open) {
       setPendingOidc(null);
       setLoadingPending(false);
+      setVerifyEmailStep(null);
+      setVerifyCode('');
+      setResendCooldown(0);
     }
   }, [open]);
+
+  // Countdown timer for verification email resend cooldown
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   // Hydrate first-time OIDC pending token when redirected via /?oidc_pending=<token>
   useEffect(() => {
@@ -213,7 +231,14 @@ export function AuthModal({
         await onAuthenticated(res.user, returnTo || undefined);
         onClose();
       } else {
-        const res = await apiRequest<{ token: string; remember_device: boolean; user: PublicUser }>('/api/auth/register', {
+        const res = await apiRequest<{
+          requires_email_verification?: boolean;
+          email?: string;
+          message?: string;
+          token?: string;
+          remember_device?: boolean;
+          user?: PublicUser;
+        }>('/api/auth/register', {
           method: 'POST',
           body: {
             username: username.trim(),
@@ -224,15 +249,89 @@ export function AuthModal({
             turnstile_token: turnstileToken || undefined,
           },
         });
-        setAuthToken(res.token);
-        toast.success('账号注册成功并已自动登录');
-        await onAuthenticated(res.user, returnTo || undefined);
-        onClose();
+        if (res.requires_email_verification) {
+          setVerifyEmailStep({
+            email: res.email || email.trim().toLowerCase(),
+            message: res.message || '验证邮件已发送，请输入 6 位验证码或点击邮件中的验证链接完成激活',
+          });
+          setVerifyCode('');
+          setResendCooldown(60);
+          toast.info('验证邮件已发送，请查收邮箱');
+          return;
+        }
+        if (res.token && res.user) {
+          setAuthToken(res.token);
+          toast.success('账号注册成功并已自动登录');
+          await onAuthenticated(res.user, returnTo || undefined);
+          onClose();
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '认证失败');
+      if (err instanceof ApiError && err.data['code'] === 'email_not_verified') {
+        const targetEmail = typeof err.data['email'] === 'string' && err.data['email']
+          ? err.data['email']
+          : email.trim() || username.trim();
+        setVerifyEmailStep({
+          email: targetEmail,
+          message: err.message,
+        });
+        setVerifyCode('');
+        setError(null);
+      } else {
+        setError(err instanceof Error ? err.message : '认证失败');
+      }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleVerifyEmailCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifyEmailStep || submitting) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{
+        token: string;
+        remember_device: boolean;
+        user: PublicUser;
+      }>('/api/auth/verify-email', {
+        method: 'POST',
+        body: {
+          email: verifyEmailStep.email,
+          code: verifyCode.trim(),
+          remember_device: rememberDevice,
+        },
+      });
+      setAuthToken(res.token);
+      toast.success(`邮箱验证成功，欢迎使用 ${res.user.display_name}`);
+      await onAuthenticated(res.user, returnTo || undefined);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '验证码校验失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!verifyEmailStep || resending || resendCooldown > 0) return;
+    setError(null);
+    setResending(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message?: string }>('/api/auth/resend-verification', {
+        method: 'POST',
+        body: { email: verifyEmailStep.email },
+      });
+      setResendCooldown(60);
+      toast.success(res.message || '验证邮件已重新发送');
+    } catch (err) {
+      if (err instanceof ApiError && typeof err.data['retry_after_seconds'] === 'number') {
+        setResendCooldown(err.data['retry_after_seconds']);
+      }
+      setError(err instanceof Error ? err.message : '重发验证邮件失败');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -355,17 +454,21 @@ export function AuthModal({
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
           <div className="flex items-center gap-2">
-            {pendingOidc ? (
+            {verifyEmailStep ? (
+              <Mail className="w-4 h-4 text-blue-600" />
+            ) : pendingOidc ? (
               <ShieldCheck className="w-4 h-4 text-blue-600" />
             ) : (
               <KeyRound className="w-4 h-4 text-blue-600" />
             )}
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {pendingOidc
-                ? '首次 wimotek/OAuth 登录引导'
-                : mode === 'login'
-                  ? '登录 nav 工作台'
-                  : '注册企业成员账号'}
+              {verifyEmailStep
+                ? '验证注册邮箱'
+                : pendingOidc
+                  ? '首次 wimotek/OAuth 登录引导'
+                  : mode === 'login'
+                    ? '登录 nav 工作台'
+                    : '注册新用户账号'}
             </h3>
           </div>
           <button
@@ -379,7 +482,78 @@ export function AuthModal({
         </div>
 
         <div className="p-5 space-y-4">
-          {loadingPending ? (
+          {verifyEmailStep ? (
+            <form onSubmit={handleVerifyEmailCode} data-testid="email-verification-panel" className="space-y-4">
+              <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 px-3.5 py-3 text-xs space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-slate-100">
+                  验证码已发送至 <span className="font-mono">{verifyEmailStep.email}</span>
+                </p>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {verifyEmailStep.message || '请查收邮件，输入 6 位数字验证码或直接点击邮件中的验证链接激活账号。'}
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="auth-verify-code" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  6 位邮箱验证码
+                </label>
+                <input
+                  id="auth-verify-code"
+                  data-testid="email-verify-code-input"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={verifyCode}
+                  onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="请输入 6 位数字验证码"
+                  className="w-full px-3 py-2.5 text-center text-lg font-mono tracking-[0.35em] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {error && (
+                <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting || verifyCode.trim().length !== 6}
+                data-testid="email-verify-submit-btn"
+                className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+              >
+                {submitting ? '正在校验…' : '验证邮箱并自动登录'}
+              </button>
+
+              <div className="flex items-center justify-between text-xs pt-1">
+                <button
+                  type="button"
+                  disabled={resending || resendCooldown > 0}
+                  data-testid="email-verify-resend-btn"
+                  onClick={() => void handleResendVerification()}
+                  className="text-blue-600 dark:text-blue-400 hover:underline disabled:text-slate-400 disabled:no-underline"
+                >
+                  {resending
+                    ? '正在重新发送…'
+                    : resendCooldown > 0
+                      ? `${resendCooldown} 秒后可重新发送`
+                      : '未收到？重新发送验证邮件'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVerifyEmailStep(null);
+                    setError(null);
+                    setMode('login');
+                  }}
+                  className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  返回登录
+                </button>
+              </div>
+            </form>
+          ) : loadingPending ? (
             <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
               正在验证 wimotek/OAuth 身份信息…
             </div>
@@ -452,7 +626,7 @@ export function AuthModal({
                       required
                       value={bindUsername}
                       onChange={(e) => setBindUsername(e.target.value)}
-                      placeholder="owner / alice / user@company.com"
+                      placeholder="owner / alice / user@example.com"
                       className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     />
                   </div>
@@ -510,7 +684,7 @@ export function AuthModal({
                       required
                       value={regEmail}
                       onChange={(e) => setRegEmail(e.target.value)}
-                      placeholder="member@company.com"
+                      placeholder="member@example.com"
                       className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     />
                   </div>
@@ -616,7 +790,7 @@ export function AuthModal({
                   <>
                     <div className="space-y-1">
                       <label htmlFor="auth-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        企业邮箱
+                        邮箱地址
                       </label>
                       <input
                         id="auth-email"
@@ -624,7 +798,7 @@ export function AuthModal({
                         required
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="member@company.com"
+                        placeholder="user@example.com"
                         className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                       />
                     </div>
@@ -705,12 +879,27 @@ export function AuthModal({
                   </p>
                 )}
 
+                {mode === 'register' && site?.email_verification_required && (
+                  <p
+                    data-testid="auth-register-email-verify-hint"
+                    className="text-[11px] text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-900/50 rounded-lg px-3 py-2 leading-relaxed"
+                  >
+                    已启用注册邮箱验证：提交后系统将向您的邮箱发送 6 位验证码与激活链接，验证完成后即可登录。
+                  </p>
+                )}
+
                 <button
                   type="submit"
                   disabled={submitting}
                   className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
                 >
-                  {submitting ? '处理中…' : mode === 'login' ? '立即登录' : '创建账号'}
+                  {submitting
+                    ? '处理中…'
+                    : mode === 'login'
+                      ? '立即登录'
+                      : site?.email_verification_required
+                        ? '创建账号并发送验证邮件'
+                        : '创建账号'}
                 </button>
               </form>
 

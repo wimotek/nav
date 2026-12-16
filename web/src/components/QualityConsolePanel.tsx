@@ -28,7 +28,7 @@ interface QualityConsolePanelProps {
 type QualitySubTab = 'workspace' | 'docs';
 type GovernanceFilter = 'all' | 'manual' | 'ai' | 'auto' | 'unrated' | 'pinned';
 
-const AI_OPS_PROMPT = `你是企业导航系统 nav 的内容质量运营专员，负责通过 MCP 接口评估与整理公共导航（user_id=0）。
+const AI_OPS_PROMPT = `你是导航系统 nav 的内容质量运营专员，负责通过 MCP 接口评估与整理公共导航（user_id=0）。
 一、核心铁律（不可违背）：
 1. 人工精修优先于机器评分，机器/AI 评分永不覆盖 rating_source="manual" 的条目，也不覆盖 pin_source="manual" 的置顶决定。
 2. 先调用 get_quality_summary 了解整体覆盖率，再调用 list_site_bookmarks(unrated_only=true) 获取待评分队列。

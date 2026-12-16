@@ -75,6 +75,7 @@ type UserRecord struct {
 	Role              string
 	Tier              string
 	IsActive          bool
+	EmailVerified     bool
 	DefaultScope      string
 	SearchIncludeSite bool
 	HomepageTemplate  string
@@ -114,6 +115,7 @@ type SiteSettings struct {
 	SiteTagline                   string     `json:"site_tagline"`
 	IssuerURL                     string     `json:"issuer_url"`
 	RegistrationEnabled           bool       `json:"registration_enabled"`
+	EmailVerificationRequired     bool       `json:"email_verification_required"`
 	FreeUserLimit                 int        `json:"free_user_limit"`
 	RememberLoginDays             int        `json:"remember_login_days"`
 	AllowLanProbe                 bool       `json:"allow_lan_probe"`
@@ -138,6 +140,26 @@ type SiteSettings struct {
 	DBDriver                      string     `json:"db_driver"`
 	CacheDriver                   string     `json:"cache_driver"`
 	RedisURL                      string     `json:"redis_url"`
+	RedisHost                     string     `json:"redis_host"`
+	RedisPort                     int        `json:"redis_port"`
+	RedisDB                       int        `json:"redis_db"`
+	RedisUsername                 string     `json:"redis_username"`
+	RedisTLS                      bool       `json:"redis_tls"`
+	RedisKeyPrefix                string     `json:"redis_key_prefix"`
+	RedisDefaultTTL               int        `json:"redis_default_ttl"`
+	RedisPasswordConfigured       bool       `json:"redis_password_configured"`
+	RedisPasswordSource           string     `json:"redis_password_source"`
+	SQLCacheEntries               int        `json:"sql_cache_entries"`
+	SMTPEnabled                   bool       `json:"smtp_enabled"`
+	SMTPHost                      string     `json:"smtp_host"`
+	SMTPPort                      int        `json:"smtp_port"`
+	SMTPSecure                    string     `json:"smtp_secure"`
+	SMTPUser                      string     `json:"smtp_user"`
+	SMTPFromEmail                 string     `json:"smtp_from_email"`
+	SMTPFromName                  string     `json:"smtp_from_name"`
+	SMTPPassConfigured            bool       `json:"smtp_pass_configured"`
+	SMTPPassSource                string     `json:"smtp_pass_source"`
+	SMTPReady                     bool       `json:"smtp_ready"`
 	Initialized                   bool       `json:"initialized"`
 	Quotas                        PlanQuotas `json:"quotas"`
 }
@@ -150,6 +172,7 @@ type PublicUser struct {
 	Role                 string              `json:"role"`
 	Tier                 string              `json:"tier"`
 	IsActive             bool                `json:"is_active"`
+	EmailVerified        bool                `json:"email_verified"`
 	HasLocalPassword     bool                `json:"has_local_password"`
 	DefaultScope         string              `json:"default_scope"`
 	SearchIncludeSite    bool                `json:"search_include_site"`
@@ -197,6 +220,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /logout", s.handleLogoutRoute)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/auth/verify-email", s.handleVerifyEmail)
+	mux.HandleFunc("POST /api/auth/resend-verification", s.handleResendVerification)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/wimotek/url", s.handleWimotekURL)
 	mux.HandleFunc("GET /auth/callback", s.handleWimotekCallback)
@@ -270,6 +295,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/users", s.handleAdminListUsers)
 	mux.HandleFunc("POST /api/admin/users", s.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", s.handleAdminUpdateUser)
+	mux.HandleFunc("POST /api/admin/users/{id}/verify-email", s.handleAdminVerifyUserEmail)
 	mux.HandleFunc("DELETE /api/admin/users/{id}/oauth/{identityId}", s.handleAdminUnlinkUserOAuth)
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser)
 	mux.HandleFunc("GET /api/admin/sessions", s.handleAdminListSessions)
@@ -277,6 +303,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/admin/sessions/{id}", s.handleAdminDeleteSession)
 	mux.HandleFunc("GET /api/admin/settings", s.handleAdminGetSettings)
 	mux.HandleFunc("PUT /api/admin/settings", s.handleAdminUpdateSettings)
+	mux.HandleFunc("POST /api/admin/smtp/test", s.handleAdminTestSMTP)
+	mux.HandleFunc("POST /api/admin/redis/test", s.handleAdminTestRedis)
+	mux.HandleFunc("POST /api/admin/cache/flush", s.handleAdminFlushCache)
 	mux.HandleFunc("POST /api/admin/oauth/link", s.handleAdminLinkOAuth)
 	mux.HandleFunc("POST /api/admin/oauth/unlink", s.handleAdminUnlinkOAuth)
 	mux.HandleFunc("GET /api/admin/analytics", s.handleAdminAnalytics)
@@ -606,11 +635,11 @@ func (s *Server) scanUser(row interface {
 	Scan(dest ...any) error
 }) (*UserRecord, error) {
 	var u UserRecord
-	var hasLocalPass, isActive, searchInclude, defaultFocus int
+	var hasLocalPass, isActive, emailVerified, searchInclude, defaultFocus int
 	var oauthProv, oauthSub sql.NullString
 	err := row.Scan(
 		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash, &hasLocalPass,
-		&u.Role, &u.Tier, &isActive, &u.DefaultScope, &searchInclude,
+		&u.Role, &u.Tier, &isActive, &emailVerified, &u.DefaultScope, &searchInclude,
 		&u.HomepageTemplate, &defaultFocus, &u.Theme, &u.Locale, &oauthProv, &oauthSub,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
@@ -619,6 +648,7 @@ func (s *Server) scanUser(row interface {
 	}
 	u.HasLocalPassword = hasLocalPass != 0
 	u.IsActive = isActive != 0
+	u.EmailVerified = emailVerified != 0
 	u.SearchIncludeSite = searchInclude != 0
 	u.DefaultFocusMode = defaultFocus != 0
 	u.OAuthProvider = oauthProv.String
@@ -626,7 +656,7 @@ func (s *Server) scanUser(row interface {
 	return &u, nil
 }
 
-const userSelectCols = `id, username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, default_focus_mode, theme, locale, oauth_provider, oauth_sub, created_at, updated_at`
+const userSelectCols = `id, username, email, display_name, password_hash, has_local_password, role, tier, is_active, COALESCE(email_verified, 1), default_scope, search_include_site, homepage_template, default_focus_mode, theme, locale, oauth_provider, oauth_sub, created_at, updated_at`
 
 func (s *Server) getUserByID(id int64) (*UserRecord, error) {
 	row := s.store.SQL.QueryRow(`SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
@@ -803,6 +833,7 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 		Role:                 u.Role,
 		Tier:                 u.Tier,
 		IsActive:             u.IsActive,
+		EmailVerified:        u.EmailVerified,
 		HasLocalPassword:     u.HasLocalPassword,
 		DefaultScope:         scope,
 		SearchIncludeSite:    u.SearchIncludeSite,
@@ -824,7 +855,7 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 	}
 }
 
-func (s *Server) getSiteSettings() SiteSettings {
+func (s *Server) loadSettingsKV() map[string]string {
 	kv := make(map[string]string)
 	rows, err := s.store.SQL.Query("SELECT `key`, value FROM site_settings")
 	if err == nil {
@@ -836,6 +867,11 @@ func (s *Server) getSiteSettings() SiteSettings {
 			}
 		}
 	}
+	return kv
+}
+
+func (s *Server) getSiteSettings() SiteSettings {
+	kv := s.loadSettingsKV()
 
 	quotas := defaultQuotas()
 	if rawQ, ok := kv["quotas"]; ok && rawQ != "" {
@@ -863,11 +899,6 @@ func (s *Server) getSiteSettings() SiteSettings {
 		return def
 	}
 
-	cacheDriver := "sql"
-	if s.store.Redis != nil || kv["cache_driver"] == "redis" {
-		cacheDriver = "redis"
-	}
-
 	// If any admin/owner user already exists in DB, treat as initialized even if setting wasn't written yet
 	initialized := getBool("initialized", false)
 	if !initialized {
@@ -888,11 +919,19 @@ func (s *Server) getSiteSettings() SiteSettings {
 	oauthLinked := getBool("oauth_linked", false)
 	active := oauthLinked && credentialsReady
 
+	registrationEnabled := getBool("registration_enabled", true)
+	oauthAllowReg := registrationEnabled && getBool("oauth_allow_registration", true)
+	emailVerifyRequired := getBool("email_verification_required", false)
+
+	smtpCfg := s.getEffectiveSMTPConfigFromKV(kv)
+	redisCfg := s.getEffectiveRedisConfigFromKV(kv)
+
 	return SiteSettings{
 		SiteName:                      getStr("site_name", "nav"),
-		SiteTagline:                   getStr("site_tagline", "Enterprise Navigation Portal"),
+		SiteTagline:                   getStr("site_tagline", "智能多用户导航入口平台"),
 		IssuerURL:                     getStr("issuer_url", s.cfg.IssuerURL),
-		RegistrationEnabled:           getBool("registration_enabled", true),
+		RegistrationEnabled:           registrationEnabled,
+		EmailVerificationRequired:     emailVerifyRequired,
 		FreeUserLimit:                 getInt("free_user_limit", 99),
 		RememberLoginDays:             normalizeRememberLoginDays(getInt("remember_login_days", defaultRememberLoginDays)),
 		AllowLanProbe:                 getBool("allow_lan_probe", s.cfg.AllowLanProbe),
@@ -906,7 +945,7 @@ func (s *Server) getSiteSettings() SiteSettings {
 		OAuthIssuer:                   oauthIssuer,
 		OAuthClientID:                 oauthClientID,
 		OAuthRedirectURI:              oauthRedirectURI,
-		OAuthAllowRegistration:        getBool("oauth_allow_registration", true),
+		OAuthAllowRegistration:        oauthAllowReg,
 		OAuthLinked:                   oauthLinked,
 		OAuthCredentialsReady:         credentialsReady,
 		OAuthClientSecretConfigured:   clientSecretConfigured,
@@ -915,8 +954,28 @@ func (s *Server) getSiteSettings() SiteSettings {
 		WimotekClientIDConfigured:     clientIDConfigured,
 		WimotekClientSecretConfigured: clientSecretConfigured,
 		DBDriver:                      getStr("db_driver", s.cfg.DBDriver),
-		CacheDriver:                   cacheDriver,
-		RedisURL:                      getStr("redis_url", s.cfg.RedisURL),
+		CacheDriver:                   redisCfg.Driver,
+		RedisURL:                      redisCfg.MaskedURL,
+		RedisHost:                     redisCfg.Host,
+		RedisPort:                     redisCfg.Port,
+		RedisDB:                       redisCfg.DB,
+		RedisUsername:                 redisCfg.Username,
+		RedisTLS:                      redisCfg.TLS,
+		RedisKeyPrefix:                redisCfg.KeyPrefix,
+		RedisDefaultTTL:               redisCfg.DefaultTTL,
+		RedisPasswordConfigured:       redisCfg.Password != "",
+		RedisPasswordSource:           redisCfg.PasswordSource,
+		SQLCacheEntries:               s.store.CountSQLCache(),
+		SMTPEnabled:                   smtpCfg.Enabled,
+		SMTPHost:                      smtpCfg.Host,
+		SMTPPort:                      smtpCfg.Port,
+		SMTPSecure:                    smtpCfg.Secure,
+		SMTPUser:                      smtpCfg.User,
+		SMTPFromEmail:                 smtpCfg.FromEmail,
+		SMTPFromName:                  smtpCfg.FromName,
+		SMTPPassConfigured:            smtpCfg.Pass != "",
+		SMTPPassSource:                smtpCfg.PassSource,
+		SMTPReady:                     smtpCfg.Ready,
 		Initialized:                   initialized,
 		Quotas:                        quotas,
 	}

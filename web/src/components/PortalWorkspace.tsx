@@ -1684,7 +1684,7 @@ export function PortalWorkspace({
 
             {user && user.usage && user.limits && scope === 'mine' && (
               <span className="hidden md:inline text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap shrink-0 pt-1.5">
-                {user.tier.toUpperCase()} · {user.usage.bookmarks}/
+                {user.tier === 'enterprise' ? '旗舰版' : user.tier === 'pro' ? '专业版' : '免费版'} · {user.usage.bookmarks}/
                 {user.limits.bookmarks === 0 ? '∞' : user.limits.bookmarks} 书签
               </span>
             )}

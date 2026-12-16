@@ -606,14 +606,22 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		DisplayName *string `json:"display_name"`
-		Role        *string `json:"role"`
-		Tier        *string `json:"tier"`
-		IsActive    *bool   `json:"is_active"`
-		Password    *string `json:"password"`
+		DisplayName   *string `json:"display_name"`
+		Role          *string `json:"role"`
+		Tier          *string `json:"tier"`
+		IsActive      *bool   `json:"is_active"`
+		EmailVerified *bool   `json:"email_verified"`
+		Password      *string `json:"password"`
 	}
 	if err := decodeJSON(r, &req, 16384); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	if id == ctx.User.ID && req.IsActive != nil && !*req.IsActive {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":  "self_lockout",
+			"error": "管理员不能禁用自己当前登录的账号",
+		})
 		return
 	}
 	now := nowISO()
@@ -639,6 +647,13 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 				_, _ = s.store.SQL.Exec(`DELETE FROM sessions WHERE user_id = ?`, id)
 			}
 		}
+		if req.EmailVerified != nil {
+			if *req.EmailVerified {
+				_, _ = s.store.SQL.Exec(`UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ? WHERE id = ?`, now, now, id)
+			} else {
+				_, _ = s.store.SQL.Exec(`UPDATE users SET email_verified = 0, email_verified_at = NULL, updated_at = ? WHERE id = ?`, now, id)
+			}
+		}
 		if req.Password != nil && len(strings.TrimSpace(*req.Password)) >= 6 {
 			if h, err := hashPassword(strings.TrimSpace(*req.Password)); err == nil {
 				_, _ = s.store.SQL.Exec(`UPDATE users SET password_hash = ?, has_local_password = 1, updated_at = ? WHERE id = ?`, h, now, id)
@@ -648,6 +663,33 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	})
 	updated, _ := s.getUserByID(id)
 	writeJSON(w, http.StatusOK, map[string]any{"user": s.toPublicUser(updated)})
+}
+
+func (s *Server) handleAdminVerifyUserEmail(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	id, ok := parsePathID(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "Invalid user ID")
+		return
+	}
+	target, err := s.getUserByID(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "User not found")
+		return
+	}
+	now := nowISO()
+	_ = s.store.WithWriteLock(func() error {
+		_, _ = s.store.SQL.Exec(`UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ? WHERE id = ?`, now, now, id)
+		_, _ = s.store.SQL.Exec(`UPDATE email_verification_tokens SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL`, now, id)
+		return nil
+	})
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.user_email_verified", "user", fmt.Sprintf("%d", id),
+		fmt.Sprintf("管理员手动通过用户 %s (%s) 的邮箱验证", target.Username, target.Email), clientIP(r))
+	updated, _ := s.getUserByID(id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": s.toPublicUser(updated)})
 }
 
 func (s *Server) handleAdminUnlinkUserOAuth(w http.ResponseWriter, r *http.Request) {
@@ -711,7 +753,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id == ctx.User.ID {
-		writeErr(w, http.StatusBadRequest, "Cannot delete yourself")
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":  "self_lockout",
+			"error": "管理员不能删除自己当前登录的账号",
+		})
 		return
 	}
 	target, err := s.getUserByID(id)
@@ -750,36 +795,55 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	allowed := map[string]bool{
 		"site_name": true, "site_tagline": true, "issuer_url": true,
-		"registration_enabled": true, "free_user_limit": true, "remember_login_days": true, "allow_lan_probe": true,
+		"registration_enabled": true, "email_verification_required": true,
+		"free_user_limit": true, "remember_login_days": true, "allow_lan_probe": true,
 		"audit_retention_days": true, "audit_max_rows": true, "backup_retention_count": true,
 		"turnstile_enabled": true, "turnstile_site_key": true,
 		"wimotek_issuer": true, "oauth_issuer": true, "oauth_client_id": true,
 		"oauth_redirect_uri": true, "oauth_allow_registration": true,
+		"cache_driver": true, "redis_url": true, "redis_host": true, "redis_port": true,
+		"redis_db": true, "redis_username": true, "redis_tls": true,
+		"redis_key_prefix": true, "redis_default_ttl": true,
+		"smtp_enabled": true, "smtp_host": true, "smtp_port": true, "smtp_secure": true,
+		"smtp_user": true, "smtp_from_email": true, "smtp_from_name": true,
 		"quotas": true,
 	}
 	kv := map[string]string{}
 	oauthConnChanged := false
+	redisChanged := false
+
+	parseBoolVal := func(val any) bool {
+		if b, ok := val.(bool); ok {
+			return b
+		}
+		sVal := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", val)))
+		return sVal == "true" || sVal == "1"
+	}
+	parseIntVal := func(val any, def int) int {
+		switch tv := val.(type) {
+		case float64:
+			return int(tv)
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil {
+				return n
+			}
+		}
+		return def
+	}
 
 	for k, v := range req {
 		if !allowed[k] {
 			continue
 		}
-		if k == "quotas" {
+		switch k {
+		case "quotas":
 			if b, err := json.Marshal(v); err == nil {
 				kv[k] = string(b)
 			}
-		} else if k == "remember_login_days" {
-			days := defaultRememberLoginDays
-			switch tv := v.(type) {
-			case float64:
-				days = normalizeRememberLoginDays(int(tv))
-			case string:
-				if n, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil {
-					days = normalizeRememberLoginDays(n)
-				}
-			}
+		case "remember_login_days":
+			days := normalizeRememberLoginDays(parseIntVal(v, defaultRememberLoginDays))
 			kv[k] = strconv.Itoa(days)
-		} else if k == "wimotek_issuer" || k == "oauth_issuer" {
+		case "wimotek_issuer", "oauth_issuer":
 			clean := sanitizeWimotekIssuer(fmt.Sprintf("%v", v), s.cfg.WimotekIssuer)
 			if clean != before.OAuthIssuer {
 				oauthConnChanged = true
@@ -787,13 +851,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			kv["oauth_issuer"] = clean
 			kv["wimotek_issuer"] = clean
 			s.clearOidcDiscoveryCache()
-		} else if k == "oauth_client_id" {
+		case "oauth_client_id":
 			clean := strings.TrimSpace(fmt.Sprintf("%v", v))
 			if clean != before.OAuthClientID {
 				oauthConnChanged = true
 			}
 			kv["oauth_client_id"] = clean
-		} else if k == "oauth_redirect_uri" {
+		case "oauth_redirect_uri":
 			rawURI := strings.TrimSpace(fmt.Sprintf("%v", v))
 			if rawURI != "" {
 				san := sanitizeRedirectURI(rawURI)
@@ -811,20 +875,91 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				}
 				kv["oauth_redirect_uri"] = ""
 			}
-		} else if k == "oauth_allow_registration" {
-			if b, ok := v.(bool); ok && !b {
-				kv[k] = "false"
-			} else if strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", v)), "false") {
-				kv[k] = "false"
-			} else {
+		case "registration_enabled", "email_verification_required", "allow_lan_probe", "turnstile_enabled", "smtp_enabled":
+			if parseBoolVal(v) {
 				kv[k] = "true"
+			} else {
+				kv[k] = "false"
 			}
-		} else {
+		case "oauth_allow_registration":
+			if parseBoolVal(v) {
+				kv[k] = "true"
+			} else {
+				kv[k] = "false"
+			}
+		case "cache_driver":
+			drv := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v)))
+			if drv != "redis" {
+				drv = "sql"
+			}
+			kv["cache_driver"] = drv
+			redisChanged = true
+		case "redis_host":
+			kv["redis_host"] = strings.TrimSpace(fmt.Sprintf("%v", v))
+			redisChanged = true
+		case "redis_port":
+			kv["redis_port"] = strconv.Itoa(clampPort(parseIntVal(v, 6379), 6379))
+			redisChanged = true
+		case "redis_db":
+			kv["redis_db"] = strconv.Itoa(clampRedisDB(parseIntVal(v, 0)))
+			redisChanged = true
+		case "redis_username":
+			kv["redis_username"] = strings.TrimSpace(fmt.Sprintf("%v", v))
+			redisChanged = true
+		case "redis_tls":
+			if parseBoolVal(v) {
+				kv["redis_tls"] = "true"
+			} else {
+				kv["redis_tls"] = "false"
+			}
+			redisChanged = true
+		case "redis_key_prefix":
+			pref := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if pref == "" {
+				pref = "nav:"
+			}
+			kv["redis_key_prefix"] = pref
+			redisChanged = true
+		case "redis_default_ttl":
+			kv["redis_default_ttl"] = strconv.Itoa(clampRedisTTL(parseIntVal(v, 300)))
+			redisChanged = true
+		case "redis_url":
+			rawURL := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if rawURL == "" {
+				kv["redis_url"] = ""
+			} else if h, p, d, u, pw, tlsOn, parsedOK := parseRedisURLParts(rawURL); parsedOK {
+				kv["redis_host"] = h
+				kv["redis_port"] = strconv.Itoa(p)
+				kv["redis_db"] = strconv.Itoa(d)
+				kv["redis_username"] = u
+				if tlsOn {
+					kv["redis_tls"] = "true"
+				} else {
+					kv["redis_tls"] = "false"
+				}
+				if pw != "" {
+					_ = s.setEncryptedSetting("redis_password_enc", pw)
+				}
+			}
+			redisChanged = true
+		case "smtp_host":
+			kv["smtp_host"] = strings.TrimSpace(fmt.Sprintf("%v", v))
+		case "smtp_port":
+			kv["smtp_port"] = strconv.Itoa(clampPort(parseIntVal(v, 465), 465))
+		case "smtp_secure":
+			portHint := before.SMTPPort
+			if pRaw, ok := req["smtp_port"]; ok {
+				portHint = clampPort(parseIntVal(pRaw, 465), 465)
+			}
+			kv["smtp_secure"] = normalizeSMTPSecure(fmt.Sprintf("%v", v), portHint)
+		case "smtp_user", "smtp_from_email", "smtp_from_name":
+			kv[k] = strings.TrimSpace(fmt.Sprintf("%v", v))
+		default:
 			kv[k] = fmt.Sprintf("%v", v)
 		}
 	}
 
-	// Write-only encrypted OAUTH_CLIENT_SECRET handling
+	// Write-only encrypted secrets handling (OAuth Client Secret, SMTP Password, Redis Password)
 	if clearVal, ok := req["clear_oauth_client_secret"].(bool); ok && clearVal {
 		_ = s.setOAuthClientSecret("")
 		oauthConnChanged = true
@@ -832,8 +967,29 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		_ = s.setOAuthClientSecret(strings.TrimSpace(rawSec))
 		oauthConnChanged = true
 	}
+	if clearVal, ok := req["clear_smtp_pass"].(bool); ok && clearVal {
+		_ = s.setEncryptedSetting("smtp_pass_enc", "")
+	} else if rawPass, ok := req["smtp_pass"].(string); ok && strings.TrimSpace(rawPass) != "" {
+		_ = s.setEncryptedSetting("smtp_pass_enc", strings.TrimSpace(rawPass))
+	}
+	if clearVal, ok := req["clear_redis_password"].(bool); ok && clearVal {
+		_ = s.setEncryptedSetting("redis_password_enc", "")
+		redisChanged = true
+	} else if rawPass, ok := req["redis_password"].(string); ok && strings.TrimSpace(rawPass) != "" {
+		_ = s.setEncryptedSetting("redis_password_enc", strings.TrimSpace(rawPass))
+		redisChanged = true
+	}
 
-	// Auto-unlink if connection parameters changed so admin re-verifies before enabling
+	// Synchronize OIDC new-user registration with public registration toggle
+	effectiveRegEnabled := before.RegistrationEnabled
+	if regStr, exists := kv["registration_enabled"]; exists {
+		effectiveRegEnabled = regStr == "true"
+	}
+	if !effectiveRegEnabled {
+		kv["oauth_allow_registration"] = "false"
+	}
+
+	// Auto-unlink if OAuth connection parameters changed so admin re-verifies before enabling
 	if oauthConnChanged && before.OAuthLinked {
 		kv["oauth_linked"] = "false"
 		kv["wimotek_oauth_enabled"] = "false"
@@ -842,16 +998,162 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if len(kv) > 0 {
 		_ = s.setSettingKV(kv)
 	}
+
+	// Keep masked redis_url in sync and reconnect live Redis client if needed
+	if redisChanged {
+		curKV := s.loadSettingsKV()
+		rCfg := s.getEffectiveRedisConfigFromKV(curKV)
+		_ = s.setSettingKV(map[string]string{"redis_url": rCfg.MaskedURL})
+		s.syncStoreRedisClient(r.Context(), rCfg)
+	}
+
 	updated := s.getSiteSettings()
 	if updated.OAuthLinked && !updated.OAuthCredentialsReady {
 		_ = s.setSettingKV(map[string]string{"oauth_linked": "false", "wimotek_oauth_enabled": "false"})
 		updated = s.getSiteSettings()
 	}
 	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.settings_updated", "site_settings", "global",
-		fmt.Sprintf("更新站点设置与 OAuth 配置 (注册=%v, OIDC新用户注册=%v, Issuer=%s, Linked=%v)",
-			updated.RegistrationEnabled, updated.OAuthAllowRegistration, updated.OAuthIssuer, updated.WimotekOAuthEnabled),
+		fmt.Sprintf("更新站点配置 (注册=%v, 邮箱验证=%v, OIDC注册=%v, SMTP=%v, Cache=%s)",
+			updated.RegistrationEnabled, updated.EmailVerificationRequired, updated.OAuthAllowRegistration, updated.SMTPReady, updated.CacheDriver),
 		clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
+}
+
+func (s *Server) handleAdminTestSMTP(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ToEmail       string `json:"to_email"`
+		SMTPHost      string `json:"smtp_host"`
+		SMTPPort      int    `json:"smtp_port"`
+		SMTPSecure    string `json:"smtp_secure"`
+		SMTPUser      string `json:"smtp_user"`
+		SMTPPass      string `json:"smtp_pass"`
+		ClearSMTPPass bool   `json:"clear_smtp_pass"`
+		SMTPFromEmail string `json:"smtp_from_email"`
+		SMTPFromName  string `json:"smtp_from_name"`
+	}
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	baseCfg := s.getEffectiveSMTPConfigFromKV(s.loadSettingsKV())
+	cfg := baseCfg
+	cfg.Enabled = true
+	if strings.TrimSpace(req.SMTPHost) != "" {
+		cfg.Host = strings.TrimSpace(req.SMTPHost)
+	}
+	if req.SMTPPort > 0 {
+		cfg.Port = clampPort(req.SMTPPort, 465)
+	}
+	if strings.TrimSpace(req.SMTPSecure) != "" {
+		cfg.Secure = normalizeSMTPSecure(req.SMTPSecure, cfg.Port)
+	}
+	if strings.TrimSpace(req.SMTPUser) != "" {
+		cfg.User = strings.TrimSpace(req.SMTPUser)
+	}
+	if req.ClearSMTPPass {
+		cfg.Pass = ""
+	} else if strings.TrimSpace(req.SMTPPass) != "" {
+		cfg.Pass = strings.TrimSpace(req.SMTPPass)
+	}
+	if strings.TrimSpace(req.SMTPFromEmail) != "" {
+		cfg.FromEmail = strings.TrimSpace(req.SMTPFromEmail)
+	} else if cfg.FromEmail == "" && isValidEmailAddress(cfg.User) {
+		cfg.FromEmail = cfg.User
+	}
+	if strings.TrimSpace(req.SMTPFromName) != "" {
+		cfg.FromName = strings.TrimSpace(req.SMTPFromName)
+	}
+
+	toEmail := strings.TrimSpace(req.ToEmail)
+	if toEmail == "" {
+		toEmail = ctx.User.Email
+	}
+	st := s.getSiteSettings()
+	if err := sendSMTPTestEmail(r.Context(), cfg, toEmail, st.SiteName); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.smtp_tested", "site_settings", "smtp",
+		fmt.Sprintf("SMTP 测试邮件发送成功 -> %s (%s:%d)", toEmail, cfg.Host, cfg.Port), clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": fmt.Sprintf("测试邮件已发送至 %s，请查收邮箱确认", toEmail),
+	})
+}
+
+func (s *Server) handleAdminTestRedis(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		RedisHost          string `json:"redis_host"`
+		RedisPort          int    `json:"redis_port"`
+		RedisDB            *int   `json:"redis_db"`
+		RedisUsername      string `json:"redis_username"`
+		RedisTLS           *bool  `json:"redis_tls"`
+		RedisPassword      string `json:"redis_password"`
+		ClearRedisPassword bool   `json:"clear_redis_password"`
+	}
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+	cfg := s.getEffectiveRedisConfigFromKV(s.loadSettingsKV())
+	cfg.Driver = "redis"
+	if strings.TrimSpace(req.RedisHost) != "" {
+		cfg.Host = strings.TrimSpace(req.RedisHost)
+	}
+	if req.RedisPort > 0 {
+		cfg.Port = clampPort(req.RedisPort, 6379)
+	}
+	if req.RedisDB != nil {
+		cfg.DB = clampRedisDB(*req.RedisDB)
+	}
+	if req.RedisUsername != "" {
+		cfg.Username = strings.TrimSpace(req.RedisUsername)
+	}
+	if req.RedisTLS != nil {
+		cfg.TLS = *req.RedisTLS
+	}
+	if req.ClearRedisPassword {
+		cfg.Password = ""
+	} else if strings.TrimSpace(req.RedisPassword) != "" {
+		cfg.Password = strings.TrimSpace(req.RedisPassword)
+	}
+
+	res := testRedisConnectivity(r.Context(), cfg)
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.redis_tested", "site_settings", "redis",
+		fmt.Sprintf("Redis 连通性检测 (%s:%d/db%d) -> ok=%v (%dms)", cfg.Host, cfg.Port, cfg.DB, res.OK, res.LatencyMs), clientIP(r))
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminFlushCache(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	cleared, err := s.store.FlushSQLCache()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "清空 SQL Cache 失败")
+		return
+	}
+	s.clearOidcDiscoveryCache()
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.cache_flushed", "site_settings", "cache",
+		fmt.Sprintf("清空本地缓存条目 %d 条并刷新 OIDC 元数据缓存", cleared), clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"cleared":           cleared,
+		"sql_cache_entries": s.store.CountSQLCache(),
+		"message":           fmt.Sprintf("已清空 %d 条本地缓存记录并刷新元数据缓存", cleared),
+	})
 }
 
 func (s *Server) handleAdminLinkOAuth(w http.ResponseWriter, r *http.Request) {
@@ -919,7 +1221,9 @@ func (s *Server) handleAdminLinkOAuth(w http.ResponseWriter, r *http.Request) {
 		_ = s.setOAuthClientSecret(strings.TrimSpace(*req.OAuthClientSecret))
 	}
 	allowReg := "true"
-	if req.OAuthAllowRegistration != nil && !*req.OAuthAllowRegistration {
+	if !current.RegistrationEnabled {
+		allowReg = "false"
+	} else if req.OAuthAllowRegistration != nil && !*req.OAuthAllowRegistration {
 		allowReg = "false"
 	} else if req.OAuthAllowRegistration == nil && !current.OAuthAllowRegistration {
 		allowReg = "false"

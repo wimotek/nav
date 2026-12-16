@@ -17,12 +17,21 @@ services:
       NAV_CERTS_DIR: /certs
       NAV_DB_DRIVER: sqlite3
       NAV_DB_DSN: /data/nav.db
+      NAV_REDIS_URL: "${NAV_REDIS_URL:-}"
+      NAV_REDIS_PASSWORD: "${NAV_REDIS_PASSWORD:-}"
       NAV_ALLOW_LAN_PROBE: "false"
       APP_URL: "https://nav.example.com"
       OAUTH_ISSUER: "${OAUTH_ISSUER:-https://auth.wimotek.com}"
       OAUTH_CLIENT_ID: "${OAUTH_CLIENT_ID:-}"
       OAUTH_CLIENT_SECRET: "${OAUTH_CLIENT_SECRET:-}"
       OAUTH_REDIRECT_URI: "${OAUTH_REDIRECT_URI:-}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_SECURE: "${SMTP_SECURE:-tls}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM_EMAIL: "${SMTP_FROM_EMAIL:-}"
+      SMTP_FROM_NAME: "${SMTP_FROM_NAME:-nav}"
       TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
       TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
     volumes:

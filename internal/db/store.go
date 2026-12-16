@@ -25,6 +25,7 @@ type Store struct {
 	DSN       string
 	DataDir   string
 	Redis     *redis.Client
+	redisMu   sync.RWMutex
 	writeLock sync.Mutex // Serializes SQLite writes to eliminate SQLITE_BUSY deadlocks
 }
 
@@ -69,6 +70,9 @@ func Open(cfg config.Config) (*Store, error) {
 
 	if cfg.RedisURL != "" {
 		if opt, parseErr := redis.ParseURL(cfg.RedisURL); parseErr == nil {
+			if opt.Password == "" && cfg.RedisPassword != "" {
+				opt.Password = cfg.RedisPassword
+			}
 			rc := redis.NewClient(opt)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if pingErr := rc.Ping(ctx).Err(); pingErr == nil {
@@ -90,15 +94,53 @@ func Open(cfg config.Config) (*Store, error) {
 }
 
 func (s *Store) CacheMode() string {
-	if s.Redis != nil {
+	s.redisMu.RLock()
+	hasRedis := s.Redis != nil
+	s.redisMu.RUnlock()
+	if hasRedis {
 		return "redis"
 	}
 	return "sql_cache"
 }
 
+func (s *Store) SetRedisClient(rc *redis.Client) {
+	s.redisMu.Lock()
+	prev := s.Redis
+	s.Redis = rc
+	s.redisMu.Unlock()
+	if prev != nil && prev != rc {
+		_ = prev.Close()
+	}
+}
+
+func (s *Store) CountSQLCache() int {
+	var count int
+	_ = s.SQL.QueryRow(`SELECT COUNT(*) FROM kv_cache`).Scan(&count)
+	return count
+}
+
+func (s *Store) FlushSQLCache() (int64, error) {
+	var cleared int64
+	err := s.WithWriteLock(func() error {
+		res, e := s.SQL.Exec(`DELETE FROM kv_cache`)
+		if e != nil {
+			return e
+		}
+		if res != nil {
+			cleared, _ = res.RowsAffected()
+		}
+		return nil
+	})
+	return cleared, err
+}
+
 func (s *Store) Close() {
-	if s.Redis != nil {
-		_ = s.Redis.Close()
+	s.redisMu.Lock()
+	rc := s.Redis
+	s.Redis = nil
+	s.redisMu.Unlock()
+	if rc != nil {
+		_ = rc.Close()
 	}
 	if s.SQL != nil {
 		_ = s.SQL.Close()

@@ -1,6 +1,6 @@
-# nav — Enterprise Navigation System (Pure Production Package)
+# nav — Multi-User Smart Navigation System (Pure Production Package)
 
-`nav` is a commercial, lightweight, high-performance SME browser homepage and navigation portal engineered with Go (`go:embed`), React + TypeScript + Tailwind CSS, SQLite3/MySQL dual-mode persistence, and Redis-with-SQL-Cache automatic fallback.
+`nav` is a lightweight, high-performance multi-user browser homepage and navigation portal engineered with Go (`go:embed`), React + TypeScript + Tailwind CSS, SQLite3/MySQL dual-mode persistence, SMTP email verification, and Redis-with-SQL-Cache automatic fallback.
 
 ## Production Isolation
 All production source files live inside `nav/` (plus `.github/workflows/public_nav.yml`). Zero simulation/debug helpers are included in this directory.

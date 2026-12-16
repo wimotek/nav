@@ -711,7 +711,7 @@ export const BookmarkCard = React.memo(function BookmarkCard({
   }
 
   // =========================================================================
-  // STYLE 4: COMMAND DESK CARD (Refined fast-scan enterprise launcher card)
+  // STYLE 4: COMMAND DESK CARD (Refined fast-scan launcher card)
   // =========================================================================
   const statusFlags = renderStatusText();
   return (

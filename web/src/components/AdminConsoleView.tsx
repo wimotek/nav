@@ -1,17 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   Bot,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  Database,
   ExternalLink,
   FileText,
   Globe,
   KeyRound,
   Laptop,
+  Layers,
   Link2,
+  Mail,
   Pencil,
   Play,
   Plus,
@@ -64,6 +68,18 @@ type AdminTab =
   | 'audit'
   | 'mcp';
 
+type SettingsSubTab = 'basic' | 'oauth' | 'smtp' | 'redis' | 'quotas';
+
+const TIER_DISPLAY_LABELS: Record<UserTier, string> = {
+  free: '免费版',
+  pro: '专业版',
+  enterprise: '旗舰版',
+};
+
+function formatTierLabel(tier: UserTier): string {
+  return TIER_DISPLAY_LABELS[tier] || tier;
+}
+
 interface AdminConsoleViewProps {
   user: PublicUser;
   site?: SiteInfo | null;
@@ -77,7 +93,7 @@ interface AdminConsoleViewProps {
 
 const PUBLIC_MCP_TOOLS: Array<{ name: string; scope: string; desc: string }> = [
   { name: 'list_site_groups', scope: 'site:read', desc: '获取全站公共导航分组目录' },
-  { name: 'create_site_group', scope: 'site:write (Admin)', desc: '创建企业公共导航新分组' },
+  { name: 'create_site_group', scope: 'site:write (Admin)', desc: '创建公共导航新分组' },
   { name: 'list_site_bookmarks', scope: 'site:read', desc: '按分组/评分/未评分筛选公共书签' },
   { name: 'create_site_bookmark', scope: 'site:write (Admin)', desc: '新增全站公共书签并关联分组' },
   { name: 'update_site_bookmark', scope: 'site:write (Admin)', desc: '更新公共书签标题、地址、说明或分组' },
@@ -158,7 +174,8 @@ export function AdminConsoleView({
   const [uPassword, setUPassword] = useState('');
   const [uFormErr, setUFormErr] = useState<string | null>(null);
 
-  // Site Settings & Plan Quotas
+  // Site Settings & Plan Quotas (with sub-tabs)
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('basic');
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [oauthClientSecretInput, setOauthClientSecretInput] = useState('');
   const [clearOauthSecret, setClearOauthSecret] = useState(false);
@@ -167,6 +184,26 @@ export function AdminConsoleView({
   const [oauthCheckError, setOauthCheckError] = useState<string | null>(null);
   const [lastFiniteRememberDays, setLastFiniteRememberDays] = useState<number>(30);
   const [savingSettings, setSavingSettings] = useState(false);
+
+  // SMTP Mail Configuration & Test state
+  const [smtpPassInput, setSmtpPassInput] = useState('');
+  const [clearSmtpPass, setClearSmtpPass] = useState(false);
+  const [testSmtpEmail, setTestSmtpEmail] = useState(user.email || '');
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [smtpTestResult, setSmtpTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  // Redis Cache Configuration & Test state
+  const [redisPassInput, setRedisPassInput] = useState('');
+  const [clearRedisPass, setClearRedisPass] = useState(false);
+  const [redisQuickUrl, setRedisQuickUrl] = useState('');
+  const [testingRedis, setTestingRedis] = useState(false);
+  const [flushingCache, setFlushingCache] = useState(false);
+  const [redisTestResult, setRedisTestResult] = useState<{
+    ok: boolean;
+    latencyMs: number;
+    message: string;
+    fallback: string;
+  } | null>(null);
 
   // Analytics, Cron, Audit, Tokens, Webhooks
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null);
@@ -259,6 +296,11 @@ export function AdminConsoleView({
         setSettings(res.settings);
         setOauthClientSecretInput('');
         setClearOauthSecret(false);
+        setSmtpPassInput('');
+        setClearSmtpPass(false);
+        setRedisPassInput('');
+        setClearRedisPass(false);
+        setRedisQuickUrl('');
         if (res.settings.remember_login_days > 0) {
           setLastFiniteRememberDays(res.settings.remember_login_days);
         }
@@ -548,6 +590,10 @@ export function AdminConsoleView({
   };
 
   const handleToggleUserActive = async (target: PublicUser) => {
+    if (target.id === user.id) {
+      toast.warning('禁止禁用当前登录的管理员账号');
+      return;
+    }
     try {
       await apiRequest(`/api/admin/users/${target.id}`, {
         method: 'PUT',
@@ -565,12 +611,26 @@ export function AdminConsoleView({
   };
 
   const handleDeleteUser = async (target: PublicUser) => {
+    if (target.id === user.id) {
+      toast.warning('禁止删除当前登录的管理员账号');
+      return;
+    }
     try {
       await apiRequest(`/api/admin/users/${target.id}`, { method: 'DELETE' });
       toast.success(`已级联删除 ${target.username}（审计日志已保留）`);
       await loadTabData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handleVerifyUserEmail = async (target: PublicUser) => {
+    try {
+      await apiRequest(`/api/admin/users/${target.id}/verify-email`, { method: 'POST' });
+      toast.success(`已为 ${target.username} 手动标记邮箱已验证`);
+      await loadTabData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '标记邮箱验证失败');
     }
   };
 
@@ -590,17 +650,30 @@ export function AdminConsoleView({
     if (!settings) return;
     setSavingSettings(true);
     try {
+      const effectiveOidcReg = settings.registration_enabled
+        ? settings.oauth_allow_registration !== false
+        : false;
       const payload: Record<string, unknown> = {
         ...settings,
         oauth_issuer: settings.oauth_issuer || settings.wimotek_issuer || 'https://auth.wimotek.com',
         oauth_client_id: settings.oauth_client_id || '',
         oauth_redirect_uri: settings.oauth_redirect_uri || '',
-        oauth_allow_registration: settings.oauth_allow_registration !== false,
+        oauth_allow_registration: effectiveOidcReg,
       };
       if (clearOauthSecret) {
         payload.clear_oauth_client_secret = true;
       } else if (oauthClientSecretInput.trim()) {
         payload.oauth_client_secret = oauthClientSecretInput.trim();
+      }
+      if (clearSmtpPass) {
+        payload.clear_smtp_pass = true;
+      } else if (smtpPassInput.trim()) {
+        payload.smtp_pass = smtpPassInput.trim();
+      }
+      if (clearRedisPass) {
+        payload.clear_redis_password = true;
+      } else if (redisPassInput.trim()) {
+        payload.redis_password = redisPassInput.trim();
       }
       const res = await apiRequest<{ settings: SiteSettings }>('/api/admin/settings', {
         method: 'PUT',
@@ -609,19 +682,135 @@ export function AdminConsoleView({
       setSettings(res.settings);
       setOauthClientSecretInput('');
       setClearOauthSecret(false);
+      setSmtpPassInput('');
+      setClearSmtpPass(false);
+      setRedisPassInput('');
+      setClearRedisPass(false);
       if (res.settings.remember_login_days > 0) {
         setLastFiniteRememberDays(res.settings.remember_login_days);
       }
       onSiteUpdated?.(res.settings);
-      toast.success(
-        res.settings.oauth_linked
-          ? '站点设置与套餐配额已保存并即时生效'
-          : '配置已保存（wimotek/OAuth 尚未 Link 启用，点击「Link」校验通过后生效）',
-      );
+      toast.success('站点配置已保存并即时生效');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存设置失败');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleTestSmtp = async () => {
+    if (!settings || testingSmtp) return;
+    setTestingSmtp(true);
+    setSmtpTestResult(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/admin/smtp/test', {
+        method: 'POST',
+        body: {
+          to_email: testSmtpEmail.trim() || user.email,
+          smtp_host: settings.smtp_host,
+          smtp_port: settings.smtp_port,
+          smtp_secure: settings.smtp_secure,
+          smtp_user: settings.smtp_user,
+          smtp_pass: smtpPassInput.trim() || undefined,
+          clear_smtp_pass: clearSmtpPass,
+          smtp_from_email: settings.smtp_from_email,
+          smtp_from_name: settings.smtp_from_name,
+        },
+      });
+      setSmtpTestResult({ ok: true, message: res.message || '测试邮件发送成功' });
+      toast.success(res.message || '测试邮件发送成功');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SMTP 测试发送失败';
+      setSmtpTestResult({ ok: false, message: msg });
+      toast.error(msg);
+    } finally {
+      setTestingSmtp(false);
+    }
+  };
+
+  const handleParseRedisQuickUrl = () => {
+    if (!settings) return;
+    const raw = redisQuickUrl.trim();
+    if (!raw) return;
+    try {
+      const normalized = /^[a-z]+:\/\//i.test(raw) ? raw : `redis://${raw}`;
+      const u = new URL(normalized);
+      if (u.protocol !== 'redis:' && u.protocol !== 'rediss:') {
+        toast.error('连接串协议仅支持 redis:// 或 rediss://');
+        return;
+      }
+      const parsedPort = u.port ? Math.min(65535, Math.max(1, Number(u.port))) : 6379;
+      const dbSegment = u.pathname.replace(/^\/+/, '').split('/')[0];
+      const parsedDb = dbSegment && /^\d+$/.test(dbSegment) ? Math.min(15, Number(dbSegment)) : 0;
+      const parsedUser = u.username ? decodeURIComponent(u.username) : '';
+      const parsedPass = u.password ? decodeURIComponent(u.password) : '';
+      setSettings({
+        ...settings,
+        redis_host: u.hostname,
+        redis_port: parsedPort,
+        redis_db: parsedDb,
+        redis_username: parsedUser,
+        redis_tls: u.protocol === 'rediss:',
+      });
+      if (parsedPass && parsedPass !== '***') {
+        setRedisPassInput(parsedPass);
+        setClearRedisPass(false);
+      }
+      setRedisQuickUrl('');
+      toast.success('已解析连接串并填充到 Redis 参数表单，保存后生效');
+    } catch {
+      toast.error('Redis 连接串格式无效，示例：redis://:password@127.0.0.1:6379/0');
+    }
+  };
+
+  const handleTestRedis = async () => {
+    if (!settings || testingRedis) return;
+    setTestingRedis(true);
+    setRedisTestResult(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        latencyMs: number;
+        message: string;
+        fallback: string;
+      }>('/api/admin/redis/test', {
+        method: 'POST',
+        body: {
+          redis_host: settings.redis_host,
+          redis_port: settings.redis_port,
+          redis_db: settings.redis_db,
+          redis_username: settings.redis_username,
+          redis_tls: settings.redis_tls,
+          redis_password: redisPassInput.trim() || undefined,
+          clear_redis_password: clearRedisPass,
+        },
+      });
+      setRedisTestResult(res);
+      if (res.ok) toast.success(res.message);
+      else toast.warning(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Redis 连通性测试失败';
+      setRedisTestResult({ ok: false, latencyMs: 0, message: msg, fallback: 'SQL Cache 回退保护已就绪' });
+      toast.error(msg);
+    } finally {
+      setTestingRedis(false);
+    }
+  };
+
+  const handleFlushCache = async () => {
+    if (flushingCache) return;
+    setFlushingCache(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; cleared: number; sql_cache_entries: number; message: string }>(
+        '/api/admin/cache/flush',
+        { method: 'POST' },
+      );
+      setSettings((prev) => (prev ? { ...prev, sql_cache_entries: res.sql_cache_entries } : prev));
+      toast.success(res.message);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清空缓存失败');
+    } finally {
+      setFlushingCache(false);
     }
   };
 
@@ -875,9 +1064,9 @@ export function AdminConsoleView({
     2,
   );
 
-  const publicAgentPrompt = `你是企业导航系统 nav 的公共收藏夹运营 Agent（连接 MCP 服务 ${origin}/api/mcp）。
+  const publicAgentPrompt = `你是导航系统 nav 的公共收藏夹运营 Agent（连接 MCP 服务 ${origin}/api/mcp）。
 【职责与权限边界】
-1. 仅使用 *_site_* 工具管理企业公共收藏夹（user_id=0），严禁触碰任何用户的个人私有收藏。
+1. 仅使用 *_site_* 工具管理公共收藏夹（user_id=0），严禁触碰任何用户的个人私有收藏。
 2. 人工精修铁律：严禁覆盖 rating_source="manual" 或 pin_source="manual" 的条目；批量评分前先调用 get_quality_summary 与 list_site_bookmarks(unrated_only=true)。
 【标准作业流 SOP】
 - 新增公共资源：先调用 list_site_groups 确认分类，再调用 probe_link_health(url) 验证可达性，最后调用 create_site_bookmark 写入简洁中文描述。
@@ -917,7 +1106,7 @@ export function AdminConsoleView({
           <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 mb-2">
             <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">{user.display_name}</p>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-              {user.role} · {user.tier}
+              {user.role} · {formatTierLabel(user.tier)}
             </p>
           </div>
           {tabs
@@ -1011,7 +1200,7 @@ export function AdminConsoleView({
                       className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     >
                       <option value="mine">我的个人收藏 (mine)</option>
-                      <option value="site">企业公共导航 (site)</option>
+                      <option value="site">公共导航 (site)</option>
                     </select>
                   </div>
 
@@ -1021,7 +1210,7 @@ export function AdminConsoleView({
                       checked={prefSearchSite}
                       onChange={(e) => setPrefSearchSite(e.target.checked)}
                     />
-                    在「我的收藏」搜索时自动附带匹配企业公共导航
+                    在「我的收藏」搜索时自动附带匹配公共导航
                   </label>
 
                   <div className="space-y-1.5">
@@ -1435,7 +1624,7 @@ export function AdminConsoleView({
                 <div>
                   <h1 className="text-lg font-bold text-slate-900 dark:text-white">用户生命周期与权限管理</h1>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    角色 (owner/admin/user) 管权限，等级 (free/pro/enterprise) 管配额；内置自锁保护与禁用即时踢下线。
+                    角色 (owner/admin/user) 管权限，等级（免费版/专业版/旗舰版）管配额；内置当前管理员防自删/防自锁保护与禁用即时踢下线。
                   </p>
                 </div>
                 <button
@@ -1468,6 +1657,7 @@ export function AdminConsoleView({
                       const tokLim = u.limits?.api_tokens === 0 ? '∞' : u.limits?.api_tokens;
                       const identities = u.oauth_identities ?? [];
                       const isSoleLoginMethod = u.has_local_password === false && identities.length <= 1;
+                      const isEmailVerified = u.email_verified !== false;
                       return (
                         <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                           <td className="py-3 pr-4">
@@ -1481,7 +1671,7 @@ export function AdminConsoleView({
                             </p>
                           </td>
                           <td className="py-3 pr-4 text-xs font-mono text-slate-700 dark:text-slate-300">
-                            {u.role} / {u.tier}
+                            {u.role} / {formatTierLabel(u.tier)}
                           </td>
                           <td className="py-3 pr-4 text-xs">
                             {identities.length === 0 ? (
@@ -1526,12 +1716,21 @@ export function AdminConsoleView({
                             书签 {u.usage?.bookmarks ?? 0}/{bmLim} · 分组 {u.usage?.groups ?? 0}/{grpLim} · 令牌{' '}
                             {u.usage?.api_tokens ?? 0}/{tokLim}
                           </td>
-                          <td className="py-3 pr-4 text-xs font-medium">
-                            {u.is_active ? (
-                              <span className="text-emerald-700 dark:text-emerald-400">正常启用</span>
-                            ) : (
-                              <span className="text-red-600 dark:text-red-400">已禁用</span>
-                            )}
+                          <td className="py-3 pr-4 text-xs font-medium space-y-0.5">
+                            <div>
+                              {u.is_active ? (
+                                <span className="text-emerald-700 dark:text-emerald-400">正常启用</span>
+                              ) : (
+                                <span className="text-red-600 dark:text-red-400">已禁用</span>
+                              )}
+                            </div>
+                            <div className="text-[11px]">
+                              {isEmailVerified ? (
+                                <span className="text-slate-500 dark:text-slate-400">邮箱已验证</span>
+                              ) : (
+                                <span className="text-amber-600 dark:text-amber-400">邮箱待验证</span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-3 text-right whitespace-nowrap space-x-2">
                             <button
@@ -1541,20 +1740,45 @@ export function AdminConsoleView({
                             >
                               编辑/改密
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleToggleUserActive(u)}
-                              className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline"
-                            >
-                              {u.is_active ? '禁用' : '启用'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteUser(u)}
-                              className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
-                            >
-                              删除
-                            </button>
+                            {!isEmailVerified && (
+                              <button
+                                type="button"
+                                data-testid={`admin-verify-email-${u.id}`}
+                                onClick={() => handleVerifyUserEmail(u)}
+                                className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                              >
+                                验证邮箱
+                              </button>
+                            )}
+                            {!isSelf && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleUserActive(u)}
+                                className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline"
+                              >
+                                {u.is_active ? '禁用' : '启用'}
+                              </button>
+                            )}
+                            {isSelf ? (
+                              <button
+                                type="button"
+                                disabled
+                                data-testid={`admin-delete-user-disabled-${u.id}`}
+                                title="禁止删除当前登录的管理员账号"
+                                className="text-xs font-medium text-slate-300 dark:text-slate-600 cursor-not-allowed"
+                              >
+                                删除
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid={`admin-delete-user-${u.id}`}
+                                onClick={() => handleDeleteUser(u)}
+                                className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
+                              >
+                                删除
+                              </button>
+                            )}
                           </td>
                         </tr>
                       );
@@ -1680,571 +1904,1415 @@ export function AdminConsoleView({
             </div>
           )}
 
-          {/* TAB 3: Site Settings & Plan Quotas */}
+          {/* TAB 3: Site Settings & Plan Quotas (Organized into Sub-tabs) */}
           {tab === 'settings' && isAdmin && settings && (
             <form
               onSubmit={handleSaveSettings}
               className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-6"
             >
-              <div>
-                <h1 className="text-lg font-bold text-slate-900 dark:text-white">站点设置与套餐配额</h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  修改三档等级配额（0 = 不限）保存即生效；降级仅拦截新增、绝不删除已有数据。
-                </p>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-lg font-bold text-slate-900 dark:text-white">站点与系统配置</h1>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    按功能分卡管理基础注册策略、OIDC 单点登录、SMTP 邮件验证、Redis 缓存与套餐配额，保存后即时生效。
+                  </p>
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  data-testid="admin-save-settings-top-btn"
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap shrink-0 self-start sm:self-auto disabled:opacity-60"
+                >
+                  {savingSettings ? '保存中…' : '保存当前配置'}
+                </button>
               </div>
 
-              <div className="space-y-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="set-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    站点标题
-                  </label>
-                  <input
-                    id="set-name"
-                    type="text"
-                    value={settings.site_name}
-                    onChange={(e) => setSettings({ ...settings, site_name: e.target.value })}
-                    className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
+              {/* Sub-tab Navigation Bar */}
+              <div
+                role="tablist"
+                aria-label="站点配置分类"
+                className="flex flex-wrap items-center gap-1 border-b border-slate-200 dark:border-slate-800 pb-3"
+              >
+                {(
+                  [
+                    {
+                      id: 'basic' as SettingsSubTab,
+                      label: '基础与注册',
+                      icon: <Settings className="w-3.5 h-3.5" />,
+                    },
+                    {
+                      id: 'oauth' as SettingsSubTab,
+                      label: 'OIDC 单点登录',
+                      icon: <ShieldCheck className="w-3.5 h-3.5" />,
+                      dot: Boolean(settings.oauth_linked && settings.wimotek_env_ready),
+                    },
+                    {
+                      id: 'smtp' as SettingsSubTab,
+                      label: 'SMTP 邮件服务',
+                      icon: <Mail className="w-3.5 h-3.5" />,
+                      dot: Boolean(settings.smtp_ready),
+                    },
+                    {
+                      id: 'redis' as SettingsSubTab,
+                      label: '缓存与 Redis',
+                      icon: <Database className="w-3.5 h-3.5" />,
+                      dot: settings.cache_driver === 'redis',
+                    },
+                    {
+                      id: 'quotas' as SettingsSubTab,
+                      label: '配额与保留',
+                      icon: <Layers className="w-3.5 h-3.5" />,
+                    },
+                  ] as Array<{ id: SettingsSubTab; label: string; icon: React.ReactNode; dot?: boolean }>
+                ).map((sub) => {
+                  const active = settingsSubTab === sub.id;
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-testid={`settings-subtab-${sub.id}`}
+                      onClick={() => setSettingsSubTab(sub.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/70'
+                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 border border-transparent'
+                      }`}
+                    >
+                      {sub.icon}
+                      <span>{sub.label}</span>
+                      {sub.dot && (
+                        <span
+                          aria-hidden="true"
+                          className="w-1.5 h-1.5 rounded-full bg-emerald-500"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="set-free-cap" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    免费用户注册人数上限（默认 99，0 = 不限）
-                  </label>
-                  <input
-                    id="set-free-cap"
-                    type="number"
-                    min={0}
-                    value={settings.free_user_limit}
-                    onChange={(e) => setSettings({ ...settings, free_user_limit: Number(e.target.value) })}
-                    className="ergo-input block px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-
-                {/* Configurable Remember-Login Duration (Default 30 Days / Custom Days / Permanent) */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3 max-w-2xl">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label
-                        htmlFor="set-remember-days"
-                        className="block text-xs font-semibold text-slate-800 dark:text-slate-200"
-                      >
-                        记住设备免登录时长（默认 30 天，支持自定义天数或永久）
+              {/* SUB-TAB 1: Basic & Registration Policy */}
+              {settingsSubTab === 'basic' && (
+                <div data-testid="settings-panel-basic" className="space-y-5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl">
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        站点标题
                       </label>
-                      <span
-                        data-testid="remember-login-policy-status"
-                        className={`text-xs font-semibold px-2.5 py-0.5 rounded-md whitespace-nowrap ${
-                          settings.remember_login_days === 0
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
-                            : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70'
-                        }`}
-                      >
-                        当前：{settings.remember_login_days === 0 ? '永久免登录' : `${settings.remember_login_days} 天免登录`}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      设为永久时，用户勾选「记住此设备」后会话将永不过期（主动退出、移除设备或禁用账号时仍立即失效）。
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="免登录快捷时长">
-                    {[
-                      { days: 0, label: '永久（默认）' },
-                      { days: 7, label: '7 天' },
-                      { days: 30, label: '30 天' },
-                      { days: 90, label: '90 天' },
-                      { days: 365, label: '365 天' },
-                    ].map((preset) => {
-                      const active = settings.remember_login_days === preset.days;
-                      return (
-                        <button
-                          key={preset.days}
-                          type="button"
-                          onClick={() => {
-                            if (preset.days > 0) setLastFiniteRememberDays(preset.days);
-                            setSettings({ ...settings, remember_login_days: preset.days });
-                          }}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
-                            active
-                              ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-4 pt-1">
-                    <div className="flex items-center gap-2">
                       <input
-                        id="set-remember-days"
-                        data-testid="remember-login-days-input"
-                        type="number"
-                        min={1}
-                        max={3650}
-                        disabled={settings.remember_login_days === 0}
-                        value={settings.remember_login_days === 0 ? lastFiniteRememberDays : settings.remember_login_days}
-                        onChange={(e) => {
-                          const v = Math.max(1, Math.min(3650, Math.floor(Number(e.target.value) || 1)));
-                          setLastFiniteRememberDays(v);
-                          setSettings({ ...settings, remember_login_days: v });
-                        }}
-                        className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                        id="set-name"
+                        type="text"
+                        value={settings.site_name}
+                        onChange={(e) => setSettings({ ...settings, site_name: e.target.value })}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                       />
-                      <span className="text-xs text-slate-600 dark:text-slate-400">天（1 ~ 3650）</span>
                     </div>
 
-                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-tagline" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        站点副标题
+                      </label>
                       <input
-                        id="set-remember-permanent"
-                        data-testid="remember-login-permanent-checkbox"
-                        type="checkbox"
-                        checked={settings.remember_login_days === 0}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            if (settings.remember_login_days > 0) {
-                              setLastFiniteRememberDays(settings.remember_login_days);
-                            }
-                            setSettings({ ...settings, remember_login_days: 0 });
-                          } else {
+                        id="set-tagline"
+                        type="text"
+                        value={settings.site_tagline}
+                        onChange={(e) => setSettings({ ...settings, site_tagline: e.target.value })}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Registration & Email Verification Policy Card */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3.5 max-w-3xl">
+                    <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      用户注册与邮箱验证策略
+                    </h2>
+
+                    <div className="space-y-1">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          data-testid="admin-registration-enabled-checkbox"
+                          checked={settings.registration_enabled}
+                          onChange={(e) => {
+                            const nextReg = e.target.checked;
                             setSettings({
                               ...settings,
-                              remember_login_days: lastFiniteRememberDays > 0 ? lastFiniteRememberDays : 30,
+                              registration_enabled: nextReg,
+                              oauth_allow_registration: nextReg ? settings.oauth_allow_registration : false,
                             });
-                          }
-                        }}
-                        className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
-                      />
-                      设为永久免登录
-                    </label>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="set-ts-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Cloudflare Turnstile Site Key（防刷/防机器人）
-                  </label>
-                  <input
-                    id="set-ts-key"
-                    type="text"
-                    value={settings.turnstile_site_key}
-                    onChange={(e) => setSettings({ ...settings, turnstile_site_key: e.target.value })}
-                    placeholder="0x4AAAAAAA..."
-                    className="ergo-input block px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-
-                <div className="flex flex-wrap gap-6 pt-1">
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.registration_enabled}
-                      onChange={(e) => setSettings({ ...settings, registration_enabled: e.target.checked })}
-                    />
-                    允许公开用户注册
-                  </label>
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.allow_lan_probe}
-                      onChange={(e) => setSettings({ ...settings, allow_lan_probe: e.target.checked })}
-                    />
-                    允许内网/局域网地址探测 (NAV_ALLOW_LAN_PROBE，169.254.169.254 永远拒绝)
-                  </label>
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.turnstile_enabled}
-                      onChange={(e) => setSettings({ ...settings, turnstile_enabled: e.target.checked })}
-                    />
-                    启用 Cloudflare Turnstile 人机防护
-                  </label>
-                </div>
-              </div>
-
-              {/* wimotek/OAuth (OIDC 1.0 + PKCE S256) — Strictly 4 Configurable Parameters + Registration Switch */}
-              <div
-                data-testid="admin-wimotek-oauth-section"
-                className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3 max-w-3xl">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      wimotek/OAuth 统一单点登录配置（OIDC 自动发现）
-                    </h2>
-                  </div>
-
-                  {/* Explicit Link Switch: SSO stays OFF until live configuration check passes */}
-                  <div className="flex items-center gap-3">
-                    <span
-                      data-testid="admin-oauth-ready-status"
-                      className={`text-xs font-medium ${
-                        settings.oauth_linked && settings.wimotek_env_ready
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      {settings.oauth_linked && settings.wimotek_env_ready
-                        ? '已 Link 启用 · 登录页已展示统一登录入口'
-                        : settings.oauth_credentials_ready
-                          ? '参数已保存 · 未启用（点击 Link 校验后启用）'
-                          : '未启用 · 填写 4 项参数后点击 Link 校验启用'}
-                    </span>
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(settings.oauth_linked)}
-                      aria-label="wimotek/OAuth Link 开关"
-                      data-testid="admin-oauth-link-switch"
-                      disabled={oauthLinkBusy}
-                      onClick={() => {
-                        if (settings.oauth_linked) {
-                          void handleUnlinkOAuth();
-                        } else {
-                          void handleLinkOAuth();
-                        }
-                      }}
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:opacity-50 ${
-                        settings.oauth_linked
-                          ? 'bg-emerald-600 dark:bg-emerald-500'
-                          : 'bg-slate-300 dark:bg-slate-700'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                          settings.oauth_linked ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                </div>
-
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-3xl">
-                  配置以下 4 项参数后默认处于未启用状态；只有点击 <strong>Link</strong> 开关并通过实时 OIDC Discovery（
-                  <code className="font-mono">{'{OAUTH_ISSUER}'}/.well-known/openid-configuration</code>
-                  ）与 JWKS 公钥校验后，登录页才会正式启用 wimotek/OAuth 统一单点登录。
-                </p>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl">
-                  {/* 1. OAUTH_ISSUER */}
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="set-oauth-issuer"
-                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                    >
-                      OIDC 签发地址 (<code className="font-mono">OAUTH_ISSUER</code>)
-                    </label>
-                    <input
-                      id="set-oauth-issuer"
-                      data-testid="admin-oauth-issuer-input"
-                      type="url"
-                      value={settings.oauth_issuer || settings.wimotek_issuer || 'https://auth.wimotek.com'}
-                      onChange={(e) =>
-                        setSettings({
-                          ...settings,
-                          oauth_issuer: e.target.value,
-                          wimotek_issuer: e.target.value,
-                        })
-                      }
-                      placeholder="https://auth.wimotek.com"
-                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-
-                  {/* 2. OAUTH_CLIENT_ID */}
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="set-oauth-client-id"
-                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                    >
-                      客户端 ID (<code className="font-mono">OAUTH_CLIENT_ID</code>)
-                    </label>
-                    <input
-                      id="set-oauth-client-id"
-                      data-testid="admin-oauth-client-id-input"
-                      type="text"
-                      value={settings.oauth_client_id || ''}
-                      onChange={(e) => setSettings({ ...settings, oauth_client_id: e.target.value })}
-                      placeholder="wimotek_1577b4b7f516"
-                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-
-                  {/* 3. OAUTH_CLIENT_SECRET (Write-only, AES-256-GCM encrypted at rest) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="set-oauth-client-secret"
-                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                      >
-                        客户端密钥 (<code className="font-mono">OAUTH_CLIENT_SECRET</code>)
+                          }}
+                          className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                        />
+                        允许公开用户注册
                       </label>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-5">
+                        关闭公开注册时，OIDC 首次登录注册新账号也将同步自动关闭，仅允许已有账号登录或绑定。
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          data-testid="admin-email-verification-checkbox"
+                          checked={Boolean(settings.email_verification_required)}
+                          onChange={(e) =>
+                            setSettings({ ...settings, email_verification_required: e.target.checked })
+                          }
+                          className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                        />
+                        新用户注册需验证邮箱（发送 6 位验证码与激活链接）
+                      </label>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-5">
+                        开启后，公开注册的新账号需先通过 SMTP 邮件验证方可登录；未验证前登录会被拦截并提示输入验证码。
+                      </p>
+                      {settings.email_verification_required && !settings.smtp_ready && (
+                        <div className="ml-5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                          <span className="inline-flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            当前尚未启用并完成 SMTP 邮件服务配置，公开注册将会因无法发信而被拦截。
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSettingsSubTab('smtp')}
+                            className="font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                          >
+                            前往配置 SMTP →
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
+                      <label htmlFor="set-free-cap" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        免费版用户注册人数上限（默认 99，0 = 不限）
+                      </label>
+                      <input
+                        id="set-free-cap"
+                        type="number"
+                        min={0}
+                        value={settings.free_user_limit}
+                        onChange={(e) => setSettings({ ...settings, free_user_limit: Number(e.target.value) })}
+                        className="w-40 px-3 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Configurable Remember-Login Duration (Default 30 Days / Custom Days / Permanent) */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3 max-w-3xl">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="set-remember-days"
+                          className="block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                        >
+                          记住设备免登录时长（支持自定义天数或永久）
+                        </label>
+                        <span
+                          data-testid="remember-login-policy-status"
+                          className={`text-xs font-semibold px-2.5 py-0.5 rounded-md whitespace-nowrap ${
+                            settings.remember_login_days === 0
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                              : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70'
+                          }`}
+                        >
+                          当前：{settings.remember_login_days === 0 ? '永久免登录' : `${settings.remember_login_days} 天免登录`}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        设为永久时，用户勾选「记住此设备」后会话将永不过期（主动退出、移除设备或禁用账号时仍立即失效）。
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="免登录快捷时长">
+                      {[
+                        { days: 0, label: '永久（默认）' },
+                        { days: 7, label: '7 天' },
+                        { days: 30, label: '30 天' },
+                        { days: 90, label: '90 天' },
+                        { days: 365, label: '365 天' },
+                      ].map((preset) => {
+                        const active = settings.remember_login_days === preset.days;
+                        return (
+                          <button
+                            key={preset.days}
+                            type="button"
+                            onClick={() => {
+                              if (preset.days > 0) setLastFiniteRememberDays(preset.days);
+                              setSettings({ ...settings, remember_login_days: preset.days });
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                              active
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="set-remember-days"
+                          data-testid="remember-login-days-input"
+                          type="number"
+                          min={1}
+                          max={3650}
+                          disabled={settings.remember_login_days === 0}
+                          value={settings.remember_login_days === 0 ? lastFiniteRememberDays : settings.remember_login_days}
+                          onChange={(e) => {
+                            const v = Math.max(1, Math.min(3650, Math.floor(Number(e.target.value) || 1)));
+                            setLastFiniteRememberDays(v);
+                            setSettings({ ...settings, remember_login_days: v });
+                          }}
+                          className="w-28 px-3 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                        />
+                        <span className="text-xs text-slate-600 dark:text-slate-400">天（1 ~ 3650）</span>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                        <input
+                          id="set-remember-permanent"
+                          data-testid="remember-login-permanent-checkbox"
+                          type="checkbox"
+                          checked={settings.remember_login_days === 0}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              if (settings.remember_login_days > 0) {
+                                setLastFiniteRememberDays(settings.remember_login_days);
+                              }
+                              setSettings({ ...settings, remember_login_days: 0 });
+                            } else {
+                              setSettings({
+                                ...settings,
+                                remember_login_days: lastFiniteRememberDays > 0 ? lastFiniteRememberDays : 30,
+                              });
+                            }
+                          }}
+                          className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                        />
+                        设为永久免登录
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Security & Probe Settings */}
+                  <div className="space-y-3 max-w-3xl">
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-ts-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Cloudflare Turnstile Site Key（防刷/防机器人）
+                      </label>
+                      <input
+                        id="set-ts-key"
+                        type="text"
+                        value={settings.turnstile_site_key}
+                        onChange={(e) => setSettings({ ...settings, turnstile_site_key: e.target.value })}
+                        placeholder="0x4AAAAAAA..."
+                        className="ergo-input block px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-6 pt-1">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={settings.allow_lan_probe}
+                          onChange={(e) => setSettings({ ...settings, allow_lan_probe: e.target.checked })}
+                        />
+                        允许内网/局域网地址探测 (NAV_ALLOW_LAN_PROBE，169.254.169.254 永远拒绝)
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={settings.turnstile_enabled}
+                          onChange={(e) => setSettings({ ...settings, turnstile_enabled: e.target.checked })}
+                        />
+                        启用 Cloudflare Turnstile 人机防护
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 2: wimotek/OAuth (OIDC 1.0 + PKCE S256) */}
+              {settingsSubTab === 'oauth' && (
+                <div data-testid="admin-wimotek-oauth-section" className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 max-w-3xl">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        wimotek/OAuth 统一单点登录配置（OIDC 自动发现）
+                      </h2>
+                    </div>
+
+                    {/* Explicit Link Switch: SSO stays OFF until live configuration check passes */}
+                    <div className="flex items-center gap-3">
                       <span
-                        data-testid="admin-oauth-secret-status"
-                        className={`text-[11px] font-medium ${
-                          settings.oauth_client_secret_configured && !clearOauthSecret
+                        data-testid="admin-oauth-ready-status"
+                        className={`text-xs font-medium ${
+                          settings.oauth_linked && settings.wimotek_env_ready
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-amber-600 dark:text-amber-400'
                         }`}
                       >
-                        {clearOauthSecret
-                          ? '保存后清除库内密钥'
-                          : settings.oauth_client_secret_configured
-                            ? settings.oauth_client_secret_source === 'db'
-                              ? '已加密保存（仅写入）'
-                              : '已通过环境变量配置'
-                            : '未配置'}
+                        {settings.oauth_linked && settings.wimotek_env_ready
+                          ? '已 Link 启用 · 登录页已展示统一登录入口'
+                          : settings.oauth_credentials_ready
+                            ? '参数已保存 · 未启用（点击 Link 校验后启用）'
+                            : '未启用 · 填写 4 项参数后点击 Link 校验启用'}
                       </span>
-                    </div>
-                    <input
-                      id="set-oauth-client-secret"
-                      data-testid="admin-oauth-client-secret-input"
-                      type="password"
-                      autoComplete="new-password"
-                      value={oauthClientSecretInput}
-                      onChange={(e) => {
-                        setOauthClientSecretInput(e.target.value);
-                        if (clearOauthSecret) setClearOauthSecret(false);
-                      }}
-                      placeholder={
-                        settings.oauth_client_secret_configured
-                          ? '已配置密钥（留空保持不变，输入新值可轮换）'
-                          : '请输入客户端密钥（服务端加密存储，永不回显）'
-                      }
-                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                    />
-                    {settings.oauth_client_secret_source === 'db' && !clearOauthSecret && (
+
                       <button
                         type="button"
+                        role="switch"
+                        aria-checked={Boolean(settings.oauth_linked)}
+                        aria-label="wimotek/OAuth Link 开关"
+                        data-testid="admin-oauth-link-switch"
+                        disabled={oauthLinkBusy}
                         onClick={() => {
-                          setOauthClientSecretInput('');
-                          setClearOauthSecret(true);
+                          if (settings.oauth_linked) {
+                            void handleUnlinkOAuth();
+                          } else {
+                            void handleLinkOAuth();
+                          }
                         }}
-                        className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:opacity-50 ${
+                          settings.oauth_linked
+                            ? 'bg-emerald-600 dark:bg-emerald-500'
+                            : 'bg-slate-300 dark:bg-slate-700'
+                        }`}
                       >
-                        清除已加密保存的密钥
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                            settings.oauth_linked ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
                       </button>
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-3xl">
+                    配置以下 4 项参数后默认处于未启用状态；只有点击 <strong>Link</strong> 开关并通过实时 OIDC Discovery（
+                    <code className="font-mono">{'{OAUTH_ISSUER}'}/.well-known/openid-configuration</code>
+                    ）与 JWKS 公钥校验后，登录页才会正式启用 wimotek/OAuth 统一单点登录。
+                  </p>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl">
+                    {/* 1. OAUTH_ISSUER */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="set-oauth-issuer"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        OIDC 签发地址 (<code className="font-mono">OAUTH_ISSUER</code>)
+                      </label>
+                      <input
+                        id="set-oauth-issuer"
+                        data-testid="admin-oauth-issuer-input"
+                        type="url"
+                        value={settings.oauth_issuer || settings.wimotek_issuer || 'https://auth.wimotek.com'}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            oauth_issuer: e.target.value,
+                            wimotek_issuer: e.target.value,
+                          })
+                        }
+                        placeholder="https://auth.wimotek.com"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    {/* 2. OAUTH_CLIENT_ID */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="set-oauth-client-id"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        客户端 ID (<code className="font-mono">OAUTH_CLIENT_ID</code>)
+                      </label>
+                      <input
+                        id="set-oauth-client-id"
+                        data-testid="admin-oauth-client-id-input"
+                        type="text"
+                        value={settings.oauth_client_id || ''}
+                        onChange={(e) => setSettings({ ...settings, oauth_client_id: e.target.value })}
+                        placeholder="wimotek_1577b4b7f516"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    {/* 3. OAUTH_CLIENT_SECRET (Write-only, AES-256-GCM encrypted at rest) */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="set-oauth-client-secret"
+                          className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          客户端密钥 (<code className="font-mono">OAUTH_CLIENT_SECRET</code>)
+                        </label>
+                        <span
+                          data-testid="admin-oauth-secret-status"
+                          className={`text-[11px] font-medium ${
+                            settings.oauth_client_secret_configured && !clearOauthSecret
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {clearOauthSecret
+                            ? '保存后清除库内密钥'
+                            : settings.oauth_client_secret_configured
+                              ? settings.oauth_client_secret_source === 'db'
+                                ? '已加密保存（仅写入）'
+                                : '已通过环境变量配置'
+                              : '未配置'}
+                        </span>
+                      </div>
+                      <input
+                        id="set-oauth-client-secret"
+                        data-testid="admin-oauth-client-secret-input"
+                        type="password"
+                        autoComplete="new-password"
+                        value={oauthClientSecretInput}
+                        onChange={(e) => {
+                          setOauthClientSecretInput(e.target.value);
+                          if (clearOauthSecret) setClearOauthSecret(false);
+                        }}
+                        placeholder={
+                          settings.oauth_client_secret_configured
+                            ? '已配置密钥（留空保持不变，输入新值可轮换）'
+                            : '请输入客户端密钥（服务端加密存储，永不回显）'
+                        }
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                      {settings.oauth_client_secret_source === 'db' && !clearOauthSecret && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOauthClientSecretInput('');
+                            setClearOauthSecret(true);
+                          }}
+                          className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                        >
+                          清除已加密保存的密钥
+                        </button>
+                      )}
+                    </div>
+
+                    {/* 4. OAUTH_REDIRECT_URI */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="set-oauth-redirect-uri"
+                          className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          回调地址 (<code className="font-mono">OAUTH_REDIRECT_URI</code>)
+                        </label>
+                        <div className="flex items-center gap-2.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettings({ ...settings, oauth_redirect_uri: `${origin}/auth/callback` })
+                            }
+                            className="text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                          >
+                            填入当前站点回调
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyText(
+                                settings.oauth_redirect_uri || `${origin}/auth/callback`,
+                                'OAUTH_REDIRECT_URI',
+                              )
+                            }
+                            className="inline-flex items-center gap-0.5 text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
+                          >
+                            <Copy className="w-3 h-3" />
+                            复制
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        id="set-oauth-redirect-uri"
+                        data-testid="admin-oauth-redirect-uri-input"
+                        type="url"
+                        value={settings.oauth_redirect_uri || ''}
+                        onChange={(e) => setSettings({ ...settings, oauth_redirect_uri: e.target.value })}
+                        placeholder={`${origin}/auth/callback`}
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {/* First-time OIDC user registration switch (Synchronized with Public Registration) */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 max-w-3xl space-y-2">
+                    <label
+                      className={`inline-flex items-center gap-2 text-xs font-medium select-none ${
+                        settings.registration_enabled
+                          ? 'text-slate-800 dark:text-slate-200 cursor-pointer'
+                          : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid="admin-oauth-allow-reg-checkbox"
+                        disabled={!settings.registration_enabled}
+                        checked={Boolean(settings.registration_enabled && settings.oauth_allow_registration !== false)}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            oauth_allow_registration: settings.registration_enabled ? e.target.checked : false,
+                          })
+                        }
+                        className="rounded border-slate-300 dark:border-slate-700 accent-blue-600 disabled:opacity-50"
+                      />
+                      允许首次 OIDC 登录用户注册新账号
+                    </label>
+                    {!settings.registration_enabled ? (
+                      <div
+                        data-testid="admin-oauth-reg-sync-warning"
+                        className="ml-5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+                      >
+                        <span>
+                          「允许公开用户注册」当前已关闭，OIDC 新账号注册已同步强制关闭（仅允许绑定已有本地账号）。
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSettingsSubTab('basic')}
+                          className="font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                        >
+                          前往基础与注册 →
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pl-5">
+                        开启时，首次通过 wimotek/OAuth 登录的用户可选择「绑定已有本地账号」或「注册新标准账号」；关闭时，仅允许绑定已有本地账号，后端注册接口将严格返回 403 拒绝创建新账号。
+                      </p>
                     )}
                   </div>
 
-                  {/* 4. OAUTH_REDIRECT_URI */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="set-oauth-redirect-uri"
-                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                      >
-                        回调地址 (<code className="font-mono">OAUTH_REDIRECT_URI</code>)
-                      </label>
-                      <div className="flex items-center gap-2.5 text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSettings({ ...settings, oauth_redirect_uri: `${origin}/auth/callback` })
-                          }
-                          className="text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
-                        >
-                          填入当前站点回调
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            copyText(
-                              settings.oauth_redirect_uri || `${origin}/auth/callback`,
-                              'OAUTH_REDIRECT_URI',
-                            )
-                          }
-                          className="inline-flex items-center gap-0.5 text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
-                        >
-                          <Copy className="w-3 h-3" />
-                          复制
-                        </button>
+                  {/* Live Validation & Link / Unlink Action Bar */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 max-w-3xl space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {settings.oauth_linked
+                            ? '当前状态：已 Link 连接并对外启用'
+                            : '当前状态：未 Link（登录页隐藏 wimotek/OAuth 入口）'}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          点击 Link 时系统将实时校验 Issuer、Client ID、Client Secret、回调地址及 OIDC Discovery / JWKS 端点，全部通过后才会启用。
+                        </p>
                       </div>
-                    </div>
-                    <input
-                      id="set-oauth-redirect-uri"
-                      data-testid="admin-oauth-redirect-uri-input"
-                      type="url"
-                      value={settings.oauth_redirect_uri || ''}
-                      onChange={(e) => setSettings({ ...settings, oauth_redirect_uri: e.target.value })}
-                      placeholder={`${origin}/auth/callback`}
-                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                </div>
-
-                {/* First-time OIDC user registration switch (Default ON) */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 max-w-3xl space-y-1.5">
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      data-testid="admin-oauth-allow-reg-checkbox"
-                      checked={settings.oauth_allow_registration !== false}
-                      onChange={(e) =>
-                        setSettings({ ...settings, oauth_allow_registration: e.target.checked })
-                      }
-                      className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
-                    />
-                    允许首次 OIDC 登录用户注册新账号（默认开启）
-                  </label>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pl-5">
-                    开启时，首次通过 wimotek/OAuth 登录的用户可选择「绑定已有本地账号」或「注册新标准账号」；关闭时，仅允许绑定已有本地账号，后端注册接口将严格返回 403 拒绝创建新账号。
-                  </p>
-                </div>
-
-                {/* Live Validation & Link / Unlink Action Bar */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 max-w-3xl space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                        {settings.oauth_linked
-                          ? '当前状态：已 Link 连接并对外启用'
-                          : '当前状态：未 Link（登录页隐藏 wimotek/OAuth 入口）'}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        点击 Link 时系统将实时校验 Issuer、Client ID、Client Secret、回调地址及 OIDC Discovery / JWKS 端点，全部通过后才会启用。
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {settings.oauth_linked ? (
-                        <>
+                      <div className="flex items-center gap-2">
+                        {settings.oauth_linked ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleLinkOAuth()}
+                              disabled={oauthLinkBusy}
+                              data-testid="admin-oauth-reverify-btn"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${oauthLinkBusy ? 'animate-spin' : ''}`} />
+                              重新校验
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleUnlinkOAuth()}
+                              disabled={oauthLinkBusy}
+                              data-testid="admin-oauth-unlink-btn"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                            >
+                              <Unlink className="w-3.5 h-3.5" />
+                              断开 Link 停用
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
                             onClick={() => void handleLinkOAuth()}
                             disabled={oauthLinkBusy}
-                            data-testid="admin-oauth-reverify-btn"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                            data-testid="admin-oauth-link-btn"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
                           >
-                            <RefreshCw className={`w-3.5 h-3.5 ${oauthLinkBusy ? 'animate-spin' : ''}`} />
-                            重新校验
+                            <Link2 className="w-3.5 h-3.5" />
+                            {oauthLinkBusy ? '正在校验 OIDC 配置…' : '校验配置并 Link 启用'}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleUnlinkOAuth()}
-                            disabled={oauthLinkBusy}
-                            data-testid="admin-oauth-unlink-btn"
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
-                          >
-                            <Unlink className="w-3.5 h-3.5" />
-                            断开 Link 停用
-                          </button>
-                        </>
-                      ) : (
+                        )}
+                      </div>
+                    </div>
+
+                    {oauthCheckError && (
+                      <div
+                        role="alert"
+                        data-testid="admin-oauth-check-error"
+                        className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+                      >
+                        {oauthCheckError}
+                      </div>
+                    )}
+
+                    {oauthChecks && oauthChecks.length > 0 && (
+                      <div
+                        data-testid="admin-oauth-checks"
+                        className="divide-y divide-slate-200/80 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3"
+                      >
+                        {oauthChecks.map((item) => (
+                          <div key={item.id} className="py-2 flex items-start justify-between gap-3 text-xs">
+                            <div className="min-w-0">
+                              <div className="font-medium text-slate-800 dark:text-slate-200">{item.label}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all mt-0.5">
+                                {item.detail}
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 font-mono text-[11px] font-semibold ${
+                                item.ok
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {item.ok ? 'PASS' : 'FAIL'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 3: SMTP Mail Service & Registration Verification */}
+              {settingsSubTab === 'smtp' && (
+                <div data-testid="settings-panel-smtp" className="space-y-5 max-w-3xl">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        SMTP 邮件服务与注册邮箱认证
+                      </h2>
+                    </div>
+                    <span
+                      data-testid="admin-smtp-ready-status"
+                      className={`text-xs font-medium ${
+                        settings.smtp_ready
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {settings.smtp_ready ? '已启用并就绪' : '未启用或缺少必要参数'}
+                    </span>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-2.5">
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        data-testid="admin-smtp-enabled-checkbox"
+                        checked={Boolean(settings.smtp_enabled)}
+                        onChange={(e) => setSettings({ ...settings, smtp_enabled: e.target.checked })}
+                        className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                      />
+                      启用 SMTP 邮件发送服务
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(settings.email_verification_required)}
+                        onChange={(e) =>
+                          setSettings({ ...settings, email_verification_required: e.target.checked })
+                        }
+                        className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                      />
+                      新用户公开注册必须验证邮箱（需先配置下方 SMTP 参数）
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-smtp-host" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        SMTP 服务器地址 (<code className="font-mono">SMTP_HOST</code>)
+                      </label>
+                      <input
+                        id="set-smtp-host"
+                        data-testid="admin-smtp-host-input"
+                        type="text"
+                        value={settings.smtp_host || ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_host: e.target.value })}
+                        placeholder="smtp.example.com / smtp.qq.com"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="set-smtp-port" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          端口 (<code className="font-mono">SMTP_PORT</code>)
+                        </label>
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          {[
+                            { port: 465, secure: 'tls' as const, label: '465 TLS' },
+                            { port: 587, secure: 'starttls' as const, label: '587 STARTTLS' },
+                            { port: 25, secure: 'none' as const, label: '25' },
+                          ].map((p) => (
+                            <button
+                              key={p.port}
+                              type="button"
+                              onClick={() =>
+                                setSettings({ ...settings, smtp_port: p.port, smtp_secure: p.secure })
+                              }
+                              className="text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              {p.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <input
+                        id="set-smtp-port"
+                        data-testid="admin-smtp-port-input"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={settings.smtp_port || 465}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            smtp_port: Math.max(1, Math.min(65535, Number(e.target.value) || 465)),
+                          })
+                        }
+                        className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-smtp-secure" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        加密传输协议 (<code className="font-mono">SMTP_SECURE</code>)
+                      </label>
+                      <select
+                        id="set-smtp-secure"
+                        data-testid="admin-smtp-secure-select"
+                        value={settings.smtp_secure || 'tls'}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            smtp_secure: e.target.value as 'tls' | 'starttls' | 'none',
+                          })
+                        }
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="tls">SSL / TLS 直连（推荐，端口 465）</option>
+                        <option value="starttls">STARTTLS 升级加密（端口 587）</option>
+                        <option value="none">无加密（仅限受信内网中继，端口 25）</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-smtp-user" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        SMTP 登录账号 (<code className="font-mono">SMTP_USER</code>)
+                      </label>
+                      <input
+                        id="set-smtp-user"
+                        data-testid="admin-smtp-user-input"
+                        type="text"
+                        value={settings.smtp_user || ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_user: e.target.value })}
+                        placeholder="noreply@example.com"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="set-smtp-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          SMTP 密码 / 授权码 (<code className="font-mono">SMTP_PASS</code>)
+                        </label>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            settings.smtp_pass_configured && !clearSmtpPass
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {clearSmtpPass
+                            ? '保存后清除密码'
+                            : settings.smtp_pass_configured
+                              ? settings.smtp_pass_source === 'db'
+                                ? '已加密保存（仅写入）'
+                                : '已通过环境变量配置'
+                              : '未配置'}
+                        </span>
+                      </div>
+                      <input
+                        id="set-smtp-pass"
+                        data-testid="admin-smtp-pass-input"
+                        type="password"
+                        autoComplete="new-password"
+                        value={smtpPassInput}
+                        onChange={(e) => {
+                          setSmtpPassInput(e.target.value);
+                          if (clearSmtpPass) setClearSmtpPass(false);
+                        }}
+                        placeholder={
+                          settings.smtp_pass_configured
+                            ? '已配置密码（留空保持不变，输入新值可更新）'
+                            : '请输入 SMTP 密码或邮箱授权码（永不回显）'
+                        }
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                      {settings.smtp_pass_source === 'db' && !clearSmtpPass && (
                         <button
                           type="button"
-                          onClick={() => void handleLinkOAuth()}
-                          disabled={oauthLinkBusy}
-                          data-testid="admin-oauth-link-btn"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                          onClick={() => {
+                            setSmtpPassInput('');
+                            setClearSmtpPass(true);
+                          }}
+                          className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
                         >
-                          <Link2 className="w-3.5 h-3.5" />
-                          {oauthLinkBusy ? '正在校验 OIDC 配置…' : '校验配置并 Link 启用'}
+                          清除已加密保存的 SMTP 密码
                         </button>
                       )}
                     </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-smtp-from-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        发件人邮箱 (<code className="font-mono">SMTP_FROM_EMAIL</code>)
+                      </label>
+                      <input
+                        id="set-smtp-from-email"
+                        data-testid="admin-smtp-from-email-input"
+                        type="email"
+                        value={settings.smtp_from_email || ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_from_email: e.target.value })}
+                        placeholder="noreply@example.com（留空默认同 SMTP 账号）"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5 md:col-span-2">
+                      <label htmlFor="set-smtp-from-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        发件人显示名称 (<code className="font-mono">SMTP_FROM_NAME</code>)
+                      </label>
+                      <input
+                        id="set-smtp-from-name"
+                        data-testid="admin-smtp-from-name-input"
+                        type="text"
+                        value={settings.smtp_from_name || ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_from_name: e.target.value })}
+                        placeholder={settings.site_name || 'nav'}
+                        className="w-full md:w-80 px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
                   </div>
 
-                  {oauthCheckError && (
-                    <div
-                      role="alert"
-                      data-testid="admin-oauth-check-error"
-                      className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300"
-                    >
-                      {oauthCheckError}
+                  {/* Live Test Email Box */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3">
+                    <div>
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        发信连通性测试
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        直接使用当前表单参数连接 SMTP 服务器并发送一封测试邮件，无需先保存即可验证。
+                      </p>
                     </div>
-                  )}
-
-                  {oauthChecks && oauthChecks.length > 0 && (
-                    <div
-                      data-testid="admin-oauth-checks"
-                      className="divide-y divide-slate-200/80 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3"
-                    >
-                      {oauthChecks.map((item) => (
-                        <div key={item.id} className="py-2 flex items-start justify-between gap-3 text-xs">
-                          <div className="min-w-0">
-                            <div className="font-medium text-slate-800 dark:text-slate-200">{item.label}</div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all mt-0.5">
-                              {item.detail}
-                            </div>
-                          </div>
-                          <span
-                            className={`shrink-0 font-mono text-[11px] font-semibold ${
-                              item.ok
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-red-600 dark:text-red-400'
-                            }`}
-                          >
-                            {item.ok ? 'PASS' : 'FAIL'}
-                          </span>
-                        </div>
-                      ))}
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                      <input
+                        type="email"
+                        data-testid="admin-smtp-test-email-input"
+                        value={testSmtpEmail}
+                        onChange={(e) => setTestSmtpEmail(e.target.value)}
+                        placeholder="输入测试收件邮箱，例如 you@example.com"
+                        className="flex-1 px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={testingSmtp}
+                        data-testid="admin-smtp-test-btn"
+                        onClick={() => void handleTestSmtp()}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap disabled:opacity-60"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        {testingSmtp ? '正在测试发送…' : '发送测试邮件'}
+                      </button>
                     </div>
-                  )}
+                    {smtpTestResult && (
+                      <div
+                        role="status"
+                        data-testid="admin-smtp-test-result"
+                        className={`rounded-lg px-3 py-2 text-xs border ${
+                          smtpTestResult.ok
+                            ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                            : 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                        }`}
+                      >
+                        {smtpTestResult.message}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              {/* Three-tier Plan Quota Matrix */}
-              <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  套餐配额设置（0 = 不限；owner/admin 不受个人配额限制）
-                </h2>
-                <div className="overflow-x-auto">
-                  <table className="w-full max-w-2xl text-left border-collapse text-sm">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                        <th className="py-2 pr-4">等级</th>
-                        <th className="py-2 pr-4">收藏上限</th>
-                        <th className="py-2 pr-4">分组上限</th>
-                        <th className="py-2">API 令牌上限</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {(['free', 'pro', 'enterprise'] as const).map((tierKey) => (
-                        <tr key={tierKey}>
-                          <td className="py-2.5 pr-4 font-mono font-semibold text-xs uppercase text-slate-700 dark:text-slate-200">
-                            {tierKey}
-                          </td>
-                          {(['bookmarks', 'groups', 'api_tokens'] as const).map((field) => (
-                            <td key={field} className="py-2 pr-3">
-                              <input
-                                type="number"
-                                min={0}
-                                aria-label={`${tierKey} ${field} quota`}
-                                value={settings.quotas[tierKey][field]}
-                                onChange={(e) =>
-                                  setSettings({
-                                    ...settings,
-                                    quotas: {
-                                      ...settings.quotas,
-                                      [tierKey]: {
-                                        ...settings.quotas[tierKey],
-                                        [field]: Math.max(0, Number(e.target.value)),
-                                      },
-                                    },
-                                  })
-                                }
-                                className="w-28 px-2.5 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                              />
-                            </td>
+              {/* SUB-TAB 4: Cache & Redis Settings */}
+              {settingsSubTab === 'redis' && (
+                <div data-testid="settings-panel-redis" className="space-y-5 max-w-3xl">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Database className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        缓存驱动与 Redis 连接配置
+                      </h2>
+                    </div>
+                    <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                      本地 SQL Cache 条目：{settings.sql_cache_entries ?? 0}
+                    </span>
+                  </div>
+
+                  {/* Driver Mode Selector */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label
+                      className={`rounded-xl border p-3.5 cursor-pointer transition-colors space-y-1 ${
+                        settings.cache_driver === 'sql'
+                          ? 'border-blue-500 bg-blue-50/60 dark:bg-blue-950/30'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        <input
+                          type="radio"
+                          name="cache_driver"
+                          data-testid="admin-cache-driver-sql"
+                          checked={settings.cache_driver === 'sql'}
+                          onChange={() => setSettings({ ...settings, cache_driver: 'sql' })}
+                          className="accent-blue-600"
+                        />
+                        SQL Cache（默认本地零依赖）
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-5">
+                        内置数据库缓存表，单机部署开箱即用，无需额外维护 Redis 服务。
+                      </p>
+                    </label>
+
+                    <label
+                      className={`rounded-xl border p-3.5 cursor-pointer transition-colors space-y-1 ${
+                        settings.cache_driver === 'redis'
+                          ? 'border-blue-500 bg-blue-50/60 dark:bg-blue-950/30'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        <input
+                          type="radio"
+                          name="cache_driver"
+                          data-testid="admin-cache-driver-redis"
+                          checked={settings.cache_driver === 'redis'}
+                          onChange={() => setSettings({ ...settings, cache_driver: 'redis' })}
+                          className="accent-blue-600"
+                        />
+                        Redis 外部缓存（带 SQL Cache 自动回退）
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-5">
+                        高并发或多实例共享缓存；Redis 不可达时自动降级回退至本地 SQL Cache。
+                      </p>
+                    </label>
+                  </div>
+
+                  {/* Quick Parse URI helper */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-2">
+                    <label htmlFor="set-redis-quick-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      快速粘贴连接串解析（可选，自动拆分主机、端口、DB 与密码）
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        id="set-redis-quick-url"
+                        type="text"
+                        value={redisQuickUrl}
+                        onChange={(e) => setRedisQuickUrl(e.target.value)}
+                        placeholder="redis://:yourpassword@127.0.0.1:6379/0 或 rediss://..."
+                        className="flex-1 px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleParseRedisQuickUrl}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                      >
+                        解析填入表单
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Structured Redis Parameters */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-redis-host" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Redis 主机地址
+                      </label>
+                      <input
+                        id="set-redis-host"
+                        data-testid="admin-redis-host-input"
+                        type="text"
+                        value={settings.redis_host || ''}
+                        onChange={(e) => setSettings({ ...settings, redis_host: e.target.value })}
+                        placeholder="127.0.0.1 或 redis.internal"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label htmlFor="set-redis-port" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          端口
+                        </label>
+                        <input
+                          id="set-redis-port"
+                          data-testid="admin-redis-port-input"
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={settings.redis_port || 6379}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              redis_port: Math.max(1, Math.min(65535, Number(e.target.value) || 6379)),
+                            })
+                          }
+                          className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label htmlFor="set-redis-db" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          DB 编号 (0-15)
+                        </label>
+                        <input
+                          id="set-redis-db"
+                          data-testid="admin-redis-db-input"
+                          type="number"
+                          min={0}
+                          max={15}
+                          value={settings.redis_db ?? 0}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              redis_db: Math.max(0, Math.min(15, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-redis-user" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        ACL 用户名（Redis 6+ 可选，留空为默认用户）
+                      </label>
+                      <input
+                        id="set-redis-user"
+                        type="text"
+                        value={settings.redis_username || ''}
+                        onChange={(e) => setSettings({ ...settings, redis_username: e.target.value })}
+                        placeholder="default（留空跳过用户名）"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="set-redis-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Redis 访问密码
+                        </label>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            settings.redis_password_configured && !clearRedisPass
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {clearRedisPass
+                            ? '保存后清除密码'
+                            : settings.redis_password_configured
+                              ? settings.redis_password_source === 'db'
+                                ? '已加密保存（仅写入）'
+                                : '已通过环境变量配置'
+                              : '无密码'}
+                        </span>
+                      </div>
+                      <input
+                        id="set-redis-pass"
+                        data-testid="admin-redis-pass-input"
+                        type="password"
+                        autoComplete="new-password"
+                        value={redisPassInput}
+                        onChange={(e) => {
+                          setRedisPassInput(e.target.value);
+                          if (clearRedisPass) setClearRedisPass(false);
+                        }}
+                        placeholder={
+                          settings.redis_password_configured
+                            ? '已配置密码（留空保持不变，输入新值可更新）'
+                            : '留空表示无密码认证（加密存储，永不回显）'
+                        }
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                      {settings.redis_password_source === 'db' && !clearRedisPass && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRedisPassInput('');
+                            setClearRedisPass(true);
+                          }}
+                          className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                        >
+                          清除已保存的 Redis 密码
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-redis-prefix" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        缓存键名前缀 (<code className="font-mono">Key Prefix</code>)
+                      </label>
+                      <input
+                        id="set-redis-prefix"
+                        type="text"
+                        value={settings.redis_key_prefix || 'nav:'}
+                        onChange={(e) => setSettings({ ...settings, redis_key_prefix: e.target.value })}
+                        placeholder="nav:"
+                        className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="set-redis-ttl" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        默认缓存 TTL（秒，30 ~ 86400）
+                      </label>
+                      <input
+                        id="set-redis-ttl"
+                        type="number"
+                        min={30}
+                        max={86400}
+                        value={settings.redis_default_ttl ?? 300}
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            redis_default_ttl: Math.max(30, Math.min(86400, Number(e.target.value) || 300)),
+                          })
+                        }
+                        className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.redis_tls)}
+                      onChange={(e) => setSettings({ ...settings, redis_tls: e.target.checked })}
+                      className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                    />
+                    启用 TLS 加密连接 (<code className="font-mono">rediss://</code>，云托管 Redis 建议开启)
+                  </label>
+
+                  {/* Live Connectivity Check & Local Cache Flush */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          连接诊断与缓存运维
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono break-all">
+                          {settings.redis_url || '未配置 Redis 主机（当前仅使用本地 SQL Cache）'}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={testingRedis}
+                          data-testid="admin-redis-test-btn"
+                          onClick={() => void handleTestRedis()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${testingRedis ? 'animate-spin' : ''}`} />
+                          {testingRedis ? '检测中…' : '测试 Redis 连通性'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={flushingCache}
+                          data-testid="admin-cache-flush-btn"
+                          onClick={() => void handleFlushCache()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-60"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {flushingCache ? '清空中…' : '清空本地缓存'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {redisTestResult && (
+                      <div
+                        role="status"
+                        data-testid="admin-redis-test-result"
+                        className={`rounded-lg px-3 py-2 text-xs border space-y-0.5 ${
+                          redisTestResult.ok
+                            ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                            : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                        }`}
+                      >
+                        <p className="font-medium">
+                          {redisTestResult.message}
+                          {redisTestResult.latencyMs > 0 ? `（耗时 ${redisTestResult.latencyMs}ms）` : ''}
+                        </p>
+                        <p className="text-[11px] opacity-90">{redisTestResult.fallback}</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 5: Plan Quotas & Data Retention */}
+              {settingsSubTab === 'quotas' && (
+                <div data-testid="settings-panel-quotas" className="space-y-6 max-w-3xl">
+                  <div className="space-y-3">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        三档等级配额设置（0 = 不限；owner/admin 不受个人配额限制）
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        修改后即时生效；降级仅拦截新增操作，绝不删除用户已有数据。
+                      </p>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full max-w-2xl text-left border-collapse text-sm">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                            <th className="py-2 pr-4">等级</th>
+                            <th className="py-2 pr-4">收藏上限</th>
+                            <th className="py-2 pr-4">分组上限</th>
+                            <th className="py-2">API 令牌上限</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {(['free', 'pro', 'enterprise'] as const).map((tierKey) => (
+                            <tr key={tierKey}>
+                              <td className="py-2.5 pr-4 font-semibold text-xs text-slate-700 dark:text-slate-200">
+                                {formatTierLabel(tierKey)}
+                              </td>
+                              {(['bookmarks', 'groups', 'api_tokens'] as const).map((field) => (
+                                <td key={field} className="py-2 pr-3">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    aria-label={`${formatTierLabel(tierKey)} ${field} quota`}
+                                    value={settings.quotas[tierKey][field]}
+                                    onChange={(e) =>
+                                      setSettings({
+                                        ...settings,
+                                        quotas: {
+                                          ...settings.quotas,
+                                          [tierKey]: {
+                                            ...settings.quotas[tierKey],
+                                            [field]: Math.max(0, Number(e.target.value)),
+                                          },
+                                        },
+                                      })
+                                    }
+                                    className="w-28 px-2.5 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                                  />
+                                </td>
+                              ))}
+                            </tr>
                           ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
 
-              <div>
+                  {/* Audit & Backup Retention */}
+                  <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      审计日志与数据库滚动备份保留策略
+                    </h2>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div className="space-y-1.5">
+                        <label htmlFor="set-audit-days" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          审计日志保留天数
+                        </label>
+                        <input
+                          id="set-audit-days"
+                          type="number"
+                          min={7}
+                          max={3650}
+                          value={settings.audit_retention_days}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              audit_retention_days: Math.max(7, Number(e.target.value) || 90),
+                            })
+                          }
+                          className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label htmlFor="set-audit-rows" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          审计日志最大条数
+                        </label>
+                        <input
+                          id="set-audit-rows"
+                          type="number"
+                          min={500}
+                          max={500000}
+                          value={settings.audit_max_rows}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              audit_max_rows: Math.max(500, Number(e.target.value) || 20000),
+                            })
+                          }
+                          className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label htmlFor="set-backup-count" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          数据库备份保留份数
+                        </label>
+                        <input
+                          id="set-backup-count"
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={settings.backup_retention_count}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              backup_retention_count: Math.max(1, Number(e.target.value) || 14),
+                            })
+                          }
+                          className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  所有子卡中的修改将在点击保存后统一提交生效。
+                </span>
                 <button
                   type="submit"
                   disabled={savingSettings}
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                  data-testid="admin-save-settings-btn"
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
                 >
-                  {savingSettings ? '保存中…' : '保存站点设置与配额'}
+                  {savingSettings ? '保存中…' : '保存全部配置'}
                 </button>
               </div>
             </form>
@@ -2927,9 +3995,9 @@ export function AdminConsoleView({
                     onChange={(e) => setUTier(e.target.value as UserTier)}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                   >
-                    <option value="free">free</option>
-                    <option value="pro">pro</option>
-                    <option value="enterprise">enterprise</option>
+                    <option value="free">免费版 (free)</option>
+                    <option value="pro">专业版 (pro)</option>
+                    <option value="enterprise">旗舰版 (无限配额)</option>
                   </select>
                 </div>
               </div>

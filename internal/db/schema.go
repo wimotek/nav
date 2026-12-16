@@ -33,6 +33,8 @@ func (s *Store) ensureSQLiteSchema() error {
 			role TEXT NOT NULL DEFAULT 'user',
 			tier TEXT NOT NULL DEFAULT 'free',
 			is_active INTEGER NOT NULL DEFAULT 1,
+			email_verified INTEGER NOT NULL DEFAULT 1,
+			email_verified_at TEXT,
 			default_scope TEXT NOT NULL DEFAULT 'mine',
 			search_include_site INTEGER NOT NULL DEFAULT 1,
 			homepage_template TEXT NOT NULL DEFAULT 'desktop',
@@ -44,6 +46,18 @@ func (s *Store) ensureSQLiteSchema() error {
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE TABLE IF NOT EXISTS email_verification_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			email TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			code_hash TEXT NOT NULL,
+			expires_at INTEGER NOT NULL,
+			consumed_at TEXT,
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_email_verify_user ON email_verification_tokens(user_id, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_email_verify_email ON email_verification_tokens(email, expires_at)`,
 		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -296,6 +310,8 @@ func (s *Store) ensureSQLiteSchema() error {
 	}{
 		{"users", "has_local_password", "INTEGER NOT NULL DEFAULT 1"},
 		{"users", "is_active", "INTEGER NOT NULL DEFAULT 1"},
+		{"users", "email_verified", "INTEGER NOT NULL DEFAULT 1"},
+		{"users", "email_verified_at", "TEXT"},
 		{"users", "default_focus_mode", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "theme", "TEXT NOT NULL DEFAULT 'system'"},
 		{"users", "locale", "TEXT NOT NULL DEFAULT 'zh-CN'"},
@@ -506,6 +522,8 @@ func (s *Store) ensureMySQLSchema() error {
 			role VARCHAR(24) NOT NULL DEFAULT 'user',
 			tier VARCHAR(24) NOT NULL DEFAULT 'free',
 			is_active TINYINT(1) NOT NULL DEFAULT 1,
+			email_verified TINYINT(1) NOT NULL DEFAULT 1,
+			email_verified_at VARCHAR(64) NULL,
 			default_scope VARCHAR(16) NOT NULL DEFAULT 'mine',
 			search_include_site TINYINT(1) NOT NULL DEFAULT 1,
 			homepage_template VARCHAR(32) NOT NULL DEFAULT 'desktop',
@@ -516,6 +534,18 @@ func (s *Store) ensureMySQLSchema() error {
 			oauth_sub VARCHAR(255) NULL,
 			created_at VARCHAR(64) NOT NULL,
 			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS email_verification_tokens (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			email VARCHAR(255) NOT NULL,
+			token_hash VARCHAR(128) NOT NULL UNIQUE,
+			code_hash VARCHAR(128) NOT NULL,
+			expires_at BIGINT NOT NULL,
+			consumed_at VARCHAR(64) NULL,
+			created_at VARCHAR(64) NOT NULL,
+			INDEX idx_email_verify_user (user_id, expires_at),
+			INDEX idx_email_verify_email (email, expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
 			id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -754,6 +784,8 @@ func (s *Store) ensureMySQLSchema() error {
 		def   string
 	}{
 		{"users", "has_local_password", "TINYINT(1) NOT NULL DEFAULT 1"},
+		{"users", "email_verified", "TINYINT(1) NOT NULL DEFAULT 1"},
+		{"users", "email_verified_at", "VARCHAR(64) NULL"},
 		{"users", "default_focus_mode", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"sessions", "device_note", "VARCHAR(128) NOT NULL DEFAULT ''"},
 		{"sessions", "oidc_id_token", "TEXT NULL"},
@@ -803,6 +835,19 @@ func (s *Store) migrateThemeAndOAuthIdentities() error {
 			_, _ = s.SQL.Exec("INSERT INTO site_settings (`key`, value) VALUES ('migrated_default_theme_system', 'true') ON DUPLICATE KEY UPDATE value = 'true'")
 		} else {
 			_, _ = s.SQL.Exec(`INSERT INTO site_settings (key, value) VALUES ('migrated_default_theme_system', 'true') ON CONFLICT(key) DO UPDATE SET value = 'true'`)
+		}
+	}
+	// One-time migration: clean legacy default site_tagline copy
+	var copyMigrated string
+	errCopy := s.SQL.QueryRow("SELECT value FROM site_settings WHERE `key` = 'migrated_neutral_tagline_v1'").Scan(&copyMigrated)
+	if errCopy != nil || copyMigrated != "true" {
+		_, _ = s.SQL.Exec(
+			"UPDATE site_settings SET value = '智能多用户导航入口平台' WHERE `key` = 'site_tagline' AND (value = 'Enterprise Navigation Portal' OR value LIKE '%企业%')",
+		)
+		if s.Driver == "mysql" {
+			_, _ = s.SQL.Exec("INSERT INTO site_settings (`key`, value) VALUES ('migrated_neutral_tagline_v1', 'true') ON DUPLICATE KEY UPDATE value = 'true'")
+		} else {
+			_, _ = s.SQL.Exec(`INSERT INTO site_settings (key, value) VALUES ('migrated_neutral_tagline_v1', 'true') ON CONFLICT(key) DO UPDATE SET value = 'true'`)
 		}
 	}
 	return nil

@@ -714,7 +714,7 @@ func (s *Server) getEffectiveOAuthConfig(r *http.Request) effectiveOAuthConfig {
 		CredentialsReady:         credsReady,
 		Linked:                   linked,
 		Configured:               linked && credsReady,
-		AllowNewUserRegistration: st.OAuthAllowRegistration,
+		AllowNewUserRegistration: st.RegistrationEnabled && st.OAuthAllowRegistration,
 	}
 }
 

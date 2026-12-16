@@ -2497,7 +2497,7 @@ export function DesktopDashboard({
                     type="search"
                     value={importSearch}
                     onChange={(e) => setImportSearch(e.target.value)}
-                    placeholder="搜索个人书签或企业公共导航…"
+                    placeholder="搜索个人书签或公共导航…"
                     className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
                   />
                 </div>

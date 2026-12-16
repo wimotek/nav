@@ -71,7 +71,7 @@ func mcpLinksPropertySchema() map[string]any {
 func allMCPTools() []mcpToolDef {
 	linksSchema := mcpLinksPropertySchema()
 	return []mcpToolDef{
-		// ---- Public Enterprise Navigation Tools (user_id = 0) ----
+		// ---- Public Site Navigation Tools (user_id = 0) ----
 		{
 			Name:          "list_site_groups",
 			Description:   "列出全站公共收藏夹的所有分组（含层级结构与排序），用于整理公共导航分类。",
@@ -568,7 +568,7 @@ func allMCPTools() []mcpToolDef {
 		},
 		{
 			Name:          "search_bookmarks",
-			Description:   "同时检索当前用户的个人收藏夹与企业公共导航中的匹配书签（含多线路名称、备注与 URL）。",
+			Description:   "同时检索当前用户的个人收藏夹与全站公共导航中的匹配书签（含多线路名称、备注与 URL）。",
 			ScopeGroup:    "personal",
 			RequiredScope: "personal:read",
 			InputSchema: map[string]any{
@@ -616,7 +616,7 @@ func mcpPromptsList() []mcpPromptDef {
 	return []mcpPromptDef{
 		{
 			Name:        "manage_public_navigation",
-			Description: "企业公共收藏夹 Agent 运营标准提示词（含分组规范、去重、健康探活与人工评分锁定保护准则）",
+			Description: "全站公共收藏夹 Agent 运营标准提示词（含分组规范、去重、健康探活与人工评分锁定保护准则）",
 			Arguments: []mcpPromptArg{
 				{Name: "task", Description: "本次希望 Agent 执行的公共导航管理目标", Required: false},
 			},
@@ -648,16 +648,16 @@ func buildMCPPromptMessages(name string, args map[string]any) map[string]any {
 	case "manage_public_navigation":
 		task := mcpStringArg(args, "task")
 		if task == "" {
-			task = "请协助整理并维护企业公共收藏夹"
+			task = "请协助整理并维护全站公共收藏夹"
 		}
 		return map[string]any{
-			"description": "企业公共收藏夹 AI Agent 运营规范",
+			"description": "全站公共收藏夹 AI Agent 运营规范",
 			"messages": []map[string]any{
 				{
 					"role": "user",
 					"content": map[string]any{
 						"type": "text",
-						"text": "你是企业导航平台的「公共收藏夹运营 Agent」。请严格遵循以下操作准则使用 MCP 工具：\n" +
+						"text": "你是导航平台的「公共收藏夹运营 Agent」。请严格遵循以下操作准则使用 MCP 工具：\n" +
 							"1. 先读后写：执行任何新增或调整前，先调用 list_site_groups 和 list_site_bookmarks 了解现有分类和链接，避免重复录入相同 URL。\n" +
 							"2. 先探活再上架：新增公共链接前，调用 probe_link_health 确认目标 URL 可达且返回正常状态码；对不可达条目在描述中标注或提醒管理员确认。\n" +
 							"3. 尊重人工精修保护：调用 rate_site_bookmark / batch_rate_site_bookmarks / pin_site_bookmark 时，系统会自动跳过 rating_source=\"manual\" 或 pin_source=\"manual\" 的条目，切勿尝试覆盖人工决策。\n" +
@@ -680,7 +680,7 @@ func buildMCPPromptMessages(name string, args map[string]any) map[string]any {
 					"role": "user",
 					"content": map[string]any{
 						"type": "text",
-						"text": "你是用户的「个人书签与桌面整理助手」，当前使用用户自有个人 Token 仅访问本人数据（无法修改企业公共导航）。请遵守：\n" +
+						"text": "你是用户的「个人书签与桌面整理助手」，当前使用用户自有个人 Token 仅访问本人数据（无法修改全站公共导航）。请遵守：\n" +
 							"1. 盘点现状：先调用 list_my_groups、list_my_bookmarks 和 list_my_desktops 了解当前分组、书签和多桌面布局。\n" +
 							"2. 严守隐私边界：涉及财务、内部凭据、私人笔记或未明确可公开的链接，调用 create_my_bookmark / update_my_bookmark 时务必设置 is_public: false，防止暴露在个人公开页或自定义域名访客视图中。\n" +
 							"3. 多桌面协同：将高频工具按场景归类到不同命名桌面（可调用 create_my_desktop 创建新桌面，再用 add_desktop_card 添加卡片）。\n" +
@@ -699,7 +699,7 @@ func buildMCPPromptMessages(name string, args map[string]any) map[string]any {
 					"role": "user",
 					"content": map[string]any{
 						"type": "text",
-						"text": "请执行一次完整的企业公共导航内容质量巡检：\n" +
+						"text": "请执行一次完整的全站公共导航内容质量巡检：\n" +
 							"Step 1: 调用 get_quality_summary 获取未评分条目 (unrated) 与低分/不可达条目 (low_quality)。\n" +
 							"Step 2: 对疑似异常或待评估链接调用 probe_link_health 验证实际可达性。\n" +
 							"Step 3: 按 1-5 星标准（5★ 核心高频且高可用；4★ 重要团队工具；3★ 常规可用资源；2★ 边缘/描述缺失；1★ 不可达/待下线）调用 batch_rate_site_bookmarks 写入评分与简明中文理由。\n" +
@@ -861,7 +861,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				"name":    "nav-mcp-server",
 				"version": "2.0.0",
 			},
-			"instructions": "企业导航与个人收藏夹 MCP 服务。管理员 Token 可管理全站公共收藏夹 (*_site_*) 与内容质量评分；所有用户均可通过自有个人 Token 管理本人收藏夹分组、书签及多桌面 (*_my_* / add_desktop_card)。调用 prompts/list 可获取推荐 Agent 提示词。",
+			"instructions": "全站导航与个人收藏夹 MCP 服务。管理员 Token 可管理全站公共收藏夹 (*_site_*) 与内容质量评分；所有用户均可通过自有个人 Token 管理本人收藏夹分组、书签及多桌面 (*_my_* / add_desktop_card)。调用 prompts/list 可获取推荐 Agent 提示词。",
 		})
 	case "ping":
 		reply(map[string]any{})

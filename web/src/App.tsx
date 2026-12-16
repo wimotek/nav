@@ -72,30 +72,32 @@ function parseInitialRoute(): {
   openLogin: boolean;
   returnTo: string | null;
   oidcPendingToken: string | null;
+  verifyEmailToken: string | null;
 } {
   const params = new URLSearchParams(window.location.search);
   const queryDomain = params.get('domain')?.trim() || null;
   const openLogin = params.get('login') === '1';
   const returnTo = sanitizeClientReturnTo(params.get('returnTo'));
   const oidcPendingToken = params.get('oidc_pending')?.trim() || null;
+  const verifyEmailToken = params.get('verify_email')?.trim() || null;
   if (params.get('setup') === '1') {
-    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null };
+    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null };
   }
   if (queryDomain) {
-    return { page: 'profile', profileUser: '', queryDomain, openLogin, returnTo, oidcPendingToken };
+    return { page: 'profile', profileUser: '', queryDomain, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
   }
   const cleanPath = window.location.pathname.replace(/^\/+|\/+$/g, '');
   if (!cleanPath || cleanPath === 'index.html') {
-    return { page: 'portal', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken };
+    return { page: 'portal', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
   }
   if (cleanPath === 'admin') {
-    return { page: 'admin', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken };
+    return { page: 'admin', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
   }
   if (cleanPath === 'tools') {
-    return { page: 'tools', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken };
+    return { page: 'tools', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
   }
   if (cleanPath === 'setup') {
-    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null };
+    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null };
   }
   return {
     page: 'profile',
@@ -104,6 +106,7 @@ function parseInitialRoute(): {
     openLogin,
     returnTo,
     oidcPendingToken,
+    verifyEmailToken,
   };
 }
 
@@ -232,16 +235,17 @@ function NavAppShell() {
 
   // Clean one-shot auth handoff query params from the address bar after capturing them
   useEffect(() => {
-    if (!initialRoute.openLogin && !initialRoute.oidcPendingToken) return;
+    if (!initialRoute.openLogin && !initialRoute.oidcPendingToken && !initialRoute.verifyEmailToken) return;
     const url = new URL(window.location.href);
     url.searchParams.delete('login');
     url.searchParams.delete('oidc_pending');
+    url.searchParams.delete('verify_email');
     if (url.searchParams.has('returnTo')) {
       url.searchParams.delete('returnTo');
     }
     const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
     window.history.replaceState({}, '', cleanUrl || '/');
-  }, [initialRoute.openLogin, initialRoute.oidcPendingToken]);
+  }, [initialRoute.openLogin, initialRoute.oidcPendingToken, initialRoute.verifyEmailToken]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -478,6 +482,28 @@ function NavAppShell() {
       navigateTo('portal');
     }
   };
+
+  // Auto-verify email activation token when landing via /?verify_email=<token>
+  const verifyEmailHandledRef = useRef(false);
+  useEffect(() => {
+    const token = initialRoute.verifyEmailToken;
+    if (!token || verifyEmailHandledRef.current) return;
+    verifyEmailHandledRef.current = true;
+    void apiRequest<{ token: string; user: PublicUser }>('/api/auth/verify-email', {
+      method: 'POST',
+      body: { token, remember_device: true },
+    })
+      .then(async (res) => {
+        setAuthToken(res.token);
+        toast.success(`邮箱验证成功，已为您自动登录：${res.user.display_name}`);
+        await handleAuthenticated(res.user);
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : '邮箱验证链接无效或已过期');
+        setAuthModalOpen(true);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialRoute.verifyEmailToken]);
 
   const handleLogout = async () => {
     let sloUrl: string | null = null;
@@ -1082,6 +1108,8 @@ function NavAppShell() {
                   site_name: updated.site_name,
                   site_tagline: updated.site_tagline,
                   registration_enabled: updated.registration_enabled,
+                  email_verification_required: Boolean(updated.email_verification_required),
+                  smtp_configured: Boolean(updated.smtp_ready),
                   remember_login_days: updated.remember_login_days,
                   turnstile_enabled: updated.turnstile_enabled,
                   turnstile_site_key: updated.turnstile_site_key,
@@ -1089,7 +1117,9 @@ function NavAppShell() {
                   wimotek_oauth_enabled: configured,
                   wimotek_issuer: updated.oauth_issuer || updated.wimotek_issuer || prev.wimotek_issuer,
                   wimotek_redirect_uri: updated.oauth_redirect_uri || prev.wimotek_redirect_uri,
-                  oauth_allow_registration: updated.oauth_allow_registration !== false,
+                  oauth_allow_registration: Boolean(
+                    updated.registration_enabled && updated.oauth_allow_registration !== false,
+                  ),
                   wimotek_env_ready: configured,
                   wimotek_configured: configured,
                 };

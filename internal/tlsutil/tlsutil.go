@@ -420,7 +420,7 @@ func generateSelfSignedCert(certPath, keyPath, cn string) error {
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
 			CommonName:   cn,
-			Organization: []string{"nav Enterprise Portal"},
+			Organization: []string{"nav Portal"},
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(365 * 24 * time.Hour),

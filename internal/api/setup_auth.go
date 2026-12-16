@@ -87,21 +87,37 @@ func (s *Server) handleSetupTestRedis(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"mode":    "sql",
-			"message": "Redis skipped — automatic SQL Cache fallback active",
+			"message": "已跳过 Redis，系统将使用本地 SQL Cache 自动缓存",
 		})
 		return
 	}
-	if !strings.HasPrefix(u, "redis://") && !strings.HasPrefix(u, "rediss://") {
+	host, port, dbIdx, username, password, useTLS, ok := parseRedisURLParts(u)
+	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"ok":      false,
-			"message": "Redis URL must start with redis:// or rediss://",
+			"message": "Redis 连接串格式无效，必须以 redis:// 或 rediss:// 开头",
 		})
 		return
 	}
+	res := testRedisConnectivity(r.Context(), RedisConfig{
+		Driver:   "redis",
+		Host:     host,
+		Port:     port,
+		DB:       dbIdx,
+		Username: username,
+		Password: password,
+		TLS:      useTLS,
+	})
+	mode := "redis"
+	if !res.OK {
+		mode = "sql"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"mode":    "redis",
-		"message": "Redis endpoint format validated with automatic SQL Cache fallback",
+		"ok":        res.OK,
+		"mode":      mode,
+		"latencyMs": res.LatencyMs,
+		"message":   res.Message,
+		"fallback":  res.Fallback,
 	})
 }
 
@@ -267,6 +283,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "Account has been disabled by an administrator")
 		return
 	}
+	settings := s.getSiteSettings()
+	if settings.EmailVerificationRequired && !u.EmailVerified {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"code":  "email_not_verified",
+			"email": u.Email,
+			"error": "您的注册邮箱尚未验证，请查收验证邮件输入验证码或点击激活链接后登录",
+		})
+		return
+	}
 
 	remember := true
 	if req.RememberDevice != nil {
@@ -315,7 +340,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Username must be 3-24 lowercase letters, numbers, _ or -")
 		return
 	}
-	if !strings.Contains(cleanEmail, "@") || len(req.Password) < 6 {
+	if !isValidEmailAddress(cleanEmail) || len(req.Password) < 6 {
 		writeErr(w, http.StatusBadRequest, "Valid email and password (min 6 chars) are required")
 		return
 	}
@@ -326,6 +351,19 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"code":  "free_user_limit_reached",
 				"error": fmt.Sprintf("Free user registration cap (%d) reached", settings.FreeUserLimit),
+			})
+			return
+		}
+	}
+
+	var smtpCfg SMTPConfig
+	if settings.EmailVerificationRequired {
+		kv := s.loadSettingsKV()
+		smtpCfg = s.getEffectiveSMTPConfigFromKV(kv)
+		if !smtpCfg.Ready {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"code":  "smtp_not_configured",
+				"error": "管理员已开启注册邮箱验证，但尚未完成 SMTP 邮件服务配置，请联系站点管理员",
 			})
 			return
 		}
@@ -348,12 +386,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		displayName = cleanUser
 	}
 	now := nowISO()
+	emailVerifiedInt := 1
+	var emailVerifiedAt any = now
+	if settings.EmailVerificationRequired {
+		emailVerifiedInt = 0
+		emailVerifiedAt = nil
+	}
 	var newID int64
 	err = s.store.WithWriteLock(func() error {
 		res, e := s.store.SQL.Exec(
-			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, 1, 'user', 'free', 1, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?)`,
-			cleanUser, cleanEmail, displayName, passHash, now, now,
+			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, email_verified, email_verified_at, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 1, 'user', 'free', 1, ?, ?, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?)`,
+			cleanUser, cleanEmail, displayName, passHash, emailVerifiedInt, emailVerifiedAt, now, now,
 		)
 		if e != nil {
 			return e
@@ -371,6 +415,45 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.ensureDefaultDesktop(newID)
 
+	if settings.EmailVerificationRequired {
+		rawTok, code, tokErr := s.createEmailVerificationToken(newID, cleanEmail)
+		if tokErr != nil {
+			_ = s.store.WithWriteLock(func() error {
+				_, e := s.store.SQL.Exec(`DELETE FROM users WHERE id = ?`, newID)
+				return e
+			})
+			writeErr(w, http.StatusInternalServerError, "生成邮箱验证令牌失败")
+			return
+		}
+		baseURL := strings.TrimRight(settings.IssuerURL, "/")
+		if baseURL == "" {
+			scheme := "https"
+			if !isHTTPSRequest(r) {
+				scheme = "http"
+			}
+			baseURL = scheme + "://" + r.Host
+		}
+		verifyURL := baseURL + "/?verify_email=" + url.QueryEscape(rawTok)
+		if sendErr := sendRegistrationVerificationEmail(r.Context(), smtpCfg, cleanEmail, settings.SiteName, cleanUser, code, verifyURL); sendErr != nil {
+			_ = s.store.WithWriteLock(func() error {
+				_, e := s.store.SQL.Exec(`DELETE FROM users WHERE id = ?`, newID)
+				return e
+			})
+			writeErr(w, http.StatusBadGateway, "验证邮件发送失败："+sendErr.Error())
+			return
+		}
+		u, _ := s.getUserByID(newID)
+		s.writeAudit(&newID, cleanUser, "auth.register_pending_email", "user", fmt.Sprintf("%d", newID),
+			fmt.Sprintf("新用户注册待邮箱验证 (%s)", cleanEmail), clientIP(r))
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"requires_email_verification": true,
+			"email":                       cleanEmail,
+			"message":                     "验证邮件已发送至您的邮箱，请输入 6 位验证码或点击邮件中的验证链接完成激活",
+			"user":                        s.toPublicUser(u),
+		})
+		return
+	}
+
 	remember := true
 	if req.RememberDevice != nil {
 		remember = *req.RememberDevice
@@ -385,6 +468,124 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"remember_device":     remember,
 		"remember_login_days": rememberDays,
 		"user":                s.toPublicUser(u),
+	})
+}
+
+func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	var req struct {
+		Email          string `json:"email"`
+		Code           string `json:"code"`
+		Token          string `json:"token"`
+		RememberDevice *bool  `json:"remember_device"`
+	}
+	if err := decodeJSON(r, &req, 8192); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	userID, err := s.consumeEmailVerification(req.Email, req.Code, req.Token)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u, err := s.getUserByID(userID)
+	if err != nil || u == nil {
+		writeErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if !u.IsActive {
+		writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
+		return
+	}
+	remember := true
+	if req.RememberDevice != nil {
+		remember = *req.RememberDevice
+	}
+	token, rememberDays, err := s.createSession(u.ID, remember, r)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "创建会话失败")
+		return
+	}
+	s.writeAudit(&u.ID, u.Username, "auth.email_verified", "user", fmt.Sprintf("%d", u.ID),
+		fmt.Sprintf("用户完成注册邮箱验证 (%s)", u.Email), clientIP(r))
+	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"token":               token,
+		"remember_device":     remember,
+		"remember_login_days": rememberDays,
+		"user":                s.toPublicUser(u),
+	})
+}
+
+func (s *Server) handleResendVerification(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := decodeJSON(r, &req, 4096); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
+	if !isValidEmailAddress(cleanEmail) {
+		writeErr(w, http.StatusBadRequest, "请输入有效的邮箱地址")
+		return
+	}
+	row := s.store.SQL.QueryRow(`SELECT `+userSelectCols+` FROM users WHERE email = ? LIMIT 1`, cleanEmail)
+	u, err := s.scanUser(row)
+	if err != nil || u == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "如果该邮箱存在未验证账号，验证邮件已重新发送，请注意查收",
+		})
+		return
+	}
+	if u.EmailVerified {
+		writeErr(w, http.StatusBadRequest, "该邮箱已完成验证，请直接登录")
+		return
+	}
+	if rem := s.getEmailVerifyCooldownRemaining(u.ID); rem > 0 {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"code":                "resend_cooldown",
+			"retry_after_seconds": rem,
+			"error":               fmt.Sprintf("发送过于频繁，请在 %d 秒后重试", rem),
+		})
+		return
+	}
+
+	settings := s.getSiteSettings()
+	smtpCfg := s.getEffectiveSMTPConfigFromKV(s.loadSettingsKV())
+	if !smtpCfg.Ready {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"code":  "smtp_not_configured",
+			"error": "SMTP 邮件服务尚未配置就绪，请联系管理员",
+		})
+		return
+	}
+	rawTok, code, tokErr := s.createEmailVerificationToken(u.ID, u.Email)
+	if tokErr != nil {
+		writeErr(w, http.StatusInternalServerError, "生成验证令牌失败")
+		return
+	}
+	baseURL := strings.TrimRight(settings.IssuerURL, "/")
+	if baseURL == "" {
+		scheme := "https"
+		if !isHTTPSRequest(r) {
+			scheme = "http"
+		}
+		baseURL = scheme + "://" + r.Host
+	}
+	verifyURL := baseURL + "/?verify_email=" + url.QueryEscape(rawTok)
+	if sendErr := sendRegistrationVerificationEmail(r.Context(), smtpCfg, u.Email, settings.SiteName, u.Username, code, verifyURL); sendErr != nil {
+		writeErr(w, http.StatusBadGateway, "重发验证邮件失败："+sendErr.Error())
+		return
+	}
+	s.writeAudit(&u.ID, u.Username, "auth.verification_resent", "user", fmt.Sprintf("%d", u.ID),
+		fmt.Sprintf("重新发送注册验证邮件至 %s", u.Email), clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "新的 6 位验证码与验证链接已发送至您的邮箱",
 	})
 }
 
@@ -929,11 +1130,12 @@ func (s *Server) handleBindOidcLocal(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRegisterOidcNew(w http.ResponseWriter, r *http.Request) {
 	setNoStoreAuthHeaders(w)
+	st := s.getSiteSettings()
 	oauthCfg := s.getEffectiveOAuthConfig(r)
-	if !oauthCfg.AllowNewUserRegistration {
+	if !st.RegistrationEnabled || !oauthCfg.AllowNewUserRegistration {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"code":  "registration_disabled",
-			"error": "管理员已关闭首次 OIDC 登录注册新账号，请绑定已有本地账号",
+			"error": "管理员已关闭公开注册或首次 OIDC 注册新账号，请绑定已有本地账号",
 		})
 		return
 	}
@@ -1089,20 +1291,22 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": userPayload,
 		"site": map[string]any{
-			"site_name":                st.SiteName,
-			"site_tagline":             st.SiteTagline,
-			"registration_enabled":     st.RegistrationEnabled,
-			"remember_login_days":      st.RememberLoginDays,
-			"turnstile_enabled":        st.TurnstileEnabled,
-			"turnstile_site_key":       st.TurnstileSiteKey,
-			"initialized":              st.Initialized,
-			"oauth_linked":             oauthCfg.Linked,
-			"wimotek_oauth_enabled":    oauthCfg.Configured,
-			"wimotek_issuer":           oauthCfg.Issuer,
-			"wimotek_env_ready":        oauthCfg.Configured,
-			"wimotek_configured":       oauthCfg.Configured,
-			"wimotek_redirect_uri":     oauthCfg.RedirectURI,
-			"oauth_allow_registration": oauthCfg.AllowNewUserRegistration,
+			"site_name":                   st.SiteName,
+			"site_tagline":                st.SiteTagline,
+			"registration_enabled":        st.RegistrationEnabled,
+			"email_verification_required": st.EmailVerificationRequired,
+			"smtp_configured":             st.SMTPReady,
+			"remember_login_days":         st.RememberLoginDays,
+			"turnstile_enabled":           st.TurnstileEnabled,
+			"turnstile_site_key":          st.TurnstileSiteKey,
+			"initialized":                 st.Initialized,
+			"oauth_linked":                oauthCfg.Linked,
+			"wimotek_oauth_enabled":       oauthCfg.Configured,
+			"wimotek_issuer":              oauthCfg.Issuer,
+			"wimotek_env_ready":           oauthCfg.Configured,
+			"wimotek_configured":          oauthCfg.Configured,
+			"wimotek_redirect_uri":        oauthCfg.RedirectURI,
+			"oauth_allow_registration":    st.RegistrationEnabled && oauthCfg.AllowNewUserRegistration,
 		},
 	})
 }
