@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -948,10 +949,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	form.Set("code_verifier", pending.codeVerifier)
 	form.Set("redirect_uri", redirectURI)
 
-	tokReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, meta.TokenEndpoint, strings.NewReader(form.Encode()))
+	tokCtx, tokCancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer tokCancel()
+	tokReq, _ := http.NewRequestWithContext(tokCtx, http.MethodPost, meta.TokenEndpoint, strings.NewReader(form.Encode()))
 	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	tokReq.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(tokReq)
+	resp, err := s.httpClient.Do(tokReq)
 	if err != nil {
 		renderOAuthHTML(w, oauthCallbackRenderOpts{
 			OK:       false,
@@ -1012,10 +1015,12 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if (profile.Sub == "" || profile.Email == "") && meta.UserinfoEndpoint != "" {
-		uiReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, meta.UserinfoEndpoint, nil)
+		uiCtx, uiCancel := context.WithTimeout(r.Context(), 6*time.Second)
+		uiReq, _ := http.NewRequestWithContext(uiCtx, http.MethodGet, meta.UserinfoEndpoint, nil)
 		uiReq.Header.Set("Authorization", "Bearer "+tokData.AccessToken)
 		uiReq.Header.Set("Accept", "application/json")
-		if uiResp, uiErr := http.DefaultClient.Do(uiReq); uiErr == nil {
+		if uiResp, uiErr := s.httpClient.Do(uiReq); uiErr == nil {
+			uiCancel()
 			var ui struct {
 				Sub               string `json:"sub"`
 				PreferredUsername string `json:"preferred_username"`
@@ -1036,6 +1041,8 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 			if profile.Name == "" {
 				profile.Name = ui.Name
 			}
+		} else {
+			uiCancel()
 		}
 	}
 
@@ -1300,7 +1307,8 @@ func (s *Server) handleBindOidcLocal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
-	if _, ok := s.peekPendingOidcOnboarding(strings.TrimSpace(req.PendingToken)); !ok {
+	pendingOidc, ok := s.peekPendingOidcOnboarding(strings.TrimSpace(req.PendingToken))
+	if !ok {
 		writeErr(w, http.StatusGone, "OIDC 引导会话已过期，请重新登录")
 		return
 	}
@@ -1323,46 +1331,102 @@ func (s *Server) handleBindOidcLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check OIDC identity conflict before consuming pending token
+	var conflictUserID int64
+	if qErr := s.store.SQL.QueryRow(
+		`SELECT user_id FROM user_oauth_identities WHERE provider = ? AND provider_sub = ? LIMIT 1`,
+		pendingOidc.Provider, pendingOidc.Sub,
+	).Scan(&conflictUserID); qErr == nil && conflictUserID != u.ID {
+		writeErr(w, http.StatusConflict, "该 OIDC 身份已绑定至其他账号")
+		return
+	}
+
 	consumed, ok := s.consumePendingOidcOnboarding(strings.TrimSpace(req.PendingToken))
 	if !ok {
 		writeErr(w, http.StatusGone, "OIDC 引导会话已使用或过期")
 		return
 	}
 
-	if err := s.store.WithWriteLock(func() error {
-		if s.store.Driver == "mysql" {
-			_, e := s.store.SQL.Exec(
-				`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), email = VALUES(email), linked_at = VALUES(linked_at)`,
-				u.ID, consumed.Provider, consumed.Sub, consumed.Email, nowISO(),
-			)
-			return e
-		}
-		_, e := s.store.SQL.Exec(
-			`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(provider, provider_sub) DO UPDATE SET user_id = excluded.user_id, email = excluded.email, linked_at = excluded.linked_at`,
-			u.ID, consumed.Provider, consumed.Sub, consumed.Email, nowISO(),
-		)
-		return e
-	}); err != nil {
-		writeErr(w, http.StatusInternalServerError, "绑定本地账号失败")
-		return
-	}
-	s.syncLegacyUserOAuthColumns(u.ID)
-
 	remember := true
 	if req.RememberDevice != nil {
 		remember = *req.RememberDevice
 	}
-	token, rememberDays, _ := s.createSessionWithOidc(u.ID, remember, r, consumed.IDToken)
-	s.writeAudit(&u.ID, u.Username, "auth.oidc_bound_local", "user", fmt.Sprintf("%d", u.ID),
-		"首次 OIDC 登录验证并绑定已有本地账号", clientIP(r))
+	rememberDays := s.getSiteSettings().RememberLoginDays
+	rawToken := randomHex(32)
+	tokenHash := sha256Hex(rawToken)
+	var expiresAt int64
+	remInt := 0
+	if !remember {
+		expiresAt = time.Now().Add(12 * time.Hour).UnixMilli()
+	} else {
+		remInt = 1
+		if rememberDays == 0 {
+			expiresAt = 0
+		} else {
+			expiresAt = time.Now().Add(time.Duration(rememberDays) * 24 * time.Hour).UnixMilli()
+		}
+	}
+	now := nowISO()
+	dev := parseDeviceName(r.Header.Get("User-Agent"))
+	ip := clientIP(r)
+	var idTokVal any
+	if strings.TrimSpace(consumed.IDToken) != "" {
+		idTokVal = strings.TrimSpace(consumed.IDToken)
+	}
+
+	// Single atomic write transaction: bind identity + sync legacy user columns + create session + audit log.
+	if err := s.store.WithWriteTx(func(tx *sql.Tx) error {
+		if s.store.Driver == "mysql" {
+			if _, e := tx.Exec(
+				`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), email = VALUES(email), linked_at = VALUES(linked_at)`,
+				u.ID, consumed.Provider, consumed.Sub, consumed.Email, now,
+			); e != nil {
+				return e
+			}
+		} else {
+			if _, e := tx.Exec(
+				`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(provider, provider_sub) DO UPDATE SET user_id = excluded.user_id, email = excluded.email, linked_at = excluded.linked_at`,
+				u.ID, consumed.Provider, consumed.Sub, consumed.Email, now,
+			); e != nil {
+				return e
+			}
+		}
+		var firstProv, firstSub string
+		if qErr := tx.QueryRow(
+			`SELECT provider, provider_sub FROM user_oauth_identities WHERE user_id = ? ORDER BY id ASC LIMIT 1`,
+			u.ID,
+		).Scan(&firstProv, &firstSub); qErr == nil && firstProv != "" && firstSub != "" {
+			if _, e := tx.Exec(`UPDATE users SET oauth_provider = ?, oauth_sub = ?, updated_at = ? WHERE id = ?`, firstProv, firstSub, now, u.ID); e != nil {
+				return e
+			}
+		}
+		if _, e := tx.Exec(
+			`INSERT INTO sessions (token_hash, user_id, expires_at, remember_device, device_name, device_note, ip, oidc_id_token, last_seen_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+			tokenHash, u.ID, expiresAt, remInt, dev, ip, idTokVal, now, now,
+		); e != nil {
+			return e
+		}
+		_, _ = tx.Exec(
+			`INSERT INTO audit_logs (actor_id, actor_username, action, target_type, target_id, detail, ip, region, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			u.ID, u.Username, "auth.oidc_bound_local", "user", fmt.Sprintf("%d", u.ID),
+			"首次 OIDC 登录验证并绑定已有本地账号", ip, "Direct", now,
+		)
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "绑定本地账号失败")
+		return
+	}
+
 	updated, _ := s.getUserByID(u.ID)
-	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
+	http.SetCookie(w, s.sessionCookie(r, rawToken, remember, rememberDays))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":    token,
+		"token":    rawToken,
 		"user":     s.toPublicUser(updated),
 		"returnTo": consumed.ReturnTo,
 	})
@@ -1434,9 +1498,35 @@ func (s *Server) handleRegisterOidcNew(w http.ResponseWriter, r *http.Request) {
 
 	passHash, _ := hashPassword(randomHex(24))
 	now := nowISO()
+	remember := true
+	if req.RememberDevice != nil {
+		remember = *req.RememberDevice
+	}
+	rememberDays := st.RememberLoginDays
+	rawToken := randomHex(32)
+	tokenHash := sha256Hex(rawToken)
+	var expiresAt int64
+	remInt := 0
+	if !remember {
+		expiresAt = time.Now().Add(12 * time.Hour).UnixMilli()
+	} else {
+		remInt = 1
+		if rememberDays == 0 {
+			expiresAt = 0
+		} else {
+			expiresAt = time.Now().Add(time.Duration(rememberDays) * 24 * time.Hour).UnixMilli()
+		}
+	}
+	dev := parseDeviceName(r.Header.Get("User-Agent"))
+	ip := clientIP(r)
+	var idTokVal any
+	if strings.TrimSpace(consumed.IDToken) != "" {
+		idTokVal = strings.TrimSpace(consumed.IDToken)
+	}
+
 	var newID int64
-	if err := s.store.WithWriteLock(func() error {
-		res, e := s.store.SQL.Exec(
+	if err := s.store.WithWriteTx(func(tx *sql.Tx) error {
+		res, e := tx.Exec(
 			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, oauth_provider, oauth_sub, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, 0, 'user', 'free', 1, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?, ?, ?)`,
 			cleanUser, cleanEmail, disp, passHash, consumed.Provider, consumed.Sub, now, now,
@@ -1445,32 +1535,43 @@ func (s *Server) handleRegisterOidcNew(w http.ResponseWriter, r *http.Request) {
 			return e
 		}
 		newID, _ = res.LastInsertId()
-		_, _ = s.store.SQL.Exec(
+		if _, e := tx.Exec(
 			`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at) VALUES (?, ?, ?, ?, ?)`,
 			newID, consumed.Provider, consumed.Sub, consumed.Email, now,
-		)
-		_, _ = s.store.SQL.Exec(
+		); e != nil {
+			return e
+		}
+		_, _ = tx.Exec(
 			`INSERT INTO groups (user_id, name, icon, description, sort_order, created_at, updated_at) VALUES (?, '默认收藏', 'bookmark', '个人常用链接', 1, ?, ?)`,
 			newID, now, now,
+		)
+		_, _ = tx.Exec(
+			`INSERT INTO dashboard_desktops (user_id, name, sort_order, is_default, created_at, updated_at) VALUES (?, '主桌面', 1, 1, ?, ?)`,
+			newID, now, now,
+		)
+		if _, e := tx.Exec(
+			`INSERT INTO sessions (token_hash, user_id, expires_at, remember_device, device_name, device_note, ip, oidc_id_token, last_seen_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+			tokenHash, newID, expiresAt, remInt, dev, ip, idTokVal, now, now,
+		); e != nil {
+			return e
+		}
+		_, _ = tx.Exec(
+			`INSERT INTO audit_logs (actor_id, actor_username, action, target_type, target_id, detail, ip, region, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			newID, cleanUser, "auth.oidc_registered", "user", fmt.Sprintf("%d", newID),
+			"首次 OIDC 登录自助注册标准用户账号 (role=user, has_local_password=0)", ip, "Direct", now,
 		)
 		return nil
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "注册新账号失败")
 		return
 	}
-	s.ensureDefaultDesktop(newID)
 
-	remember := true
-	if req.RememberDevice != nil {
-		remember = *req.RememberDevice
-	}
-	token, rememberDays, _ := s.createSessionWithOidc(newID, remember, r, consumed.IDToken)
-	s.writeAudit(&newID, cleanUser, "auth.oidc_registered", "user", fmt.Sprintf("%d", newID),
-		"首次 OIDC 登录自助注册标准用户账号 (role=user, has_local_password=0)", clientIP(r))
 	createdUser, _ := s.getUserByID(newID)
-	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
+	http.SetCookie(w, s.sessionCookie(r, rawToken, remember, rememberDays))
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"token":    token,
+		"token":    rawToken,
 		"user":     s.toPublicUser(createdUser),
 		"returnTo": consumed.ReturnTo,
 	})

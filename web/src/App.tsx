@@ -483,6 +483,7 @@ function NavAppShell() {
     setSearchIncludeSite(authedUser.search_include_site);
     setThemeMode(normalizeThemeMode(authedUser.theme));
     setPendingOidcToken(null);
+    setAuthModalOpen(false);
 
     const resolvedPos = resolveBootstrappedViewPosition({
       stored: loadViewPositionMap(),
@@ -490,14 +491,12 @@ function NavAppShell() {
     });
     applyResolvedViewPosition(resolvedPos);
 
-    try {
-      await refreshNavData();
-    } catch {
-      // Non-fatal: keep login completion responsive
-    }
     const targetReturnTo = returnToOverride || pendingReturnTo;
     setPendingReturnTo(null);
     if (targetReturnTo && navigateByReturnTo(targetReturnTo)) {
+      void refreshNavData().catch(() => {
+        // Non-fatal background refresh
+      });
       return;
     }
     if (page === 'setup') {
@@ -505,6 +504,11 @@ function NavAppShell() {
     } else if (!activeCustomDomain && page !== 'admin' && page !== 'tools' && page !== 'profile') {
       navigateTo('portal');
     }
+
+    // Refresh personal & site navigation data in the background without blocking workspace entry
+    void refreshNavData().catch(() => {
+      // Non-fatal: keep login/bind completion instantaneous
+    });
   };
 
   // Auto-verify email activation token when landing via /?verify_email=<token>

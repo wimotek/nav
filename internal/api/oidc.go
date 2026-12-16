@@ -301,25 +301,20 @@ func decryptOAuthSecret(ciphertext string, key []byte) string {
 }
 
 func (s *Server) getOAuthClientSecret() (string, string) {
-	var enc string
-	if err := s.store.SQL.QueryRow("SELECT value FROM site_settings WHERE `key` = 'oauth_client_secret_enc'").Scan(&enc); err == nil && enc != "" {
-		if dec := decryptOAuthSecret(enc, s.oauthEncKey); dec != "" {
-			return dec, "db"
-		}
-	}
-	if envSec := strings.TrimSpace(s.cfg.WimotekClientSecret); envSec != "" {
-		return envSec, "env"
-	}
-	return "", "none"
+	return s.getEncryptedSettingFromKV(s.loadSettingsKV(), "oauth_client_secret_enc", s.cfg.WimotekClientSecret)
 }
 
 func (s *Server) setOAuthClientSecret(plaintext string) error {
 	clean := strings.TrimSpace(plaintext)
 	if clean == "" {
-		return s.store.WithWriteLock(func() error {
+		err := s.store.WithWriteLock(func() error {
 			_, e := s.store.SQL.Exec("DELETE FROM site_settings WHERE `key` = 'oauth_client_secret_enc'")
 			return e
 		})
+		if err == nil {
+			s.invalidateSettingsCache()
+		}
+		return err
 	}
 	enc, err := encryptOAuthSecret(clean, s.oauthEncKey)
 	if err != nil {
@@ -356,7 +351,7 @@ func (s *Server) discoverOidcMetadata(ctx context.Context, issuer string, forceR
 		return OidcDiscoveryDocument{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return OidcDiscoveryDocument{}, fmt.Errorf("OIDC Discovery 请求失败: %w", err)
 	}
@@ -413,7 +408,7 @@ func (s *Server) fetchJWKSKeys(ctx context.Context, jwksURI string, forceRefresh
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("JWKS 请求失败: %w", err)
 	}

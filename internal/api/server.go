@@ -41,6 +41,16 @@ type Server struct {
 	oidcJwks      map[string]cachedJWKS
 	oidcPending   map[string]pendingOidcProfile
 	oauthEncKey   []byte
+
+	touchMu        sync.Mutex
+	sessionTouched map[string]time.Time
+	tokenTouched   map[int64]time.Time
+
+	settingsMu      sync.RWMutex
+	settingsCache   map[string]string
+	settingsCacheAt time.Time
+
+	httpClient *http.Client
 }
 
 type oauthPendingState struct {
@@ -55,13 +65,18 @@ type oauthPendingState struct {
 
 func NewServer(cfg config.Config, store *db.Store) *Server {
 	return &Server{
-		cfg:           cfg,
-		store:         store,
-		oauthStates:   make(map[string]oauthPendingState),
-		oidcDiscovery: make(map[string]cachedDiscovery),
-		oidcJwks:      make(map[string]cachedJWKS),
-		oidcPending:   make(map[string]pendingOidcProfile),
-		oauthEncKey:   resolveOAuthEncryptionKey(cfg.OAuthEncryptionKey, cfg.DataDir),
+		cfg:            cfg,
+		store:          store,
+		oauthStates:    make(map[string]oauthPendingState),
+		oidcDiscovery:  make(map[string]cachedDiscovery),
+		oidcJwks:       make(map[string]cachedJWKS),
+		oidcPending:    make(map[string]pendingOidcProfile),
+		oauthEncKey:    resolveOAuthEncryptionKey(cfg.OAuthEncryptionKey, cfg.DataDir),
+		sessionTouched: make(map[string]time.Time),
+		tokenTouched:   make(map[int64]time.Time),
+		httpClient: &http.Client{
+			Timeout: 8 * time.Second,
+		},
 	}
 }
 
@@ -672,6 +687,62 @@ func (s *Server) getUserByID(id int64) (*UserRecord, error) {
 	return s.scanUser(row)
 }
 
+func (s *Server) touchSessionAsync(hash string, lastSeenAt sql.NullString) {
+	now := time.Now()
+	if lastSeenAt.Valid && lastSeenAt.String != "" {
+		if ts, err := time.Parse(time.RFC3339, lastSeenAt.String); err == nil && now.Sub(ts) < 60*time.Second {
+			return
+		}
+	}
+	s.touchMu.Lock()
+	if prev, ok := s.sessionTouched[hash]; ok && now.Sub(prev) < 60*time.Second {
+		s.touchMu.Unlock()
+		return
+	}
+	if len(s.sessionTouched) > 2048 {
+		for k, ts := range s.sessionTouched {
+			if now.Sub(ts) >= 2*time.Minute {
+				delete(s.sessionTouched, k)
+			}
+		}
+	}
+	s.sessionTouched[hash] = now
+	s.touchMu.Unlock()
+
+	// Update last_seen_at off the hot read path so concurrent GET requests never block on writeLock.
+	go func(h string) {
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowISO(), h)
+			return e
+		})
+	}(hash)
+}
+
+func (s *Server) touchAPITokenAsync(tokenID int64) {
+	now := time.Now()
+	s.touchMu.Lock()
+	if prev, ok := s.tokenTouched[tokenID]; ok && now.Sub(prev) < 60*time.Second {
+		s.touchMu.Unlock()
+		return
+	}
+	if len(s.tokenTouched) > 2048 {
+		for k, ts := range s.tokenTouched {
+			if now.Sub(ts) >= 2*time.Minute {
+				delete(s.tokenTouched, k)
+			}
+		}
+	}
+	s.tokenTouched[tokenID] = now
+	s.touchMu.Unlock()
+
+	go func(id int64) {
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, nowISO(), id)
+			return e
+		})
+	}(tokenID)
+}
+
 func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, bool, string) {
 	hash := sha256Hex(rawToken)
 	var userID int64
@@ -685,29 +756,19 @@ func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, boo
 	}
 	// expiresAt == 0 means permanent session (never expires until revoked/disabled)
 	if expiresAt != 0 && expiresAt <= time.Now().UnixMilli() {
-		_ = s.store.WithWriteLock(func() error {
-			_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hash)
-			return e
-		})
+		go func(h string) {
+			_ = s.store.WithWriteLock(func() error {
+				_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash = ?`, h)
+				return e
+			})
+		}(hash)
 		return nil, "", 0, false, ""
 	}
 	u, err := s.getUserByID(userID)
 	if err != nil || !u.IsActive {
 		return nil, "", 0, false, ""
 	}
-	// Throttle last_seen_at writes to at most once every 60s to prevent write-lock stalls on concurrent requests
-	shouldTouch := true
-	if lastSeenAt.Valid && lastSeenAt.String != "" {
-		if ts, parseErr := time.Parse(time.RFC3339, lastSeenAt.String); parseErr == nil && time.Since(ts) < 60*time.Second {
-			shouldTouch = false
-		}
-	}
-	if shouldTouch {
-		_ = s.store.WithWriteLock(func() error {
-			_, e := s.store.SQL.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowISO(), hash)
-			return e
-		})
-	}
+	s.touchSessionAsync(hash, lastSeenAt)
 	return u, hash, expiresAt, remInt != 0, oidcIDTok.String
 }
 
@@ -731,10 +792,7 @@ func (s *Server) lookupAPIToken(rawToken string) (*UserRecord, string) {
 	if err != nil || !u.IsActive {
 		return nil, ""
 	}
-	_ = s.store.WithWriteLock(func() error {
-		_, e := s.store.SQL.Exec(`UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, nowISO(), tokenID)
-		return e
-	})
+	s.touchAPITokenAsync(tokenID)
 	if scopes == "" {
 		scopes = "personal:read,personal:write,mcp"
 	}
@@ -864,7 +922,25 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 	}
 }
 
+func (s *Server) invalidateSettingsCache() {
+	s.settingsMu.Lock()
+	s.settingsCache = nil
+	s.settingsCacheAt = time.Time{}
+	s.settingsMu.Unlock()
+}
+
 func (s *Server) loadSettingsKV() map[string]string {
+	s.settingsMu.RLock()
+	if s.settingsCache != nil && time.Since(s.settingsCacheAt) < 15*time.Second {
+		cp := make(map[string]string, len(s.settingsCache))
+		for k, v := range s.settingsCache {
+			cp[k] = v
+		}
+		s.settingsMu.RUnlock()
+		return cp
+	}
+	s.settingsMu.RUnlock()
+
 	kv := make(map[string]string)
 	rows, err := s.store.SQL.Query("SELECT `key`, value FROM site_settings")
 	if err == nil {
@@ -875,6 +951,14 @@ func (s *Server) loadSettingsKV() map[string]string {
 				kv[k] = v
 			}
 		}
+		s.settingsMu.Lock()
+		cached := make(map[string]string, len(kv))
+		for k, v := range kv {
+			cached[k] = v
+		}
+		s.settingsCache = cached
+		s.settingsCacheAt = time.Now()
+		s.settingsMu.Unlock()
 	}
 	return kv
 }
@@ -1016,16 +1100,16 @@ func sanitizeWimotekIssuer(raw, fallback string) string {
 }
 
 func (s *Server) setSettingKV(pairs map[string]string) error {
-	return s.store.WithWriteLock(func() error {
+	err := s.store.WithWriteTx(func(tx *sql.Tx) error {
 		for k, v := range pairs {
 			var err error
 			if s.store.Driver == "mysql" {
-				_, err = s.store.SQL.Exec(
+				_, err = tx.Exec(
 					"INSERT INTO site_settings (`key`, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
 					k, v,
 				)
 			} else {
-				_, err = s.store.SQL.Exec(
+				_, err = tx.Exec(
 					`INSERT INTO site_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 					k, v,
 				)
@@ -1036,6 +1120,10 @@ func (s *Server) setSettingKV(pairs map[string]string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.invalidateSettingsCache()
+	}
+	return err
 }
 
 func (s *Server) writeAudit(actorID *int64, actorUsername, action, targetType, targetID, detail, ip string) {

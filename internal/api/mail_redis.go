@@ -59,9 +59,8 @@ type RedisTestResult struct {
 	Fallback  string `json:"fallback"`
 }
 
-func (s *Server) getEncryptedSetting(settingKey, envFallback string) (string, string) {
-	var enc string
-	if err := s.store.SQL.QueryRow("SELECT value FROM site_settings WHERE `key` = ?", settingKey).Scan(&enc); err == nil && enc != "" {
+func (s *Server) getEncryptedSettingFromKV(kv map[string]string, settingKey, envFallback string) (string, string) {
+	if enc := kv[settingKey]; enc != "" {
 		if dec := decryptOAuthSecret(enc, s.oauthEncKey); dec != "" {
 			return dec, "db"
 		}
@@ -72,13 +71,21 @@ func (s *Server) getEncryptedSetting(settingKey, envFallback string) (string, st
 	return "", "none"
 }
 
+func (s *Server) getEncryptedSetting(settingKey, envFallback string) (string, string) {
+	return s.getEncryptedSettingFromKV(s.loadSettingsKV(), settingKey, envFallback)
+}
+
 func (s *Server) setEncryptedSetting(settingKey, plaintext string) error {
 	clean := strings.TrimSpace(plaintext)
 	if clean == "" {
-		return s.store.WithWriteLock(func() error {
+		err := s.store.WithWriteLock(func() error {
 			_, e := s.store.SQL.Exec("DELETE FROM site_settings WHERE `key` = ?", settingKey)
 			return e
 		})
+		if err == nil {
+			s.invalidateSettingsCache()
+		}
+		return err
 	}
 	enc, err := encryptOAuthSecret(clean, s.oauthEncKey)
 	if err != nil {
@@ -238,7 +245,7 @@ func (s *Server) getEffectiveSMTPConfigFromKV(kv map[string]string) SMTPConfig {
 	port := clampPort(getInt("smtp_port", s.cfg.SMTPPort), 465)
 	secure := normalizeSMTPSecure(getStr("smtp_secure", s.cfg.SMTPSecure), port)
 	user := getStr("smtp_user", s.cfg.SMTPUser)
-	pass, passSource := s.getEncryptedSetting("smtp_pass_enc", s.cfg.SMTPPass)
+	pass, passSource := s.getEncryptedSettingFromKV(kv, "smtp_pass_enc", s.cfg.SMTPPass)
 	fromEmail := getStr("smtp_from_email", s.cfg.SMTPFromEmail)
 	if fromEmail == "" && isValidEmailAddress(user) {
 		fromEmail = user
@@ -320,7 +327,7 @@ func (s *Server) getEffectiveRedisConfigFromKV(kv map[string]string) RedisConfig
 	if passFallback == "" && kvURLPass != "" {
 		passFallback = kvURLPass
 	}
-	password, passSource := s.getEncryptedSetting("redis_password_enc", passFallback)
+	password, passSource := s.getEncryptedSettingFromKV(kv, "redis_password_enc", passFallback)
 
 	keyPrefix := strings.TrimSpace(kv["redis_key_prefix"])
 	if keyPrefix == "" {

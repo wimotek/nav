@@ -29,11 +29,58 @@ type Store struct {
 	writeLock sync.Mutex // Serializes SQLite writes to eliminate SQLITE_BUSY deadlocks
 }
 
+// IsSQLite returns true whenever the store is backed by SQLite (sqlite3/sqlite/default).
+func (s *Store) IsSQLite() bool {
+	return s.Driver != "mysql"
+}
+
+func buildSQLiteDSN(rawDSN string) string {
+	dsn := strings.TrimSpace(rawDSN)
+	if dsn == "" {
+		dsn = "nav.db"
+	}
+	lower := strings.ToLower(dsn)
+	addParam := func(key, value string) {
+		if strings.Contains(lower, strings.ToLower(key)) {
+			return
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + key + "=" + value
+		lower = strings.ToLower(dsn)
+	}
+	addPragma := func(name, expr string) {
+		if strings.Contains(lower, strings.ToLower(name)) {
+			return
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "_pragma=" + expr
+		lower = strings.ToLower(dsn)
+	}
+	// Ensure every pooled SQLite connection inherits WAL, busy_timeout, foreign_keys, synchronous, and IMMEDIATE write transactions.
+	addPragma("journal_mode", "journal_mode(WAL)")
+	addPragma("busy_timeout", "busy_timeout(10000)")
+	addPragma("foreign_keys", "foreign_keys(ON)")
+	addPragma("synchronous", "synchronous(NORMAL)")
+	addParam("_txlock", "immediate")
+	return dsn
+}
+
 func Open(cfg config.Config) (*Store, error) {
 	var sqlDB *sql.DB
 	var err error
 
-	switch cfg.DBDriver {
+	driver := strings.ToLower(strings.TrimSpace(cfg.DBDriver))
+	if driver != "mysql" {
+		driver = "sqlite3"
+	}
+
+	switch driver {
 	case "mysql":
 		sqlDB, err = sql.Open("mysql", cfg.DBDSN)
 		if err != nil {
@@ -43,10 +90,7 @@ func Open(cfg config.Config) (*Store, error) {
 		sqlDB.SetMaxIdleConns(10)
 		sqlDB.SetConnMaxLifetime(5 * time.Minute)
 	default:
-		dsn := cfg.DBDSN
-		if !strings.Contains(dsn, "?") {
-			dsn += "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
-		}
+		dsn := buildSQLiteDSN(cfg.DBDSN)
 		sqlDB, err = sql.Open("sqlite", dsn)
 		if err != nil {
 			return nil, err
@@ -55,15 +99,31 @@ func Open(cfg config.Config) (*Store, error) {
 		// keeping >1 open connections eliminates single-connection pool deadlocks on nested reads.
 		sqlDB.SetMaxOpenConns(4)
 		sqlDB.SetMaxIdleConns(4)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	}
 
 	if err := sqlDB.Ping(); err != nil {
+		_ = sqlDB.Close()
 		return nil, err
+	}
+
+	if driver == "sqlite3" {
+		// Explicitly enforce critical SQLite pragmas on startup (in case DSN is a file URI or custom path)
+		for _, pragma := range []string{
+			"PRAGMA journal_mode = WAL;",
+			"PRAGMA synchronous = NORMAL;",
+			"PRAGMA busy_timeout = 10000;",
+			"PRAGMA foreign_keys = ON;",
+		} {
+			if _, pErr := sqlDB.Exec(pragma); pErr != nil {
+				log.Printf("[nav] sqlite pragma warning (%s): %v", pragma, pErr)
+			}
+		}
 	}
 
 	store := &Store{
 		SQL:     sqlDB,
-		Driver:  cfg.DBDriver,
+		Driver:  driver,
 		DSN:     cfg.DBDSN,
 		DataDir: cfg.DataDir,
 	}
@@ -148,11 +208,27 @@ func (s *Store) Close() {
 }
 
 func (s *Store) WithWriteLock(fn func() error) error {
-	if s.Driver == "sqlite3" {
+	if s.IsSQLite() {
 		s.writeLock.Lock()
 		defer s.writeLock.Unlock()
 	}
 	return fn()
+}
+
+// WithWriteTx executes fn inside a single atomic transaction serialized by WithWriteLock for SQLite.
+// Grouping multi-statement mutations into one transaction eliminates redundant lock acquisitions and prevents partial writes.
+func (s *Store) WithWriteTx(fn func(tx *sql.Tx) error) error {
+	return s.WithWriteLock(func() error {
+		tx, err := s.SQL.Begin()
+		if err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // StartMaintenanceLoop periodically backs up SQLite3 with rolling retention and prunes expired SQL Cache entries.
@@ -164,7 +240,7 @@ func (s *Store) StartMaintenanceLoop(ctx context.Context, retention int) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if s.Driver == "sqlite3" {
+			if s.IsSQLite() {
 				if err := s.BackupSQLite(retention); err != nil {
 					log.Printf("[nav] scheduled SQLite backup failed: %v", err)
 				}
@@ -179,8 +255,16 @@ func (s *Store) BackupSQLite(retention int) error {
 		return err
 	}
 	dest := filepath.Join(backupDir, fmt.Sprintf("nav-%s.db", time.Now().UTC().Format("20060102-150405")))
+	// Prefer VACUUM INTO for a consistent, WAL-safe snapshot without blocking concurrent readers.
+	escapedDest := strings.ReplaceAll(dest, "'", "''")
 	if err := s.WithWriteLock(func() error {
-		srcFile, err := os.Open(s.DSN)
+		if _, vacErr := s.SQL.Exec(fmt.Sprintf("VACUUM INTO '%s'", escapedDest)); vacErr == nil {
+			return nil
+		}
+		// Fallback for older SQLite builds: checkpoint WAL first, then copy file
+		_, _ = s.SQL.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		cleanDSN := strings.SplitN(s.DSN, "?", 2)[0]
+		srcFile, err := os.Open(cleanDSN)
 		if err != nil {
 			return err
 		}

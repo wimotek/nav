@@ -495,8 +495,10 @@ export function AuthModal({
       );
       setAuthToken(res.token);
       toast.success(`已成功绑定本地账号 ${res.user.display_name} 并登录`);
+      const nextReturnTo = res.returnTo || pendingOidc.returnTo;
+      setPendingOidc(null);
       onClearPendingToken?.();
-      await onAuthenticated(res.user, res.returnTo || pendingOidc.returnTo);
+      await onAuthenticated(res.user, nextReturnTo);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '绑定已有本地账号失败');
@@ -526,8 +528,10 @@ export function AuthModal({
       );
       setAuthToken(res.token);
       toast.success(`已通过 wimotek/OAuth 创建并登录账号：${res.user.display_name}`);
+      const nextReturnTo = res.returnTo || pendingOidc.returnTo;
+      setPendingOidc(null);
       onClearPendingToken?.();
-      await onAuthenticated(res.user, res.returnTo || pendingOidc.returnTo);
+      await onAuthenticated(res.user, nextReturnTo);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '注册新账号失败');

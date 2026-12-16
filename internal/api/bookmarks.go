@@ -213,6 +213,114 @@ func (s *Server) getBookmarkGroupIDs(bookmarkID int64) []int64 {
 	return ids
 }
 
+func buildInPlaceholders(ids []int64) (string, []any) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	return strings.Join(placeholders, ","), args
+}
+
+func (s *Server) batchBookmarkGroupIDs(bookmarkIDs []int64) map[int64][]int64 {
+	res := make(map[int64][]int64, len(bookmarkIDs))
+	if len(bookmarkIDs) == 0 {
+		return res
+	}
+	ph, args := buildInPlaceholders(bookmarkIDs)
+	rows, err := s.store.SQL.Query(`SELECT bookmark_id, group_id FROM bookmark_groups WHERE bookmark_id IN (`+ph+`)`, args...)
+	if err != nil {
+		return res
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var bid, gid int64
+		if rows.Scan(&bid, &gid) == nil {
+			res[bid] = append(res[bid], gid)
+		}
+	}
+	return res
+}
+
+func (s *Server) batchBookmarkLinks(bookmarkIDs []int64) map[int64][]BookmarkEndpoint {
+	res := make(map[int64][]BookmarkEndpoint, len(bookmarkIDs))
+	if len(bookmarkIDs) == 0 {
+		return res
+	}
+	ph, args := buildInPlaceholders(bookmarkIDs)
+	rows, err := s.store.SQL.Query(
+		`SELECT id, bookmark_id, url, canonical_url, label, note, icon, is_default, sort_order,
+		        skip_health_check, health_status, health_code, health_error, latency_ms, last_checked_at, click_count
+		 FROM bookmark_links WHERE bookmark_id IN (`+ph+`) ORDER BY is_default DESC, sort_order ASC, id ASC`,
+		args...,
+	)
+	if err != nil {
+		return res
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ep BookmarkEndpoint
+		var isDef, skipHC int
+		var hCode, latMs sql.NullInt64
+		var hErr, lastChk sql.NullString
+		if rows.Scan(
+			&ep.ID, &ep.BookmarkID, &ep.URL, &ep.CanonicalURL, &ep.Label, &ep.Note, &ep.Icon,
+			&isDef, &ep.SortOrder, &skipHC, &ep.HealthStatus, &hCode, &hErr, &latMs, &lastChk, &ep.ClickCount,
+		) == nil {
+			ep.IsDefault = isDef != 0
+			ep.SkipHealthCheck = skipHC != 0
+			if hCode.Valid {
+				v := int(hCode.Int64)
+				ep.HealthCode = &v
+			}
+			if hErr.Valid && hErr.String != "" {
+				v := hErr.String
+				ep.HealthError = &v
+			}
+			if latMs.Valid {
+				v := int(latMs.Int64)
+				ep.LatencyMS = &v
+			}
+			if lastChk.Valid && lastChk.String != "" {
+				v := lastChk.String
+				ep.LastCheckedAt = &v
+			}
+			res[ep.BookmarkID] = append(res[ep.BookmarkID], ep)
+		}
+	}
+	return res
+}
+
+func (s *Server) batchRawBookmarks(ids []int64) map[int64]ResolvedBookmark {
+	res := make(map[int64]ResolvedBookmark, len(ids))
+	if len(ids) == 0 {
+		return res
+	}
+	ph, args := buildInPlaceholders(ids)
+	rows, err := s.store.SQL.Query(
+		`SELECT id, user_id, source_id, title, url, canonical_url, description, icon_url,
+		        is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note,
+		        rated_at, rated_by, sort_order, health_status, health_code, health_error,
+		        last_checked_at, click_count, created_at, updated_at
+		 FROM bookmarks WHERE id IN (`+ph+`)`,
+		args...,
+	)
+	if err != nil {
+		return res
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if bm, scanErr := s.scanBookmarkRow(rows); scanErr == nil {
+			res[bm.ID] = bm
+		}
+	}
+	return res
+}
+
 func (s *Server) listBookmarks(userID int64, publicOnly bool) []ResolvedBookmark {
 	q := `SELECT id, user_id, source_id, title, url, canonical_url, description, icon_url,
 	             is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note,
@@ -239,14 +347,47 @@ func (s *Server) listBookmarks(userID int64, publicOnly bool) []ResolvedBookmark
 	}
 	_ = rows.Close()
 
-	// Resolve links, group IDs, and soft-link inheritance
+	if len(out) == 0 {
+		return out
+	}
+
+	// Batch load group memberships, soft-link sources, and endpoints in O(1) queries (no N+1).
+	ownIDs := make([]int64, 0, len(out))
+	srcIDSet := make(map[int64]struct{})
+	linkTargetSet := make(map[int64]struct{}, len(out))
+	for i := range out {
+		ownIDs = append(ownIDs, out[i].ID)
+		if out[i].SourceID != nil {
+			srcIDSet[*out[i].SourceID] = struct{}{}
+			linkTargetSet[*out[i].SourceID] = struct{}{}
+		} else {
+			linkTargetSet[out[i].ID] = struct{}{}
+		}
+	}
+	srcIDs := make([]int64, 0, len(srcIDSet))
+	for id := range srcIDSet {
+		srcIDs = append(srcIDs, id)
+	}
+	linkTargetIDs := make([]int64, 0, len(linkTargetSet))
+	for id := range linkTargetSet {
+		linkTargetIDs = append(linkTargetIDs, id)
+	}
+
+	groupMap := s.batchBookmarkGroupIDs(ownIDs)
+	srcMap := s.batchRawBookmarks(srcIDs)
+	linksMap := s.batchBookmarkLinks(linkTargetIDs)
+
 	for i := range out {
 		b := &out[i]
-		b.GroupIDs = s.getBookmarkGroupIDs(b.ID)
+		if gids, ok := groupMap[b.ID]; ok {
+			b.GroupIDs = gids
+		} else {
+			b.GroupIDs = []int64{}
+		}
 		targetID := b.ID
 		if b.SourceID != nil {
 			targetID = *b.SourceID
-			if src, err := s.getRawBookmark(targetID); err == nil {
+			if src, ok := srcMap[targetID]; ok {
 				b.Title = src.Title
 				b.URL = src.URL
 				b.CanonicalURL = src.CanonicalURL
@@ -263,7 +404,22 @@ func (s *Server) listBookmarks(userID int64, publicOnly bool) []ResolvedBookmark
 				}
 			}
 		}
-		b.Links = s.listBookmarkLinks(targetID, b.URL)
+		if eps, ok := linksMap[targetID]; ok && len(eps) > 0 {
+			b.Links = eps
+		} else if b.URL != "" {
+			b.Links = []BookmarkEndpoint{{
+				ID:           targetID * -1,
+				BookmarkID:   targetID,
+				URL:          b.URL,
+				CanonicalURL: canonicalizeURL(b.URL),
+				Icon:         "number",
+				IsDefault:    true,
+				SortOrder:    1,
+				HealthStatus: "unknown",
+			}}
+		} else {
+			b.Links = []BookmarkEndpoint{}
+		}
 		if b.IconURL == "" {
 			b.IconURL = generateInitialIconURI(b.Title)
 		}

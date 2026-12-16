@@ -175,6 +175,33 @@ func (s *Server) listDesktopsRaw(userID int64) []DashboardDesktop {
 	return out
 }
 
+func (s *Server) batchDashboardItemLinks(itemIDs []int64) map[int64][]DashboardItemEndpoint {
+	res := make(map[int64][]DashboardItemEndpoint, len(itemIDs))
+	if len(itemIDs) == 0 {
+		return res
+	}
+	ph, args := buildInPlaceholders(itemIDs)
+	rows, err := s.store.SQL.Query(
+		`SELECT dashboard_item_id, id, url, label, note, icon, is_default, sort_order
+		 FROM dashboard_item_links WHERE dashboard_item_id IN (`+ph+`) ORDER BY is_default DESC, sort_order ASC, id ASC`,
+		args...,
+	)
+	if err != nil {
+		return res
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var itemID int64
+		var ep DashboardItemEndpoint
+		var isDef int
+		if rows.Scan(&itemID, &ep.ID, &ep.URL, &ep.Label, &ep.Note, &ep.Icon, &isDef, &ep.SortOrder) == nil {
+			ep.IsDefault = isDef != 0
+			res[itemID] = append(res[itemID], ep)
+		}
+	}
+	return res
+}
+
 func (s *Server) listDashboardItems(userID int64) []DashboardItem {
 	rows, err := s.store.SQL.Query(
 		`SELECT id, user_id, desktop_id, bookmark_id, title, url, subtitle, icon_url, tile_style, sort_order, open_in_new_tab, is_locked, created_at, updated_at
@@ -212,13 +239,62 @@ func (s *Server) listDashboardItems(userID int64) []DashboardItem {
 	}
 	_ = rows.Close()
 
+	if len(out) == 0 {
+		return out
+	}
+
+	// Batch load linked bookmarks, bookmark endpoints, and standalone dashboard item endpoints in O(1) queries.
+	bmIDSet := make(map[int64]struct{})
+	standaloneIDs := make([]int64, 0, len(out))
+	for i := range out {
+		if out[i].BookmarkID != nil {
+			bmIDSet[*out[i].BookmarkID] = struct{}{}
+		} else {
+			standaloneIDs = append(standaloneIDs, out[i].ID)
+		}
+	}
+	bmIDs := make([]int64, 0, len(bmIDSet))
+	for id := range bmIDSet {
+		bmIDs = append(bmIDs, id)
+	}
+
+	bmMap := s.batchRawBookmarks(bmIDs)
+	linkTargetSet := make(map[int64]struct{}, len(bmMap))
+	for _, bm := range bmMap {
+		if bm.SourceID != nil {
+			linkTargetSet[*bm.SourceID] = struct{}{}
+		} else {
+			linkTargetSet[bm.ID] = struct{}{}
+		}
+	}
+	linkTargetIDs := make([]int64, 0, len(linkTargetSet))
+	for id := range linkTargetSet {
+		linkTargetIDs = append(linkTargetIDs, id)
+	}
+	bmLinksMap := s.batchBookmarkLinks(linkTargetIDs)
+	itemLinksMap := s.batchDashboardItemLinks(standaloneIDs)
+
 	for i := range out {
 		it := &out[i]
 		if it.BookmarkID != nil {
-			if bm, err := s.getRawBookmark(*it.BookmarkID); err == nil {
+			if bm, ok := bmMap[*it.BookmarkID]; ok {
 				it.HealthStatus = bm.HealthStatus
-				eps := make([]DashboardItemEndpoint, 0, len(bm.Links))
-				for _, l := range bm.Links {
+				targetID := bm.ID
+				if bm.SourceID != nil {
+					targetID = *bm.SourceID
+				}
+				srcLinks := bmLinksMap[targetID]
+				if len(srcLinks) == 0 && bm.URL != "" {
+					srcLinks = []BookmarkEndpoint{{
+						ID:        targetID * -1,
+						URL:       bm.URL,
+						Icon:      "number",
+						IsDefault: true,
+						SortOrder: 1,
+					}}
+				}
+				eps := make([]DashboardItemEndpoint, 0, len(srcLinks))
+				for _, l := range srcLinks {
 					lid := l.ID
 					eps = append(eps, DashboardItemEndpoint{
 						ID:             l.ID,
@@ -238,7 +314,19 @@ func (s *Server) listDashboardItems(userID int64) []DashboardItem {
 				continue
 			}
 		}
-		it.Links = s.listDashboardItemLinks(it.ID, it.URL)
+		if eps, ok := itemLinksMap[it.ID]; ok && len(eps) > 0 {
+			it.Links = eps
+		} else if it.URL != "" {
+			it.Links = []DashboardItemEndpoint{{
+				ID:        it.ID * -1,
+				URL:       it.URL,
+				Icon:      "number",
+				IsDefault: true,
+				SortOrder: 1,
+			}}
+		} else {
+			it.Links = []DashboardItemEndpoint{}
+		}
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -410,16 +411,26 @@ func (s *Store) migrateSQLiteBookmarksHealthCheck() error {
 		return nil
 	}
 
-	tx, err := s.SQL.Begin()
+	// SQLite ignores PRAGMA foreign_keys inside a transaction; pin a single connection and toggle it outside BeginTx.
+	ctx := context.Background()
+	conn, err := s.SQL.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire conn for bookmarks health migration: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`) }()
+
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin bookmarks health migration: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`CREATE TABLE bookmarks_new (
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE bookmarks_new (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		user_id INTEGER NOT NULL DEFAULT 0,
 		source_id INTEGER,
@@ -448,7 +459,7 @@ func (s *Store) migrateSQLiteBookmarksHealthCheck() error {
 	)`); err != nil {
 		return fmt.Errorf("create bookmarks_new: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO bookmarks_new (
+	if _, err := tx.ExecContext(ctx, `INSERT INTO bookmarks_new (
 		id, user_id, source_id, title, url, canonical_url, description, icon_url,
 		is_public, is_pinned, is_locked, pin_source, rating, rating_source, rating_note, rated_at, rated_by,
 		sort_order, health_status, health_code, health_error, last_checked_at, click_count, created_at, updated_at
@@ -459,14 +470,11 @@ func (s *Store) migrateSQLiteBookmarksHealthCheck() error {
 	FROM bookmarks`); err != nil {
 		return fmt.Errorf("copy bookmarks to bookmarks_new: %w", err)
 	}
-	if _, err := tx.Exec(`DROP TABLE bookmarks`); err != nil {
+	if _, err := tx.ExecContext(ctx, `DROP TABLE bookmarks`); err != nil {
 		return fmt.Errorf("drop legacy bookmarks: %w", err)
 	}
-	if _, err := tx.Exec(`ALTER TABLE bookmarks_new RENAME TO bookmarks`); err != nil {
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE bookmarks_new RENAME TO bookmarks`); err != nil {
 		return fmt.Errorf("rename bookmarks_new: %w", err)
-	}
-	if _, err := tx.Exec(`PRAGMA foreign_keys = ON`); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
