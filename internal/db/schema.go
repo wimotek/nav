@@ -35,6 +35,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			default_scope TEXT NOT NULL DEFAULT 'mine',
 			search_include_site INTEGER NOT NULL DEFAULT 1,
 			homepage_template TEXT NOT NULL DEFAULT 'desktop',
+			default_focus_mode INTEGER NOT NULL DEFAULT 0,
 			theme TEXT NOT NULL DEFAULT 'dark',
 			locale TEXT NOT NULL DEFAULT 'zh-CN',
 			oauth_provider TEXT,
@@ -282,6 +283,7 @@ func (s *Store) ensureSQLiteSchema() error {
 		def   string
 	}{
 		{"users", "is_active", "INTEGER NOT NULL DEFAULT 1"},
+		{"users", "default_focus_mode", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "theme", "TEXT NOT NULL DEFAULT 'dark'"},
 		{"users", "locale", "TEXT NOT NULL DEFAULT 'zh-CN'"},
 		{"users", "oauth_provider", "TEXT"},
@@ -489,6 +491,7 @@ func (s *Store) ensureMySQLSchema() error {
 			default_scope VARCHAR(16) NOT NULL DEFAULT 'mine',
 			search_include_site TINYINT(1) NOT NULL DEFAULT 1,
 			homepage_template VARCHAR(32) NOT NULL DEFAULT 'desktop',
+			default_focus_mode TINYINT(1) NOT NULL DEFAULT 0,
 			theme VARCHAR(16) NOT NULL DEFAULT 'dark',
 			locale VARCHAR(16) NOT NULL DEFAULT 'zh-CN',
 			oauth_provider VARCHAR(64) NULL,
@@ -721,6 +724,7 @@ func (s *Store) ensureMySQLSchema() error {
 		col   string
 		def   string
 	}{
+		{"users", "default_focus_mode", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"sessions", "device_note", "VARCHAR(128) NOT NULL DEFAULT ''"},
 		{"groups", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"bookmarks", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},

@@ -190,12 +190,31 @@ export function getNextCycledViewTarget(params: {
   return 'desktop';
 }
 
+export type FocusDesktopTarget = 'focus' | 'desktop';
+
+/**
+ * Determines the next mode when pressing the Focus/Desktop cycle shortcut (default Alt+Q):
+ * - Currently in Workbench Focus Mode -> switch to Desktop Mode
+ * - Otherwise (Desktop, standard Workbench, or Admin/Public) -> enter Workbench Focus Mode
+ */
+export function getNextFocusDesktopTarget(params: {
+  page: string;
+  template: string;
+  workbenchFocusMode: boolean;
+}): FocusDesktopTarget {
+  if (params.page === 'portal' && params.template !== 'desktop' && params.workbenchFocusMode) {
+    return 'desktop';
+  }
+  return 'focus';
+}
+
 // ============================================================
 // Customizable Shortcuts & Gestures Configuration
 // ============================================================
 
 export type ShortcutActionId =
   | 'cycleView'
+  | 'cycleFocusDesktop'
   | 'switchToPublic'
   | 'prevDesktop'
   | 'nextDesktop'
@@ -204,6 +223,8 @@ export type ShortcutActionId =
 export interface ShortcutBindings {
   /** Cycle between Personal Desktop -> Personal Workbench -> Public Browse */
   cycleView: string;
+  /** Enter Focus Mode and cycle between Focus Mode <-> Desktop Mode */
+  cycleFocusDesktop: string;
   switchToPublic: string;
   prevDesktop: string;
   nextDesktop: string;
@@ -233,6 +254,7 @@ export const DEFAULT_NAVIGATION_SHORTCUTS: NavigationShortcutsConfig = {
   enableDesktopDigitKeys: true,
   bindings: {
     cycleView: 'Alt+W',
+    cycleFocusDesktop: 'Alt+Q',
     switchToPublic: 'Alt+P',
     prevDesktop: 'Alt+ArrowLeft',
     nextDesktop: 'Alt+ArrowRight',
@@ -466,6 +488,7 @@ export function normalizeNavigationShortcutsConfig(raw: unknown): NavigationShor
     enableDesktopDigitKeys: obj['enableDesktopDigitKeys'] !== false,
     bindings: {
       cycleView: pickBinding('cycleView', 'switchToWorkbench'),
+      cycleFocusDesktop: pickBinding('cycleFocusDesktop'),
       switchToPublic: pickBinding('switchToPublic'),
       prevDesktop: pickBinding('prevDesktop'),
       nextDesktop: pickBinding('nextDesktop'),

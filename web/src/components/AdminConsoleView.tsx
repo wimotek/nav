@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Bot,
@@ -11,6 +11,7 @@ import {
   Globe,
   KeyRound,
   Laptop,
+  Link2,
   Pencil,
   Play,
   Plus,
@@ -18,9 +19,11 @@ import {
   Send,
   Settings,
   Shield,
+  ShieldCheck,
   Sliders,
   Star,
   Trash2,
+  Unlink,
   UserPlus,
   Users,
   Webhook,
@@ -116,10 +119,18 @@ export function AdminConsoleView({
   const [prefName, setPrefName] = useState(user.display_name);
   const [prefScope, setPrefScope] = useState<ScopeType>(user.default_scope);
   const [prefSearchSite, setPrefSearchSite] = useState(user.search_include_site);
-  const [prefTemplate, setPrefTemplate] = useState<HomepageTemplate>(user.homepage_template);
+  const [prefTemplate, setPrefTemplate] = useState<HomepageTemplate | 'focus'>(
+    user.default_focus_mode ? 'focus' : user.homepage_template,
+  );
   const [prefTheme, setPrefTheme] = useState<'light' | 'dark' | 'system'>(user.theme || 'dark');
   const [prefPassword, setPrefPassword] = useState('');
   const [savingPref, setSavingPref] = useState(false);
+
+  // Wimotek OAuth account link state (Preferences)
+  const [oauthLinking, setOauthLinking] = useState(false);
+  const [oauthUnlinking, setOauthUnlinking] = useState(false);
+  const oauthPopupRef = useRef<Window | null>(null);
+  const oauthPollRef = useRef<number | null>(null);
 
   // Remembered devices / sessions & inline custom device remark editing
   const [sessions, setSessions] = useState<SessionDeviceInfo[]>([]);
@@ -178,9 +189,47 @@ export function AdminConsoleView({
     setPrefName(user.display_name);
     setPrefScope(user.default_scope);
     setPrefSearchSite(user.search_include_site);
-    setPrefTemplate(user.homepage_template);
+    setPrefTemplate(user.default_focus_mode ? 'focus' : user.homepage_template);
     setPrefTheme(user.theme || 'dark');
   }, [user]);
+
+  const stopOAuthLinkPolling = useCallback(() => {
+    if (oauthPollRef.current !== null) {
+      window.clearInterval(oauthPollRef.current);
+      oauthPollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const onMessage = async (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!oauthPopupRef.current || event.source !== oauthPopupRef.current) return;
+      if (event.data?.type === 'OAUTH_LINK_SUCCESS' || event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopOAuthLinkPolling();
+        oauthPopupRef.current = null;
+        setOauthLinking(false);
+        try {
+          const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
+          if (me.user) {
+            onUserUpdated(me.user);
+            toast.success('Wimotek OAuth 账号绑定成功');
+          }
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : '刷新绑定状态失败');
+        }
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopOAuthLinkPolling();
+        oauthPopupRef.current = null;
+        setOauthLinking(false);
+        toast.error(String(event.data.error || 'Wimotek OAuth 绑定失败'));
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      stopOAuthLinkPolling();
+    };
+  }, [onUserUpdated, stopOAuthLinkPolling, toast]);
 
   const loadTabData = useCallback(async () => {
     try {
@@ -248,7 +297,8 @@ export function AdminConsoleView({
           display_name: prefName,
           default_scope: prefScope,
           search_include_site: prefSearchSite,
-          homepage_template: prefTemplate,
+          homepage_template: prefTemplate === 'focus' ? 'focus' : prefTemplate,
+          default_focus_mode: prefTemplate === 'focus',
           theme: prefTheme,
           password: prefPassword.trim() || undefined,
         },
@@ -261,6 +311,54 @@ export function AdminConsoleView({
       toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
       setSavingPref(false);
+    }
+  };
+
+  const handleLinkWimotekOAuth = async () => {
+    setOauthLinking(true);
+    try {
+      const { url } = await apiRequest<{ url: string }>('/api/auth/wimotek/url?mode=link');
+      const popup = window.open(url, 'wimotek_oauth_link_popup', 'width=560,height=680');
+      if (!popup) {
+        setOauthLinking(false);
+        toast.error('浏览器拦截了授权弹窗，请允许弹窗后重试');
+        return;
+      }
+      oauthPopupRef.current = popup;
+      stopOAuthLinkPolling();
+      oauthPollRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        stopOAuthLinkPolling();
+        oauthPopupRef.current = null;
+        setOauthLinking(false);
+        try {
+          const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
+          if (me.user && me.user.oauth_provider === 'wimotek') {
+            onUserUpdated(me.user);
+            toast.success('Wimotek OAuth 账号绑定成功');
+          }
+        } catch {
+          // User closed popup without completing
+        }
+      }, 500);
+    } catch (err) {
+      setOauthLinking(false);
+      toast.error(err instanceof Error ? err.message : '发起 Wimotek OAuth 绑定失败');
+    }
+  };
+
+  const handleUnlinkWimotekOAuth = async () => {
+    setOauthUnlinking(true);
+    try {
+      const res = await apiRequest<{ user: PublicUser }>('/api/me/oauth/wimotek', {
+        method: 'DELETE',
+      });
+      onUserUpdated(res.user);
+      toast.info('已解除 Wimotek OAuth 账号绑定');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '解除绑定失败');
+    } finally {
+      setOauthUnlinking(false);
     }
   };
 
@@ -357,7 +455,7 @@ export function AdminConsoleView({
       if (res.verified) {
         toast.success(`DNS 解析验证通过 (${res.method?.toUpperCase()})，域名已立即生效`);
       } else {
-        toast.warning('尚未检测到匹配的 TXT 或 CNAME 记录，请等待 DNS 传播后重试');
+        toast.warning('尚未检测到指向目标域名的 CNAME 记录，请等待 DNS 传播后重试');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '验证失败');
@@ -754,10 +852,11 @@ export function AdminConsoleView({
                     <select
                       id="pref-tpl"
                       value={prefTemplate}
-                      onChange={(e) => setPrefTemplate(e.target.value as HomepageTemplate)}
+                      onChange={(e) => setPrefTemplate(e.target.value as HomepageTemplate | 'focus')}
                       className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     >
                       <option value="desktop">个人桌面（多桌面切换 + 主题一致搜索）</option>
+                      <option value="focus">专注模式（单分组沉浸工作台 · Alt+Q 循环切换）</option>
                       <option value="command">工作台 (Command Desk)</option>
                       <option value="bento">网格卡片 (Bento Grid)</option>
                       <option value="directory">目录树 (Directory)</option>
@@ -830,6 +929,73 @@ export function AdminConsoleView({
                   </div>
                 </form>
               </section>
+
+              {/* Wimotek OAuth / OIDC Account Linking (only shown when enabled & configured, or already linked) */}
+              {(site?.wimotek_configured || user.oauth_provider === 'wimotek') && (
+                <section
+                  data-testid="wimotek-oauth-link-section"
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 mt-0.5 shrink-0" />
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                          Wimotek OAuth / OIDC 统一账号绑定
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          已启用 Wimotek 统一认证，登录页可直接登录；若您此前使用本地密码注册，也可在此手动关联或解绑 Wimotek 账号。
+                        </p>
+                      </div>
+                    </div>
+                    <div className="shrink-0">
+                      {user.oauth_provider === 'wimotek' ? (
+                        <button
+                          type="button"
+                          disabled={oauthUnlinking}
+                          onClick={handleUnlinkWimotekOAuth}
+                          data-testid="unlink-wimotek-btn"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 whitespace-nowrap disabled:opacity-60"
+                        >
+                          <Unlink className="w-3.5 h-3.5" />
+                          {oauthUnlinking ? '解绑中…' : '解除 Wimotek 绑定'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={oauthLinking || !site?.wimotek_configured}
+                          onClick={handleLinkWimotekOAuth}
+                          data-testid="link-wimotek-btn"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap disabled:opacity-50"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          {oauthLinking ? '等待 Wimotek 授权…' : '绑定 Wimotek 账号'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                    <span>
+                      绑定状态：
+                      {user.oauth_provider === 'wimotek' ? (
+                        <strong className="text-emerald-600 dark:text-emerald-400">已绑定 Wimotek 身份</strong>
+                      ) : (
+                        <strong className="text-slate-700 dark:text-slate-300">未绑定</strong>
+                      )}
+                    </span>
+                    <span>
+                      服务状态：
+                      {site?.wimotek_configured ? (
+                        <strong className="text-emerald-600 dark:text-emerald-400">已就绪</strong>
+                      ) : (
+                        <strong className="text-amber-600 dark:text-amber-400">
+                          {site?.wimotek_oauth_enabled === false ? '管理员已停用' : '待配置服务端 OAuth 凭据'}
+                        </strong>
+                      )}
+                    </span>
+                  </div>
+                </section>
+              )}
 
               {/* Remembered Devices / Active Sessions */}
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
@@ -1015,7 +1181,7 @@ export function AdminConsoleView({
                             </span>
                           ) : (
                             <span className="text-amber-600 dark:text-amber-400 font-medium">
-                              待 DNS 解析验证 · 请在域名服务商添加下方任意一条记录
+                              待 DNS 解析验证 · 只需在域名服务商添加下方 CNAME 记录即可完成校验与访问接入
                             </span>
                           )}
                         </p>
@@ -1039,7 +1205,7 @@ export function AdminConsoleView({
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${domainBusy ? 'animate-spin' : ''}`} />
-                          验证 DNS 解析
+                          验证 CNAME 解析
                         </button>
                         <button
                           type="button"
@@ -1058,37 +1224,18 @@ export function AdminConsoleView({
                       </p>
                     )}
 
-                    {/* DNS Records Configuration Table */}
-                    <div className="overflow-x-auto pt-2">
+                    {/* Primary Required DNS Record: CNAME Only */}
+                    <div className="overflow-x-auto pt-2" data-testid="domain-cname-table">
                       <table className="w-full text-left border-collapse text-xs">
                         <thead>
                           <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
                             <th className="py-2 pr-3 font-medium">记录类型</th>
                             <th className="py-2 pr-3 font-medium">主机记录 (Host)</th>
-                            <th className="py-2 pr-3 font-medium">记录值 (Value / Target)</th>
+                            <th className="py-2 pr-3 font-medium">指向目标 (Target)</th>
                             <th className="py-2 text-right font-medium">复制</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70 font-mono">
-                          <tr>
-                            <td className="py-2.5 pr-3 font-semibold text-blue-700 dark:text-blue-400">TXT</td>
-                            <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
-                              {customDomainInfo.txt_host}
-                            </td>
-                            <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
-                              {customDomainInfo.verification_token}
-                            </td>
-                            <td className="py-2.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => copyText(customDomainInfo.verification_token, 'TXT 验证值')}
-                                className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-sans"
-                              >
-                                <Copy className="w-3 h-3" />
-                                复制
-                              </button>
-                            </td>
-                          </tr>
                           <tr>
                             <td className="py-2.5 pr-3 font-semibold text-indigo-700 dark:text-indigo-400">CNAME</td>
                             <td className="py-2.5 pr-3 text-slate-700 dark:text-slate-200 break-all">
@@ -1111,6 +1258,38 @@ export function AdminConsoleView({
                         </tbody>
                       </table>
                     </div>
+
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      CNAME 同时承担「域名归属校验」与「流量指向本站」两项作用；若未配置 CNAME（或 A 记录）将流量指向本站，浏览器访问该域名无法生效。
+                    </p>
+
+                    {/* Optional Collapsed TXT Fallback for CDN Proxy Flattening */}
+                    <details
+                      data-testid="domain-txt-fallback-details"
+                      className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 px-3.5 py-2.5 text-xs"
+                    >
+                      <summary className="cursor-pointer font-medium text-slate-600 dark:text-slate-300 select-none">
+                        CDN 代理 / CNAME 拉平场景备用 TXT 校验（可选，一般无需配置）
+                      </summary>
+                      <div className="mt-2.5 space-y-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <p>
+                          仅当您开启 Cloudflare 橙云代理等 CDN 导致外部无法直接查到原始 CNAME 记录时，才需添加下方 TXT 记录辅助验证归属（仍需保持反向代理/回源指向本站才能访问）。
+                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-slate-700 dark:text-slate-200">
+                          <span className="break-all">
+                            TXT {customDomainInfo.txt_host} → {customDomainInfo.verification_token}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(customDomainInfo.verification_token, 'TXT 验证值')}
+                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-sans shrink-0"
+                          >
+                            <Copy className="w-3 h-3" />
+                            复制 TXT 值
+                          </button>
+                        </div>
+                      </div>
+                    </details>
                   </div>
                 )}
               </section>
@@ -1512,6 +1691,106 @@ export function AdminConsoleView({
                     />
                     启用 Cloudflare Turnstile 人机防护
                   </label>
+                </div>
+              </div>
+
+              {/* Wimotek OAuth / OIDC Identity Integration (Server-side secret protected) */}
+              <div
+                data-testid="admin-wimotek-oauth-section"
+                className="space-y-3.5 pt-4 border-t border-slate-200 dark:border-slate-800"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Wimotek OAuth / OIDC 统一认证配置
+                    </h2>
+                  </div>
+                  <span
+                    className={`text-xs font-medium ${
+                      settings.wimotek_env_ready
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {settings.wimotek_env_ready ? '服务端凭据已就绪 · 登录页直接展示' : '待配置服务端环境变量'}
+                  </span>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="admin-wimotek-enabled-checkbox"
+                    checked={settings.wimotek_oauth_enabled !== false}
+                    onChange={(e) =>
+                      setSettings({ ...settings, wimotek_oauth_enabled: e.target.checked })
+                    }
+                  />
+                  启用 Wimotek OAuth 登录（开启且环境变量就绪后，登录弹窗直接显示，无需用户先手动绑定）
+                </label>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="set-wimotek-issuer"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Wimotek OIDC Issuer 地址（仅支持 https://）
+                  </label>
+                  <input
+                    id="set-wimotek-issuer"
+                    data-testid="admin-wimotek-issuer-input"
+                    type="url"
+                    value={settings.wimotek_issuer || 'https://auth.wimotek.com'}
+                    onChange={(e) => setSettings({ ...settings, wimotek_issuer: e.target.value })}
+                    placeholder="https://auth.wimotek.com"
+                    className="ergo-input block px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                      回调地址 (Callback / Redirect URI)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText(`${origin}/auth/callback`, 'Wimotek OAuth 回调地址')}
+                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                    >
+                      <Copy className="w-3 h-3" />
+                      复制回调地址
+                    </button>
+                  </div>
+                  <code className="block font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">
+                    {origin}/auth/callback
+                  </code>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>
+                      <code className="font-mono">WIMOTEK_CLIENT_ID</code>：
+                      <strong
+                        className={
+                          settings.wimotek_client_id_configured
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }
+                      >
+                        {settings.wimotek_client_id_configured ? '已配置' : '未配置'}
+                      </strong>
+                    </span>
+                    <span>
+                      <code className="font-mono">WIMOTEK_CLIENT_SECRET</code>：
+                      <strong
+                        className={
+                          settings.wimotek_client_secret_configured
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }
+                      >
+                        {settings.wimotek_client_secret_configured ? '已配置' : '未配置'}
+                      </strong>
+                    </span>
+                    <span>密钥仅通过服务端环境变量读取，不在前端暴露或输入。</span>
+                  </div>
                 </div>
               </div>
 

@@ -22,6 +22,7 @@ import {
 import {
   DEFAULT_NAVIGATION_SHORTCUTS,
   getNextCycledViewTarget,
+  getNextFocusDesktopTarget,
   matchDesktopDigitShortcut,
   matchesShortcutEvent,
   normalizeNavigationShortcutsConfig,
@@ -87,6 +88,7 @@ function NavAppShell() {
 
   const [scope, setScope] = useState<ScopeType>(initialViewPos?.scope ?? 'site');
   const [template, setTemplate] = useState<HomepageTemplate>(initialViewPos?.template ?? 'desktop');
+  // Personal Desktop hides the top bar by default; users can expand it via "显示顶栏"
   const [immersiveMode, setImmersiveMode] = useState<boolean>(
     initialViewPos ? (initialViewPos.template === 'desktop' ? initialViewPos.immersiveMode : false) : true,
   );
@@ -121,7 +123,14 @@ function NavAppShell() {
   const [desktopNavSignal, setDesktopNavSignal] = useState<DesktopNavSignal | null>(null);
   const userIdRef = useRef<number | null>(null);
   userIdRef.current = user?.id ?? null;
+  const lastWorkbenchTemplateRef = useRef<HomepageTemplate>(
+    initialViewPos?.template && initialViewPos.template !== 'desktop' ? initialViewPos.template : 'command',
+  );
+  if (template !== 'desktop') {
+    lastWorkbenchTemplateRef.current = template;
+  }
 
+  // Default to dark theme unless user explicitly chose light
   const [dark, setDark] = useState<boolean>(() => {
     try {
       return localStorage.getItem('nav_theme') !== 'light';
@@ -147,6 +156,7 @@ function NavAppShell() {
     }
   }, []);
 
+  // Sync Tailwind v4 .dark class on <html>
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     try {
@@ -221,6 +231,7 @@ function NavAppShell() {
     }));
   }, []);
 
+  // Persist portal view position whenever user navigates views, scopes, groups, focus mode, or desktops
   useEffect(() => {
     if (!authBootstrapped) return;
     patchPersistedViewPosition(user?.id ?? null, {
@@ -312,6 +323,7 @@ function NavAppShell() {
       });
       applyResolvedViewPosition(resolvedPos);
 
+      // Check real Host header custom domain routing when landing on root without explicit ?domain=
       const parsed = parseInitialRoute();
       if (!parsed.queryDomain && parsed.page === 'portal' && meRes.site.initialized) {
         try {
@@ -351,7 +363,7 @@ function NavAppShell() {
     try {
       await refreshNavData();
     } catch {
-      // Non-fatal
+      // Non-fatal: keep login completion responsive
     }
     if (page === 'setup') {
       navigateTo('portal');
@@ -419,13 +431,15 @@ function NavAppShell() {
     setTemplate('desktop');
     setScope(user ? 'mine' : 'site');
     setImmersiveMode(true);
+    setWorkbenchFocusMode(false);
   }, [navigateTo, user]);
 
   const handleSwitchToWorkbench = useCallback(() => {
     navigateTo('portal');
-    setTemplate('command');
+    setTemplate(lastWorkbenchTemplateRef.current);
     setScope(user ? 'mine' : 'site');
     setImmersiveMode(false);
+    setWorkbenchFocusMode(false);
   }, [navigateTo, user]);
 
   const handleSwitchToPublic = useCallback(() => {
@@ -433,7 +447,26 @@ function NavAppShell() {
     setTemplate('command');
     setScope('site');
     setImmersiveMode(false);
+    setWorkbenchFocusMode(false);
   }, [navigateTo]);
+
+  const handleCycleFocusDesktop = useCallback(() => {
+    const next = getNextFocusDesktopTarget({
+      page,
+      template,
+      workbenchFocusMode,
+    });
+    if (next === 'desktop') {
+      handleSwitchToDesktop();
+    } else {
+      navigateTo('portal');
+      const targetTpl = template !== 'desktop' ? template : lastWorkbenchTemplateRef.current;
+      setTemplate(targetTpl);
+      setScope(user ? 'mine' : 'site');
+      setImmersiveMode(false);
+      setWorkbenchFocusMode(true);
+    }
+  }, [page, template, workbenchFocusMode, handleSwitchToDesktop, navigateTo, user]);
 
   const handleCycleView = useCallback(() => {
     const next = getNextCycledViewTarget({
@@ -460,7 +493,7 @@ function NavAppShell() {
     try {
       const res = await apiRequest<{ user?: PublicUser }>('/api/me', {
         method: 'PUT',
-        body: { homepage_template: nextTpl },
+        body: { homepage_template: nextTpl, default_focus_mode: false },
       });
       safeUpdateUser(res.user);
       const labelMap: Record<HomepageTemplate, string> = {
@@ -471,6 +504,23 @@ function NavAppShell() {
         compact: t(locale, 'templateCompact'),
       };
       toast.success(`已将「${labelMap[nextTpl]}」设为默认显示`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存默认显示失败');
+    }
+  };
+
+  const handleSetDefaultFocusMode = async () => {
+    if (!user) {
+      setAuthModalOpen(true);
+      return;
+    }
+    try {
+      const res = await apiRequest<{ user?: PublicUser }>('/api/me', {
+        method: 'PUT',
+        body: { homepage_template: 'focus', default_focus_mode: true },
+      });
+      safeUpdateUser(res.user);
+      toast.success('已将「专注模式」设为默认首页');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存默认显示失败');
     }
@@ -498,7 +548,7 @@ function NavAppShell() {
       setShortcutsConfig(normalized);
       localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(normalized));
     } catch {
-      // ignore
+      // ignore invalid remote payload
     }
   }, []);
 
@@ -508,7 +558,7 @@ function NavAppShell() {
     try {
       localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(normalized));
     } catch {
-      // ignore
+      // ignore storage failure
     }
     if (user) {
       setSavingShortcuts(true);
@@ -530,6 +580,7 @@ function NavAppShell() {
     setShortcutsModalOpen(false);
   };
 
+  // Global customizable keyboard shortcuts for Desktop / Workbench / Public Browser switching
   useEffect(() => {
     if (!shortcutsConfig.enabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -553,6 +604,11 @@ function NavAppShell() {
       if (matchesShortcutEvent(shortcutsConfig.bindings.cycleView, e)) {
         e.preventDefault();
         handleCycleView();
+        return;
+      }
+      if (matchesShortcutEvent(shortcutsConfig.bindings.cycleFocusDesktop, e)) {
+        e.preventDefault();
+        handleCycleFocusDesktop();
         return;
       }
       if (matchesShortcutEvent(shortcutsConfig.bindings.switchToPublic, e)) {
@@ -596,6 +652,7 @@ function NavAppShell() {
     page,
     template,
     handleCycleView,
+    handleCycleFocusDesktop,
     handleSwitchToDesktop,
     handleSwitchToPublic,
   ]);
@@ -617,6 +674,7 @@ function NavAppShell() {
       {!hideChrome && (
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm">
           <div className="w-full px-4 sm:px-6 lg:px-8 xl:px-10 h-14 flex items-center justify-between gap-6">
+            {/* Zone 1: Single-line Brand Wordmark */}
             <button
               type="button"
               onClick={() => navigateTo('portal')}
@@ -625,6 +683,7 @@ function NavAppShell() {
               {site?.site_name || 'nav'}
             </button>
 
+            {/* Zone 2: 4 Clean Single-Line Nav Links */}
             <nav aria-label="Main Navigation" className="hidden md:flex items-center gap-6 text-sm font-medium">
               <button
                 type="button"
@@ -678,6 +737,7 @@ function NavAppShell() {
               </button>
             </nav>
 
+            {/* Zone 3: Shortcuts, Theme, Language & Primary Account Action */}
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
@@ -741,6 +801,7 @@ function NavAppShell() {
             </div>
           </div>
 
+          {/* Mobile compact secondary nav row */}
           <nav
             aria-label="Mobile Navigation"
             className="md:hidden border-t border-slate-100 dark:border-slate-800 px-4 py-1.5 flex items-center justify-around text-xs font-medium"
@@ -811,6 +872,7 @@ function NavAppShell() {
             scope={scope}
             template={template}
             defaultTemplate={user ? normalizeTemplateSafe(user.homepage_template) : null}
+            defaultFocusMode={Boolean(user?.default_focus_mode)}
             immersiveMode={immersiveMode}
             workbenchFocusMode={workbenchFocusMode}
             searchIncludeSite={searchIncludeSite}
@@ -827,6 +889,7 @@ function NavAppShell() {
             onChangeScope={setScope}
             onChangeTemplate={handleChangeTemplate}
             onSetDefaultTemplate={handleSetDefaultTemplate}
+            onSetDefaultFocusMode={handleSetDefaultFocusMode}
             onToggleImmersive={() => setImmersiveMode((v) => !v)}
             onUserUpdated={safeUpdateUser}
             onToggleSearchIncludeSite={handleToggleSearchIncludeSite}
@@ -877,6 +940,8 @@ function NavAppShell() {
             onUserUpdated={(nextUser) => {
               const prevDefaultScope = user?.default_scope;
               const prevDefaultTpl = user?.homepage_template;
+              const prevDefaultFocus = Boolean(user?.default_focus_mode);
+              const nextDefaultFocus = Boolean(nextUser.default_focus_mode);
               safeUpdateUser(nextUser);
               if (nextUser.default_scope !== prevDefaultScope) {
                 setScope(nextUser.default_scope);
@@ -884,22 +949,35 @@ function NavAppShell() {
               if (nextUser.homepage_template !== prevDefaultTpl) {
                 setTemplate(normalizeTemplateSafe(nextUser.homepage_template));
               }
+              if (nextDefaultFocus !== prevDefaultFocus) {
+                setWorkbenchFocusMode(nextDefaultFocus);
+                if (nextDefaultFocus) {
+                  const safeTpl = normalizeTemplateSafe(nextUser.homepage_template);
+                  setTemplate(safeTpl !== 'desktop' ? safeTpl : 'command');
+                  setImmersiveMode(false);
+                }
+              }
               setSearchIncludeSite(nextUser.search_include_site);
             }}
             onSiteUpdated={(updated) => {
-              setSite((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      site_name: updated.site_name,
-                      site_tagline: updated.site_tagline,
-                      registration_enabled: updated.registration_enabled,
-                      remember_login_days: updated.remember_login_days,
-                      turnstile_enabled: updated.turnstile_enabled,
-                      turnstile_site_key: updated.turnstile_site_key,
-                    }
-                  : prev,
-              );
+              setSite((prev) => {
+                if (!prev) return prev;
+                const envReady = updated.wimotek_env_ready ?? prev.wimotek_env_ready;
+                const oauthEnabled = updated.wimotek_oauth_enabled !== false;
+                return {
+                  ...prev,
+                  site_name: updated.site_name,
+                  site_tagline: updated.site_tagline,
+                  registration_enabled: updated.registration_enabled,
+                  remember_login_days: updated.remember_login_days,
+                  turnstile_enabled: updated.turnstile_enabled,
+                  turnstile_site_key: updated.turnstile_site_key,
+                  wimotek_oauth_enabled: oauthEnabled,
+                  wimotek_issuer: updated.wimotek_issuer || prev.wimotek_issuer,
+                  wimotek_env_ready: envReady,
+                  wimotek_configured: Boolean(oauthEnabled && envReady),
+                };
+              });
             }}
             onThemeChange={handleApplyThemePref}
             onVisitCustomDomain={visitCustomDomain}

@@ -194,7 +194,12 @@ export function getInitialHydratedViewPosition(
  */
 export function resolveBootstrappedViewPosition(params: {
   stored: StoredViewPositionMap;
-  user: { id: number; default_scope: ScopeType; homepage_template: string } | null;
+  user: {
+    id: number;
+    default_scope: ScopeType;
+    homepage_template: string;
+    default_focus_mode?: boolean;
+  } | null;
 }): PersistedViewPosition {
   const { stored, user } = params;
   const userKey = getViewPositionUserKey(user?.id);
@@ -214,10 +219,19 @@ export function resolveBootstrappedViewPosition(params: {
 
   if (user) {
     const tpl = normalizeTemplateSafe(user.homepage_template);
+    if (user.default_focus_mode) {
+      return createDefaultViewPosition({
+        template: tpl !== 'desktop' ? tpl : 'command',
+        scope: normalizeScopeSafe(user.default_scope),
+        immersiveMode: false,
+        workbenchFocusMode: true,
+      });
+    }
     return createDefaultViewPosition({
       template: tpl,
       scope: normalizeScopeSafe(user.default_scope),
       immersiveMode: tpl === 'desktop',
+      workbenchFocusMode: false,
     });
   }
 

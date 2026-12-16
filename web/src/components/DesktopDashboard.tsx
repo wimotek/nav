@@ -1160,11 +1160,12 @@ export function DesktopDashboard({
             data-testid="desktop-wallpaper-image"
             src={activeWallpaperSrc}
             alt=""
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => {
               if (showCustomWallpaper) setCustomWallpaperBroken(true);
             }}
-            className="absolute inset-0 w-full h-full object-cover transition-all duration-500"
+            className="absolute inset-0 w-full h-full object-cover"
             style={
               blurPx > 0
                 ? { filter: `blur(${blurPx}px)`, transform: 'scale(1.06)' }
@@ -1214,10 +1215,10 @@ export function DesktopDashboard({
                 else onChangeTemplate('command');
               }}
               title="点击一键切换到工作台（分类书签与分组管理）"
-              className={`group/wb inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-all whitespace-nowrap ${
+              className={`group/wb inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium backdrop-blur-xs border transition-colors whitespace-nowrap ${
                 isLightBackdrop
-                  ? 'bg-white/85 border-slate-200/90 text-slate-600 hover:bg-white hover:border-blue-400 hover:text-blue-700 shadow-xs'
-                  : 'bg-slate-900/70 border-white/12 text-slate-300 hover:bg-slate-900/90 hover:border-blue-400/50 hover:text-white shadow-xs'
+                  ? 'bg-white/90 border-slate-200/90 text-slate-600 hover:bg-white hover:border-blue-400 hover:text-blue-700 shadow-xs'
+                  : 'bg-slate-900/82 border-white/12 text-slate-300 hover:bg-slate-900/95 hover:border-blue-400/50 hover:text-white shadow-xs'
               }`}
             >
               <Monitor className="w-3.5 h-3.5 opacity-80 shrink-0" />
@@ -1325,10 +1326,10 @@ export function DesktopDashboard({
               <div className="relative w-full" data-testid="desktop-search-container">
                 <form
                   onSubmit={handleSearchSubmit}
-                  className={`flex items-center rounded-2xl border backdrop-blur-xl transition-all ${
+                  className={`flex items-center rounded-2xl border backdrop-blur-xs transition-colors ${
                     isLightBackdrop
-                      ? 'bg-white/92 border-slate-200/90 text-slate-900 shadow-[0_8px_28px_rgba(15,23,42,0.06)] focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20'
-                      : 'bg-slate-900/75 border-white/12 text-slate-100 shadow-[0_12px_36px_rgba(0,0,0,0.36)] focus-within:border-blue-400/60 focus-within:ring-2 focus-within:ring-blue-500/25'
+                      ? 'bg-white/95 border-slate-200/90 text-slate-900 shadow-[0_8px_24px_rgba(15,23,42,0.06)] focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20'
+                      : 'bg-slate-900/88 border-white/12 text-slate-100 shadow-[0_10px_28px_rgba(0,0,0,0.34)] focus-within:border-blue-400/60 focus-within:ring-2 focus-within:ring-blue-500/25'
                   }`}
                 >
                   <select
@@ -1478,14 +1479,14 @@ export function DesktopDashboard({
             ))}
           </div>
         ) : (
-          /* Animated Multi-Desktop Horizontal Slide Container */
-          <AnimatePresence mode="wait" initial={false}>
+          /* Lightweight Multi-Desktop Switch Container */
+          <AnimatePresence mode="popLayout" initial={false}>
             <motion.div
               key={activeDesktopId}
-              initial={{ opacity: 0, x: slideDirection * 32 }}
+              initial={{ opacity: 0, x: slideDirection * 18 }}
               animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: slideDirection * -32 }}
-              transition={{ type: 'spring', stiffness: 360, damping: 32, mass: 0.85 }}
+              exit={{ opacity: 0, x: slideDirection * -18 }}
+              transition={{ duration: 0.14, ease: 'easeOut' }}
               className="w-full flex justify-center"
             >
               {filteredItems.length === 0 ? (
@@ -1577,12 +1578,12 @@ export function DesktopDashboard({
                           setDraggedId(null);
                           setDragOverId(null);
                         }}
-                        className={`w-full ${reorderMode ? 'h-[96px]' : tileHeightClass} group relative hover:z-30 focus-within:z-30 rounded-2xl overflow-visible transition-all duration-200 ${
+                        className={`w-full ${reorderMode ? 'h-[96px]' : tileHeightClass} group relative hover:z-30 focus-within:z-30 rounded-2xl overflow-visible transition-[transform,border-color,background-color,box-shadow] duration-150 ${
                           styleCfg.cardClass
                         } ${
                           reorderMode
                             ? 'cursor-grab active:cursor-grabbing ring-1 ring-blue-400/40'
-                            : 'hover:-translate-y-0.5 hover:shadow-[0_14px_32px_rgba(2,6,23,0.28)]'
+                            : 'hover:-translate-y-0.5 hover:shadow-[0_10px_24px_rgba(2,6,23,0.24)]'
                         } ${isDragging ? 'opacity-45 scale-[0.98]' : ''} ${
                           isDropTarget ? 'ring-2 ring-blue-400 scale-[1.02]' : ''
                         }`}
@@ -1596,6 +1597,8 @@ export function DesktopDashboard({
                               <img
                                 src={item.icon_url}
                                 alt={item.title}
+                                loading="lazy"
+                                decoding="async"
                                 referrerPolicy="no-referrer"
                                 className={`w-7 h-7 rounded-lg object-cover shrink-0 ${styleCfg.iconBgClass}`}
                               />
@@ -1741,6 +1744,8 @@ export function DesktopDashboard({
                                 <img
                                   src={item.icon_url}
                                   alt={item.title}
+                                  loading="lazy"
+                                  decoding="async"
                                   referrerPolicy="no-referrer"
                                   className="w-full h-full rounded-lg object-cover"
                                 />
@@ -1818,10 +1823,10 @@ export function DesktopDashboard({
           className="fixed bottom-[74px] sm:bottom-5 left-1/2 -translate-x-1/2 z-30 flex items-center"
         >
           <div
-            className={`relative flex items-center gap-2 px-3.5 py-2 rounded-full backdrop-blur-xl border shadow-2xl transition-colors ${
+            className={`relative flex items-center gap-2 px-3.5 py-2 rounded-full backdrop-blur-sm border shadow-xl transition-colors ${
               isLightBackdrop
-                ? 'bg-white/90 border-slate-200/90 text-slate-800 shadow-[0_12px_32px_rgba(15,23,42,0.12)]'
-                : 'bg-slate-900/82 border-white/15 text-slate-100 shadow-[0_14px_40px_rgba(0,0,0,0.5)]'
+                ? 'bg-white/94 border-slate-200/90 text-slate-800 shadow-[0_10px_28px_rgba(15,23,42,0.12)]'
+                : 'bg-slate-900/90 border-white/15 text-slate-100 shadow-[0_12px_32px_rgba(0,0,0,0.45)]'
             }`}
           >
             {/* Active desktop label */}

@@ -74,6 +74,7 @@ interface PortalWorkspaceProps {
   scope: ScopeType;
   template: HomepageTemplate;
   defaultTemplate: HomepageTemplate | null;
+  defaultFocusMode?: boolean;
   immersiveMode: boolean;
   workbenchFocusMode?: boolean;
   rememberedFocusGroupId?: number | null;
@@ -93,6 +94,7 @@ interface PortalWorkspaceProps {
   onChangeScope: (scope: ScopeType) => void;
   onChangeTemplate: (tpl: HomepageTemplate) => void;
   onSetDefaultTemplate: (tpl: HomepageTemplate) => Promise<void>;
+  onSetDefaultFocusMode?: () => Promise<void>;
   onToggleImmersive: () => void;
   onToggleWorkbenchFocus?: (enabled: boolean) => void;
   onUserUpdated: (user: PublicUser) => void;
@@ -119,6 +121,7 @@ export function PortalWorkspace({
   scope,
   template,
   defaultTemplate,
+  defaultFocusMode = false,
   immersiveMode,
   workbenchFocusMode = false,
   rememberedFocusGroupId = null,
@@ -134,6 +137,7 @@ export function PortalWorkspace({
   onChangeScope,
   onChangeTemplate,
   onSetDefaultTemplate,
+  onSetDefaultFocusMode,
   onToggleImmersive,
   onToggleWorkbenchFocus,
   onUserUpdated,
@@ -503,18 +507,52 @@ export function PortalWorkspace({
     return orderedGroupTree.filter((row) => row.ancestorIds.every((aid) => expandedSet.has(aid)));
   }, [orderedGroupTree, expandedTreeIds]);
 
-  // Cumulative subtree bookmark counts so parent categories (e.g., 跨境电商, AI) show total items including subcategories
-  const groupSubtreeCountMap = useMemo(() => {
-    const map = new Map<number, number>();
+  // Linear O(G + B) direct & subtree bookmark count maps (eliminates O(G^3) & per-row filtering)
+  const { directGroupCountMap, groupSubtreeCountMap } = useMemo(() => {
+    const directMap = new Map<number, number>();
+    const bookmarkIndicesByGroup = new Map<number, number[]>();
+    const childrenMap = new Map<number, number[]>();
+
     for (const g of activeGroups) {
-      const ids = getDescendantGroupIds(activeGroups, g.id);
-      let count = 0;
-      for (const b of activeBookmarks) {
-        if (b.group_ids.some((gid) => ids.has(gid))) count += 1;
+      if (g.parent_id !== null) {
+        const list = childrenMap.get(g.parent_id) ?? [];
+        list.push(g.id);
+        childrenMap.set(g.parent_id, list);
       }
-      map.set(g.id, count);
     }
-    return map;
+
+    activeBookmarks.forEach((b, idx) => {
+      for (const gid of b.group_ids) {
+        directMap.set(gid, (directMap.get(gid) ?? 0) + 1);
+        const list = bookmarkIndicesByGroup.get(gid) ?? [];
+        list.push(idx);
+        bookmarkIndicesByGroup.set(gid, list);
+      }
+    });
+
+    const subtreeMap = new Map<number, number>();
+    const visited = new Set<number>();
+    const collectSet = (gid: number): Set<number> => {
+      const set = new Set<number>(bookmarkIndicesByGroup.get(gid) ?? []);
+      if (visited.has(gid)) return set;
+      visited.add(gid);
+      const kids = childrenMap.get(gid) ?? [];
+      for (const kid of kids) {
+        const kidSet = collectSet(kid);
+        for (const bi of kidSet) set.add(bi);
+      }
+      subtreeMap.set(gid, set.size);
+      return set;
+    };
+
+    for (const g of activeGroups) {
+      if (!subtreeMap.has(g.id)) {
+        visited.clear();
+        collectSet(g.id);
+      }
+    }
+
+    return { directGroupCountMap: directMap, groupSubtreeCountMap: subtreeMap };
   }, [activeGroups, activeBookmarks]);
 
   const groupHasChildrenSet = useMemo(() => {
@@ -1216,12 +1254,22 @@ export function PortalWorkspace({
     }
     const sections: Array<{ group: ResolvedGroup; items: ResolvedBookmark[] }> = [];
     const assigned = new Set<string>();
+    const byGroupId = new Map<number, ResolvedBookmark[]>();
+    for (const b of visibleBookmarks) {
+      for (const gid of b.group_ids) {
+        const list = byGroupId.get(gid) ?? [];
+        list.push(b);
+        byGroupId.set(gid, list);
+      }
+    }
 
     for (const { group } of orderedGroupTree) {
-      const items = visibleBookmarks.filter((b) => b.group_ids.includes(group.id));
+      const items = byGroupId.get(group.id) ?? [];
       if (items.length > 0 || group.is_mounted) {
         sections.push({ group, items });
-        items.forEach((b) => assigned.add(`${b.id}:${b.is_projected ? 'p' : 'o'}`));
+        for (const b of items) {
+          assigned.add(`${b.id}:${b.is_projected ? 'p' : 'o'}`);
+        }
       }
     }
 
@@ -1259,7 +1307,7 @@ export function PortalWorkspace({
         isDarkTheme={isDarkTheme}
         siteBookmarks={siteBookmarks}
         mineBookmarks={mineBookmarks}
-        isDefaultView={defaultTemplate === 'desktop'}
+        isDefaultView={defaultTemplate === 'desktop' && !defaultFocusMode}
         immersiveMode={immersiveMode}
         shortcutsConfig={shortcutsConfig}
         desktopNavSignal={desktopNavSignal}
@@ -1288,7 +1336,8 @@ export function PortalWorkspace({
   // Clear layout differentiation: Directory & Compact use a left group tree sidebar; Command & Bento use full-width horizontal group tabs!
   const showSidebarTree = !isFocusMode && (template === 'directory' || template === 'compact') && orderedGroupTree.length > 0;
   const showHorizontalGroupTabs = !isFocusMode && (template === 'command' || template === 'bento') && orderedGroupTree.length > 0;
-  const isCurrentDefault = Boolean(user && defaultTemplate === template);
+  const isCurrentDefault = Boolean(user && !defaultFocusMode && defaultTemplate === template);
+  const focusCycleKey = shortcutsConfig?.bindings.cycleFocusDesktop || 'Alt+Q';
 
   return (
     <div
@@ -1334,6 +1383,9 @@ export function PortalWorkspace({
           onSelectGroup={(groupId) => onSelectGroup(groupId)}
           onChangeScope={onChangeScope}
           onExitFocusMode={() => onToggleWorkbenchFocus?.(false)}
+          isDefaultFocus={Boolean(user && defaultFocusMode)}
+          onSetDefaultFocus={onSetDefaultFocusMode ? () => void onSetDefaultFocusMode() : undefined}
+          focusShortcut={focusCycleKey}
         />
       ) : (
         /* Streamlined 2-Row Workspace Control Header */
@@ -1421,11 +1473,14 @@ export function PortalWorkspace({
                 type="button"
                 data-testid="workbench-focus-enter-btn"
                 onClick={() => onToggleWorkbenchFocus(true)}
-                title="隐藏顶栏与导航，仅专注查看一个分组"
+                title={`隐藏顶栏与导航，仅专注查看一个分组（${focusCycleKey} 与桌面模式循环切换）`}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
                 <Maximize2 className="w-3.5 h-3.5" />
                 <span>专注模式</span>
+                <kbd className="hidden sm:inline text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                  {focusCycleKey}
+                </kbd>
               </button>
             )}
 
@@ -1738,7 +1793,7 @@ export function PortalWorkspace({
 
             <div className="pt-1 space-y-0.5 max-h-[calc(100vh-14rem)] overflow-y-auto">
               {visibleSidebarTreeRows.map(({ group, depth, hasChildren }) => {
-                const count = activeBookmarks.filter((b) => b.group_ids.includes(group.id)).length;
+                const count = directGroupCountMap.get(group.id) ?? 0;
                 const isSelected = selectedGroupId === group.id;
                 const isExpanded = expandedTreeIds.includes(group.id);
                 return (
@@ -1884,6 +1939,8 @@ export function PortalWorkspace({
                       <img
                         src={bm.icon_url}
                         alt={bm.title}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-6 h-6 rounded object-cover"
                       />

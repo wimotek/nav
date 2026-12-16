@@ -17,6 +17,7 @@ interface ShortcutGestureModalProps {
 
 const ACTION_ROWS: Array<{ id: ShortcutActionId; label: string; hint: string }> = [
   { id: 'cycleView', label: '循环切换视图', hint: '在「个人桌面 → 个人工作台 → 公共浏览」之间循环切换' },
+  { id: 'cycleFocusDesktop', label: '专注模式 / 桌面循环切换', hint: '一键进入专注模式，再次按下在专注模式与桌面模式间循环切换' },
   { id: 'switchToPublic', label: '直达公共浏览', hint: '一键浏览全站公开企业导航与推荐资源' },
   { id: 'prevDesktop', label: '上一个个人桌面', hint: '在多个自定义桌面之间向左切换' },
   { id: 'nextDesktop', label: '下一个个人桌面', hint: '在多个自定义桌面之间向右切换' },

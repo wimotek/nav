@@ -142,22 +142,25 @@ func (s *Server) handleVerifyMyDomain(w http.ResponseWriter, r *http.Request) {
 	}
 
 	verified := false
+	method := ""
 	detail := ""
-	if txts, err := net.LookupTXT(dom.TXTHost); err == nil {
-		for _, t := range txts {
-			if strings.TrimSpace(t) == dom.VerificationToken {
-				verified = true
-				detail = "TXT 校验记录匹配成功"
-				break
-			}
+	if cname, err := net.LookupCNAME(dom.Domain); err == nil {
+		clean := strings.TrimRight(strings.ToLower(cname), ".")
+		if clean == dom.CNAMETarget {
+			verified = true
+			method = "cname"
+			detail = "CNAME 已正确指向 " + dom.CNAMETarget
 		}
 	}
 	if !verified {
-		if cname, err := net.LookupCNAME(dom.Domain); err == nil {
-			clean := strings.TrimRight(strings.ToLower(cname), ".")
-			if clean == dom.CNAMETarget {
-				verified = true
-				detail = "CNAME 已正确指向 " + dom.CNAMETarget
+		if txts, err := net.LookupTXT(dom.TXTHost); err == nil {
+			for _, t := range txts {
+				if strings.TrimSpace(t) == dom.VerificationToken {
+					verified = true
+					method = "txt"
+					detail = "TXT 校验记录匹配成功"
+					break
+				}
 			}
 		}
 	}
@@ -171,7 +174,7 @@ func (s *Server) handleVerifyMyDomain(w http.ResponseWriter, r *http.Request) {
 			return e
 		})
 	} else {
-		detail = fmt.Sprintf("未检测到匹配的 TXT (%s) 或 CNAME (%s) 记录", dom.VerificationToken, dom.CNAMETarget)
+		detail = fmt.Sprintf("未检测到指向 %s 的 CNAME 记录（如正在使用 CDN 代理，也可在高级选项中配置 TXT 记录验证）", dom.CNAMETarget)
 		_ = s.store.WithWriteLock(func() error {
 			_, e := s.store.SQL.Exec(
 				`UPDATE custom_domains SET last_checked_at = ?, last_error = ?, updated_at = ? WHERE user_id = ?`,
@@ -182,6 +185,7 @@ func (s *Server) handleVerifyMyDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"verified": verified,
+		"method":   method,
 		"detail":   detail,
 		"domain":   s.getUserDomain(ctx.User.ID),
 	})
@@ -697,7 +701,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		"site_name": true, "site_tagline": true, "issuer_url": true,
 		"registration_enabled": true, "free_user_limit": true, "remember_login_days": true, "allow_lan_probe": true,
 		"audit_retention_days": true, "audit_max_rows": true, "backup_retention_count": true,
-		"turnstile_enabled": true, "turnstile_site_key": true, "quotas": true,
+		"turnstile_enabled": true, "turnstile_site_key": true,
+		"wimotek_oauth_enabled": true, "wimotek_issuer": true,
+		"quotas": true,
 	}
 	kv := map[string]string{}
 	for k, v := range req {
@@ -719,6 +725,24 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				}
 			}
 			kv[k] = strconv.Itoa(days)
+		} else if k == "wimotek_issuer" {
+			kv[k] = sanitizeWimotekIssuer(fmt.Sprintf("%v", v), s.cfg.WimotekIssuer)
+		} else if k == "wimotek_oauth_enabled" {
+			switch tv := v.(type) {
+			case bool:
+				if tv {
+					kv[k] = "true"
+				} else {
+					kv[k] = "false"
+				}
+			default:
+				sVal := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v)))
+				if sVal == "false" || sVal == "0" {
+					kv[k] = "false"
+				} else {
+					kv[k] = "true"
+				}
+			}
 		} else {
 			kv[k] = fmt.Sprintf("%v", v)
 		}
@@ -726,8 +750,8 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	_ = s.setSettingKV(kv)
 	updated := s.getSiteSettings()
 	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.settings_updated", "site_settings", "global",
-		fmt.Sprintf("更新站点设置与套餐配额 (注册=%v, Free上限=%d, 免登录=%s)",
-			updated.RegistrationEnabled, updated.FreeUserLimit, formatRememberLoginLabel(updated.RememberLoginDays)),
+		fmt.Sprintf("更新站点设置与套餐配额 (注册=%v, Free上限=%d, 免登录=%s, WimotekOAuth=%v)",
+			updated.RegistrationEnabled, updated.FreeUserLimit, formatRememberLoginLabel(updated.RememberLoginDays), updated.WimotekOAuthEnabled),
 		clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
 }

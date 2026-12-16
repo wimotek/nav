@@ -56,7 +56,7 @@ function getHostname(url: string): string {
   }
 }
 
-export function BookmarkCard({
+export const BookmarkCard = React.memo(function BookmarkCard({
   bookmark,
   template,
   locale,
@@ -432,6 +432,8 @@ export function BookmarkCard({
           <img
             src={bookmark.icon_url}
             alt={bookmark.title}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="w-5 h-5 rounded object-cover shrink-0 bg-slate-100 dark:bg-slate-800"
           />
@@ -503,7 +505,7 @@ export function BookmarkCard({
           e.preventDefault();
           onDrop?.(bookmark.id);
         }}
-        className={`group relative hover:z-30 focus-within:z-30 flex items-center justify-between gap-3.5 px-4 py-3 rounded-xl border transition-all duration-150 ${
+        className={`group relative hover:z-30 focus-within:z-30 flex items-center justify-between gap-3.5 px-4 py-3 rounded-xl border transition-colors duration-150 ${
           isUnreachable
             ? 'bg-red-50/40 dark:bg-red-950/15 border-red-200 dark:border-red-900/70'
             : isDegraded
@@ -526,6 +528,8 @@ export function BookmarkCard({
             <img
               src={bookmark.icon_url}
               alt={bookmark.title}
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-7 h-7 rounded-md object-cover"
             />
@@ -605,7 +609,7 @@ export function BookmarkCard({
           e.preventDefault();
           onDrop?.(bookmark.id);
         }}
-        className={`group relative hover:z-30 focus-within:z-30 flex flex-col justify-between rounded-2xl border p-5 gap-4 transition-all duration-200 ${
+        className={`group relative hover:z-30 focus-within:z-30 flex flex-col justify-between rounded-2xl border p-5 gap-4 transition-[border-color,box-shadow,transform] duration-150 ${
           isUnreachable
             ? 'bg-red-50/40 dark:bg-red-950/15 border-red-200 dark:border-red-900/70'
             : isDegraded
@@ -627,6 +631,8 @@ export function BookmarkCard({
               <img
                 src={bookmark.icon_url}
                 alt={bookmark.title}
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="w-8 h-8 rounded-lg object-cover"
               />
@@ -721,7 +727,7 @@ export function BookmarkCard({
         e.preventDefault();
         onDrop?.(bookmark.id);
       }}
-      className={`group relative hover:z-30 focus-within:z-30 flex flex-col justify-between rounded-xl border p-4 gap-3 transition-all duration-150 ${
+      className={`group relative hover:z-30 focus-within:z-30 flex flex-col justify-between rounded-xl border p-4 gap-3 transition-[border-color,box-shadow] duration-150 ${
         isUnreachable
           ? 'bg-red-50/40 dark:bg-red-950/15 border-red-200 dark:border-red-900/70'
           : isDegraded
@@ -741,6 +747,8 @@ export function BookmarkCard({
           <img
             src={bookmark.icon_url}
             alt={bookmark.title}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="w-7 h-7 rounded-md object-cover"
           />
@@ -808,4 +816,4 @@ export function BookmarkCard({
       {renderQuickRatePopover()}
     </div>
   );
-}
+});

@@ -207,7 +207,7 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         </div>
 
         <div className="p-5 space-y-4">
-          {/* Only show Wimotek OAuth / OIDC SSO button when server credentials are configured */}
+          {/* Wimotek OAuth / OIDC SSO login option (only shown when enabled and server credentials are configured) */}
           {site?.wimotek_configured && (
             <>
               <button

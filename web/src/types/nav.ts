@@ -221,6 +221,7 @@ export interface PublicUser {
   default_scope: ScopeType;
   search_include_site: boolean;
   homepage_template: HomepageTemplate;
+  default_focus_mode?: boolean;
   theme: 'light' | 'dark' | 'system';
   locale: Locale;
   oauth_provider: string | null;
@@ -244,6 +245,9 @@ export interface SiteInfo {
   turnstile_site_key: string;
   initialized: boolean;
   wimotek_configured: boolean;
+  wimotek_env_ready?: boolean;
+  wimotek_oauth_enabled?: boolean;
+  wimotek_issuer?: string;
   wimotek_redirect_uri: string;
 }
 
@@ -263,6 +267,11 @@ export interface SiteSettings {
   db_driver: 'sqlite3' | 'mysql';
   cache_driver: 'sql' | 'redis';
   redis_url: string;
+  wimotek_oauth_enabled: boolean;
+  wimotek_issuer: string;
+  wimotek_env_ready?: boolean;
+  wimotek_client_id_configured?: boolean;
+  wimotek_client_secret_configured?: boolean;
   initialized: boolean;
   quotas: PlanQuotas;
 }

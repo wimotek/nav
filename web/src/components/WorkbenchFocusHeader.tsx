@@ -9,6 +9,7 @@ import {
   Layers,
   Link2,
   Minimize2,
+  Star,
   User,
   X,
 } from 'lucide-react';
@@ -41,6 +42,9 @@ interface WorkbenchFocusHeaderProps {
   onSelectGroup: (groupId: number) => void;
   onChangeScope: (scope: ScopeType) => void;
   onExitFocusMode: () => void;
+  isDefaultFocus?: boolean;
+  onSetDefaultFocus?: () => void;
+  focusShortcut?: string;
 }
 
 function getShortHost(url: string): string {
@@ -64,6 +68,9 @@ export function WorkbenchFocusHeader({
   onSelectGroup,
   onChangeScope,
   onExitFocusMode,
+  isDefaultFocus = false,
+  onSetDefaultFocus,
+  focusShortcut = 'Alt+Q',
 }: WorkbenchFocusHeaderProps) {
   const [panelOpen, setPanelOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -195,16 +202,39 @@ export function WorkbenchFocusHeader({
         </div>
       </div>
 
-      {/* Right: Clean Single-Line Exit Focus Action */}
-      <button
-        type="button"
-        data-testid="workbench-focus-exit-btn"
-        onClick={onExitFocusMode}
-        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/40"
-      >
-        <Minimize2 className="w-3.5 h-3.5" />
-        <span>退出专注</span>
-      </button>
+      {/* Right: Set Default Focus + Clean Exit Focus Action */}
+      <div className="flex items-center gap-2 shrink-0">
+        {user && onSetDefaultFocus && (
+          <button
+            type="button"
+            data-testid="workbench-focus-default-btn"
+            onClick={onSetDefaultFocus}
+            disabled={isDefaultFocus}
+            title={isDefaultFocus ? '专注模式已是您的默认首页' : '将专注模式设为登录后默认首页'}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/40 ${
+              isDefaultFocus
+                ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 cursor-default'
+                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-300 dark:hover:border-blue-700'
+            }`}
+          >
+            {isDefaultFocus ? <Check className="w-3.5 h-3.5" /> : <Star className="w-3.5 h-3.5" />}
+            <span>{isDefaultFocus ? '已设为默认' : '设为默认'}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid="workbench-focus-exit-btn"
+          onClick={onExitFocusMode}
+          title={`退出专注模式（${focusShortcut} 可与桌面模式循环切换）`}
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/40"
+        >
+          <Minimize2 className="w-3.5 h-3.5" />
+          <span>退出专注</span>
+          <kbd className="hidden sm:inline text-[10px] font-mono text-slate-400 dark:text-slate-500">
+            {focusShortcut}
+          </kbd>
+        </button>
+      </div>
 
       {/* Single-Icon Dropdown Panel: Root Categories + Subcategories + Cards */}
       {panelOpen && (
@@ -417,6 +447,8 @@ export function WorkbenchFocusHeader({
                             <img
                               src={bm.icon_url}
                               alt={bm.title}
+                              loading="lazy"
+                              decoding="async"
                               referrerPolicy="no-referrer"
                               className="w-5 h-5 rounded object-cover"
                             />

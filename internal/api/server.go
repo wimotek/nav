@@ -42,6 +42,8 @@ type Server struct {
 type oauthPendingState struct {
 	nonce        string
 	codeVerifier string
+	linkUserID   int64
+	redirectURI  string
 	expiresAt    time.Time
 }
 
@@ -65,6 +67,7 @@ type UserRecord struct {
 	DefaultScope      string
 	SearchIncludeSite bool
 	HomepageTemplate  string
+	DefaultFocusMode  bool
 	Theme             string
 	Locale            string
 	OAuthProvider     string
@@ -95,44 +98,50 @@ type PlanQuotas struct {
 }
 
 type SiteSettings struct {
-	SiteName             string     `json:"site_name"`
-	SiteTagline          string     `json:"site_tagline"`
-	IssuerURL            string     `json:"issuer_url"`
-	RegistrationEnabled  bool       `json:"registration_enabled"`
-	FreeUserLimit        int        `json:"free_user_limit"`
-	RememberLoginDays    int        `json:"remember_login_days"`
-	AllowLanProbe        bool       `json:"allow_lan_probe"`
-	AuditRetentionDays   int        `json:"audit_retention_days"`
-	AuditMaxRows         int        `json:"audit_max_rows"`
-	BackupRetentionCount int        `json:"backup_retention_count"`
-	TurnstileEnabled     bool       `json:"turnstile_enabled"`
-	TurnstileSiteKey     string     `json:"turnstile_site_key"`
-	DBDriver             string     `json:"db_driver"`
-	CacheDriver          string     `json:"cache_driver"`
-	RedisURL             string     `json:"redis_url"`
-	Initialized          bool       `json:"initialized"`
-	Quotas               PlanQuotas `json:"quotas"`
+	SiteName                      string     `json:"site_name"`
+	SiteTagline                   string     `json:"site_tagline"`
+	IssuerURL                     string     `json:"issuer_url"`
+	RegistrationEnabled           bool       `json:"registration_enabled"`
+	FreeUserLimit                 int        `json:"free_user_limit"`
+	RememberLoginDays             int        `json:"remember_login_days"`
+	AllowLanProbe                 bool       `json:"allow_lan_probe"`
+	AuditRetentionDays            int        `json:"audit_retention_days"`
+	AuditMaxRows                  int        `json:"audit_max_rows"`
+	BackupRetentionCount          int        `json:"backup_retention_count"`
+	TurnstileEnabled              bool       `json:"turnstile_enabled"`
+	TurnstileSiteKey              string     `json:"turnstile_site_key"`
+	WimotekOAuthEnabled           bool       `json:"wimotek_oauth_enabled"`
+	WimotekIssuer                 string     `json:"wimotek_issuer"`
+	WimotekEnvReady               bool       `json:"wimotek_env_ready,omitempty"`
+	WimotekClientIDConfigured     bool       `json:"wimotek_client_id_configured,omitempty"`
+	WimotekClientSecretConfigured bool       `json:"wimotek_client_secret_configured,omitempty"`
+	DBDriver                      string     `json:"db_driver"`
+	CacheDriver                   string     `json:"cache_driver"`
+	RedisURL                      string     `json:"redis_url"`
+	Initialized                   bool       `json:"initialized"`
+	Quotas                        PlanQuotas `json:"quotas"`
 }
 
 type PublicUser struct {
-	ID                   int64         `json:"id"`
-	Username             string        `json:"username"`
-	Email                string        `json:"email"`
-	DisplayName          string        `json:"display_name"`
-	Role                 string        `json:"role"`
-	Tier                 string        `json:"tier"`
-	IsActive             bool          `json:"is_active"`
-	DefaultScope         string        `json:"default_scope"`
-	SearchIncludeSite    bool          `json:"search_include_site"`
-	HomepageTemplate     string        `json:"homepage_template"`
-	Theme                string        `json:"theme"`
-	Locale               string        `json:"locale"`
-	OAuthProvider        *string       `json:"oauth_provider"`
-	CustomDomain         *string       `json:"custom_domain"`
-	CustomDomainVerified bool          `json:"custom_domain_verified"`
-	CreatedAt            string        `json:"created_at"`
-	Usage                *UserUsage    `json:"usage,omitempty"`
-	Limits               *TierQuota    `json:"limits,omitempty"`
+	ID                   int64      `json:"id"`
+	Username             string     `json:"username"`
+	Email                string     `json:"email"`
+	DisplayName          string     `json:"display_name"`
+	Role                 string     `json:"role"`
+	Tier                 string     `json:"tier"`
+	IsActive             bool       `json:"is_active"`
+	DefaultScope         string     `json:"default_scope"`
+	SearchIncludeSite    bool       `json:"search_include_site"`
+	HomepageTemplate     string     `json:"homepage_template"`
+	DefaultFocusMode     bool       `json:"default_focus_mode"`
+	Theme                string     `json:"theme"`
+	Locale               string     `json:"locale"`
+	OAuthProvider        *string    `json:"oauth_provider"`
+	CustomDomain         *string    `json:"custom_domain"`
+	CustomDomainVerified bool       `json:"custom_domain_verified"`
+	CreatedAt            string     `json:"created_at"`
+	Usage                *UserUsage `json:"usage,omitempty"`
+	Limits               *TierQuota `json:"limits,omitempty"`
 }
 
 type UserUsage struct {
@@ -170,6 +179,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/callback/", s.handleWimotekCallback)
 	mux.HandleFunc("GET /api/me", s.handleGetMe)
 	mux.HandleFunc("PUT /api/me", s.handleUpdateMe)
+	mux.HandleFunc("DELETE /api/me/oauth/wimotek", s.handleUnlinkWimotekOAuth)
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
 	mux.HandleFunc("PUT /api/sessions/{id}", s.handleUpdateSessionNote)
 	mux.HandleFunc("DELETE /api/sessions/others", s.handleDeleteOtherSessions)
@@ -564,12 +574,12 @@ func (s *Server) scanUser(row interface {
 	Scan(dest ...any) error
 }) (*UserRecord, error) {
 	var u UserRecord
-	var isActive, searchInclude int
+	var isActive, searchInclude, defaultFocus int
 	var oauthProv, oauthSub sql.NullString
 	err := row.Scan(
 		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
 		&u.Role, &u.Tier, &isActive, &u.DefaultScope, &searchInclude,
-		&u.HomepageTemplate, &u.Theme, &u.Locale, &oauthProv, &oauthSub,
+		&u.HomepageTemplate, &defaultFocus, &u.Theme, &u.Locale, &oauthProv, &oauthSub,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
@@ -577,12 +587,13 @@ func (s *Server) scanUser(row interface {
 	}
 	u.IsActive = isActive != 0
 	u.SearchIncludeSite = searchInclude != 0
+	u.DefaultFocusMode = defaultFocus != 0
 	u.OAuthProvider = oauthProv.String
 	u.OAuthSub = oauthSub.String
 	return &u, nil
 }
 
-const userSelectCols = `id, username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, oauth_provider, oauth_sub, created_at, updated_at`
+const userSelectCols = `id, username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, default_focus_mode, theme, locale, oauth_provider, oauth_sub, created_at, updated_at`
 
 func (s *Server) getUserByID(id int64) (*UserRecord, error) {
 	row := s.store.SQL.QueryRow(`SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
@@ -594,7 +605,8 @@ func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, boo
 	var userID int64
 	var expiresAt int64
 	var remInt int
-	err := s.store.SQL.QueryRow(`SELECT user_id, expires_at, remember_device FROM sessions WHERE token_hash = ?`, hash).Scan(&userID, &expiresAt, &remInt)
+	var lastSeenAt sql.NullString
+	err := s.store.SQL.QueryRow(`SELECT user_id, expires_at, remember_device, last_seen_at FROM sessions WHERE token_hash = ?`, hash).Scan(&userID, &expiresAt, &remInt, &lastSeenAt)
 	if err != nil {
 		return nil, "", 0, false
 	}
@@ -610,10 +622,19 @@ func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, boo
 	if err != nil || !u.IsActive {
 		return nil, "", 0, false
 	}
-	_ = s.store.WithWriteLock(func() error {
-		_, e := s.store.SQL.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowISO(), hash)
-		return e
-	})
+	// Throttle last_seen_at writes to at most once every 60s to prevent write-lock stalls on concurrent requests
+	shouldTouch := true
+	if lastSeenAt.Valid && lastSeenAt.String != "" {
+		if ts, parseErr := time.Parse(time.RFC3339, lastSeenAt.String); parseErr == nil && time.Since(ts) < 60*time.Second {
+			shouldTouch = false
+		}
+	}
+	if shouldTouch {
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, nowISO(), hash)
+			return e
+		})
+	}
 	return u, hash, expiresAt, remInt != 0
 }
 
@@ -739,6 +760,7 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 		DefaultScope:         scope,
 		SearchIncludeSite:    u.SearchIncludeSite,
 		HomepageTemplate:     tpl,
+		DefaultFocusMode:     u.DefaultFocusMode,
 		Theme:                theme,
 		Locale:               locale,
 		OAuthProvider:        oauthPtr,
@@ -807,25 +829,56 @@ func (s *Server) getSiteSettings() SiteSettings {
 		}
 	}
 
+	clientIDConfigured := strings.TrimSpace(s.cfg.WimotekClientID) != ""
+	clientSecretConfigured := strings.TrimSpace(s.cfg.WimotekClientSecret) != ""
+	envReady := clientIDConfigured && clientSecretConfigured
+	wimotekIssuer := sanitizeWimotekIssuer(getStr("wimotek_issuer", s.cfg.WimotekIssuer), s.cfg.WimotekIssuer)
+
 	return SiteSettings{
-		SiteName:             getStr("site_name", "nav"),
-		SiteTagline:          getStr("site_tagline", "Enterprise Navigation Portal"),
-		IssuerURL:            getStr("issuer_url", s.cfg.IssuerURL),
-		RegistrationEnabled:  getBool("registration_enabled", true),
-		FreeUserLimit:        getInt("free_user_limit", 99),
-		RememberLoginDays:    normalizeRememberLoginDays(getInt("remember_login_days", defaultRememberLoginDays)),
-		AllowLanProbe:        getBool("allow_lan_probe", s.cfg.AllowLanProbe),
-		AuditRetentionDays:   getInt("audit_retention_days", 90),
-		AuditMaxRows:         getInt("audit_max_rows", 5000),
-		BackupRetentionCount: getInt("backup_retention_count", s.cfg.BackupRetentionCount),
-		TurnstileEnabled:     getBool("turnstile_enabled", false),
-		TurnstileSiteKey:     getStr("turnstile_site_key", s.cfg.TurnstileSiteKey),
-		DBDriver:             getStr("db_driver", s.cfg.DBDriver),
-		CacheDriver:          cacheDriver,
-		RedisURL:             getStr("redis_url", s.cfg.RedisURL),
-		Initialized:          initialized,
-		Quotas:               quotas,
+		SiteName:                      getStr("site_name", "nav"),
+		SiteTagline:                   getStr("site_tagline", "Enterprise Navigation Portal"),
+		IssuerURL:                     getStr("issuer_url", s.cfg.IssuerURL),
+		RegistrationEnabled:           getBool("registration_enabled", true),
+		FreeUserLimit:                 getInt("free_user_limit", 99),
+		RememberLoginDays:             normalizeRememberLoginDays(getInt("remember_login_days", defaultRememberLoginDays)),
+		AllowLanProbe:                 getBool("allow_lan_probe", s.cfg.AllowLanProbe),
+		AuditRetentionDays:            getInt("audit_retention_days", 90),
+		AuditMaxRows:                  getInt("audit_max_rows", 5000),
+		BackupRetentionCount:          getInt("backup_retention_count", s.cfg.BackupRetentionCount),
+		TurnstileEnabled:              getBool("turnstile_enabled", false),
+		TurnstileSiteKey:              getStr("turnstile_site_key", s.cfg.TurnstileSiteKey),
+		WimotekOAuthEnabled:           getBool("wimotek_oauth_enabled", true),
+		WimotekIssuer:                 wimotekIssuer,
+		WimotekEnvReady:               envReady,
+		WimotekClientIDConfigured:     clientIDConfigured,
+		WimotekClientSecretConfigured: clientSecretConfigured,
+		DBDriver:                      getStr("db_driver", s.cfg.DBDriver),
+		CacheDriver:                   cacheDriver,
+		RedisURL:                      getStr("redis_url", s.cfg.RedisURL),
+		Initialized:                   initialized,
+		Quotas:                        quotas,
 	}
+}
+
+func sanitizeWimotekIssuer(raw, fallback string) string {
+	def := strings.TrimRight(strings.TrimSpace(fallback), "/")
+	if def == "" {
+		def = "https://id.wimotek.com"
+	}
+	cand := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if cand == "" {
+		return def
+	}
+	u, err := url.Parse(cand)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+		return def
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" ||
+		strings.HasPrefix(host, "169.254.") || strings.HasSuffix(host, ".internal") {
+		return def
+	}
+	return strings.TrimRight(u.Scheme+"://"+u.Host+u.Path, "/")
 }
 
 func (s *Server) setSettingKV(pairs map[string]string) error {

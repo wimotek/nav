@@ -188,7 +188,7 @@ export function resolveIsLightBackdrop(preset: WallpaperPreset, isDarkTheme: boo
 const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance> = {
   auto: {
     cardClass:
-      'bg-[#131c2c]/78 hover:bg-[#19253a]/88 backdrop-blur-xl border border-white/[0.11] hover:border-sky-300/30 shadow-[0_8px_24px_rgba(2,6,23,0.34)]',
+      'bg-[#131c2c]/90 hover:bg-[#19253a]/96 border border-white/[0.12] hover:border-sky-300/35 shadow-[0_6px_18px_rgba(2,6,23,0.32)]',
     tabClass:
       'border-l border-white/[0.07] bg-white/[0.03] text-slate-300/80 group-hover:bg-sky-400/[0.12] group-hover:text-sky-200',
     titleClass: 'text-slate-100',
@@ -198,7 +198,7 @@ const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance
   },
   frosted_glass: {
     cardClass:
-      'bg-slate-900/46 hover:bg-slate-900/62 backdrop-blur-xl border border-white/[0.16] hover:border-white/30 shadow-[0_8px_24px_rgba(2,6,23,0.28)]',
+      'bg-slate-900/62 hover:bg-slate-900/76 backdrop-blur-xs border border-white/[0.18] hover:border-white/32 shadow-[0_6px_18px_rgba(2,6,23,0.26)]',
     tabClass:
       'border-l border-white/[0.10] bg-white/[0.05] text-white/80 group-hover:bg-white/[0.14] group-hover:text-white',
     titleClass: 'text-white',
@@ -208,7 +208,7 @@ const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance
   },
   midnight_slate: {
     cardClass:
-      'bg-[#151b26]/92 hover:bg-[#1b2332]/96 backdrop-blur-md border border-slate-700/75 hover:border-slate-500/80 shadow-[0_8px_24px_rgba(2,6,23,0.4)]',
+      'bg-[#151b26]/95 hover:bg-[#1b2332]/98 border border-slate-700/75 hover:border-slate-500/80 shadow-[0_6px_18px_rgba(2,6,23,0.36)]',
     tabClass:
       'border-l border-slate-700/60 bg-slate-800/45 text-slate-300 group-hover:bg-slate-700/70 group-hover:text-white',
     titleClass: 'text-slate-100',
@@ -219,7 +219,7 @@ const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance
   porcelain_mist: {
     // Soft cool alabaster tint on dark backdrops to avoid blinding pure #FFFFFF glare
     cardClass:
-      'bg-[#e9eff6]/92 hover:bg-[#f2f6fb]/96 backdrop-blur-xl border border-white/60 hover:border-white shadow-[0_10px_26px_rgba(2,6,23,0.32)]',
+      'bg-[#e9eff6]/95 hover:bg-[#f2f6fb]/98 border border-white/60 hover:border-white shadow-[0_8px_20px_rgba(2,6,23,0.28)]',
     tabClass:
       'border-l border-slate-300/65 bg-slate-200/55 text-slate-600 group-hover:bg-blue-500/12 group-hover:text-blue-700',
     titleClass: 'text-slate-900',
@@ -229,7 +229,7 @@ const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance
   },
   aurora_tint: {
     cardClass:
-      'bg-[#10203a]/78 hover:bg-[#152a4c]/88 backdrop-blur-xl border border-sky-200/[0.15] hover:border-sky-300/35 shadow-[0_8px_26px_rgba(3,12,28,0.38)]',
+      'bg-[#10203a]/90 hover:bg-[#152a4c]/96 border border-sky-200/[0.16] hover:border-sky-300/35 shadow-[0_6px_20px_rgba(3,12,28,0.34)]',
     tabClass:
       'border-l border-sky-200/[0.10] bg-sky-300/[0.06] text-sky-200/80 group-hover:bg-sky-300/[0.16] group-hover:text-sky-100',
     titleClass: 'text-slate-50',
@@ -239,7 +239,7 @@ const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance
   },
   warm_sand: {
     cardClass:
-      'bg-[#211d1a]/84 hover:bg-[#2b2521]/92 backdrop-blur-xl border border-amber-100/[0.12] hover:border-amber-200/28 shadow-[0_8px_24px_rgba(12,8,4,0.38)]',
+      'bg-[#211d1a]/92 hover:bg-[#2b2521]/97 border border-amber-100/[0.13] hover:border-amber-200/28 shadow-[0_6px_18px_rgba(12,8,4,0.34)]',
     tabClass:
       'border-l border-amber-100/[0.08] bg-amber-100/[0.04] text-amber-100/75 group-hover:bg-amber-200/[0.14] group-hover:text-amber-50',
     titleClass: 'text-stone-100',
@@ -252,7 +252,7 @@ const DARK_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance
 const LIGHT_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearance> = {
   auto: {
     cardClass:
-      'bg-white/86 hover:bg-white/96 backdrop-blur-xl border border-slate-200/90 hover:border-blue-300/80 shadow-[0_8px_24px_rgba(15,23,42,0.07)]',
+      'bg-white/93 hover:bg-white border border-slate-200/90 hover:border-blue-300/80 shadow-[0_6px_18px_rgba(15,23,42,0.06)]',
     tabClass:
       'border-l border-slate-200/75 bg-slate-50/75 text-slate-500 group-hover:bg-blue-50 group-hover:text-blue-600',
     titleClass: 'text-slate-900',
@@ -262,7 +262,7 @@ const LIGHT_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearanc
   },
   frosted_glass: {
     cardClass:
-      'bg-white/64 hover:bg-white/82 backdrop-blur-xl border border-white/80 hover:border-white shadow-[0_8px_24px_rgba(15,23,42,0.08)]',
+      'bg-white/76 hover:bg-white/90 backdrop-blur-xs border border-white/80 hover:border-white shadow-[0_6px_18px_rgba(15,23,42,0.07)]',
     tabClass:
       'border-l border-slate-300/50 bg-white/40 text-slate-600 group-hover:bg-white/80 group-hover:text-slate-900',
     titleClass: 'text-slate-900',
@@ -272,7 +272,7 @@ const LIGHT_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearanc
   },
   midnight_slate: {
     cardClass:
-      'bg-[#1b2333]/92 hover:bg-[#232d42]/96 backdrop-blur-md border border-slate-700/80 hover:border-slate-600 shadow-[0_10px_26px_rgba(15,23,42,0.18)]',
+      'bg-[#1b2333]/95 hover:bg-[#232d42]/98 border border-slate-700/80 hover:border-slate-600 shadow-[0_8px_20px_rgba(15,23,42,0.16)]',
     tabClass:
       'border-l border-white/[0.08] bg-white/[0.04] text-slate-300 group-hover:bg-white/[0.12] group-hover:text-white',
     titleClass: 'text-slate-100',
@@ -282,7 +282,7 @@ const LIGHT_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearanc
   },
   porcelain_mist: {
     cardClass:
-      'bg-white/94 hover:bg-white backdrop-blur-md border border-slate-200/90 hover:border-slate-300 shadow-[0_6px_20px_rgba(15,23,42,0.06)]',
+      'bg-white/96 hover:bg-white border border-slate-200/90 hover:border-slate-300 shadow-[0_4px_16px_rgba(15,23,42,0.05)]',
     tabClass:
       'border-l border-slate-100 bg-slate-50/90 text-slate-500 group-hover:bg-slate-100 group-hover:text-slate-800',
     titleClass: 'text-slate-900',
@@ -292,7 +292,7 @@ const LIGHT_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearanc
   },
   aurora_tint: {
     cardClass:
-      'bg-[#edf4fc]/88 hover:bg-[#f4f9ff]/96 backdrop-blur-xl border border-sky-200/85 hover:border-sky-300 shadow-[0_8px_22px_rgba(14,52,102,0.07)]',
+      'bg-[#edf4fc]/94 hover:bg-[#f4f9ff]/99 border border-sky-200/85 hover:border-sky-300 shadow-[0_6px_16px_rgba(14,52,102,0.06)]',
     tabClass:
       'border-l border-sky-200/70 bg-sky-100/50 text-sky-700/80 group-hover:bg-sky-200/60 group-hover:text-sky-900',
     titleClass: 'text-slate-900',
@@ -302,7 +302,7 @@ const LIGHT_PALETTE_SURFACES: Record<DashboardCardPalette, ResolvedCardAppearanc
   },
   warm_sand: {
     cardClass:
-      'bg-[#faf6f0]/90 hover:bg-[#fdfaf5]/98 backdrop-blur-xl border border-stone-200/90 hover:border-amber-300/80 shadow-[0_8px_22px_rgba(68,48,24,0.06)]',
+      'bg-[#faf6f0]/95 hover:bg-[#fdfaf5] border border-stone-200/90 hover:border-amber-300/80 shadow-[0_6px_16px_rgba(68,48,24,0.05)]',
     tabClass:
       'border-l border-stone-200/80 bg-stone-100/70 text-stone-600 group-hover:bg-amber-100/70 group-hover:text-amber-800',
     titleClass: 'text-stone-900',
@@ -318,7 +318,7 @@ const DARK_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, ResolvedC
   light: DARK_PALETTE_SURFACES.porcelain_mist,
   ocean: {
     cardClass:
-      'bg-[#102542]/82 hover:bg-[#153156]/90 backdrop-blur-xl border border-sky-300/[0.18] hover:border-sky-300/38 shadow-[0_8px_26px_rgba(2,12,27,0.36)]',
+      'bg-[#102542]/92 hover:bg-[#153156]/97 border border-sky-300/[0.18] hover:border-sky-300/38 shadow-[0_6px_18px_rgba(2,12,27,0.34)]',
     tabClass:
       'border-l border-sky-200/[0.10] bg-sky-300/[0.06] text-sky-200/85 group-hover:bg-sky-300/[0.18] group-hover:text-white',
     titleClass: 'text-sky-50',
@@ -328,7 +328,7 @@ const DARK_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, ResolvedC
   },
   emerald: {
     cardClass:
-      'bg-[#0f2922]/82 hover:bg-[#14362d]/90 backdrop-blur-xl border border-emerald-300/[0.18] hover:border-emerald-300/38 shadow-[0_8px_26px_rgba(2,20,14,0.36)]',
+      'bg-[#0f2922]/92 hover:bg-[#14362d]/97 border border-emerald-300/[0.18] hover:border-emerald-300/38 shadow-[0_6px_18px_rgba(2,20,14,0.34)]',
     tabClass:
       'border-l border-emerald-200/[0.10] bg-emerald-300/[0.06] text-emerald-200/85 group-hover:bg-emerald-300/[0.18] group-hover:text-white',
     titleClass: 'text-emerald-50',
@@ -338,7 +338,7 @@ const DARK_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, ResolvedC
   },
   amber: {
     cardClass:
-      'bg-[#2d2012]/84 hover:bg-[#3a2a18]/92 backdrop-blur-xl border border-amber-300/[0.18] hover:border-amber-300/38 shadow-[0_8px_26px_rgba(24,14,4,0.36)]',
+      'bg-[#2d2012]/93 hover:bg-[#3a2a18]/98 border border-amber-300/[0.18] hover:border-amber-300/38 shadow-[0_6px_18px_rgba(24,14,4,0.34)]',
     tabClass:
       'border-l border-amber-200/[0.10] bg-amber-300/[0.06] text-amber-200/85 group-hover:bg-amber-300/[0.18] group-hover:text-amber-50',
     titleClass: 'text-amber-50',
@@ -348,7 +348,7 @@ const DARK_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, ResolvedC
   },
   violet: {
     cardClass:
-      'bg-[#1f1a38]/82 hover:bg-[#29234a]/90 backdrop-blur-xl border border-violet-300/[0.18] hover:border-violet-300/38 shadow-[0_8px_26px_rgba(14,8,30,0.36)]',
+      'bg-[#1f1a38]/92 hover:bg-[#29234a]/97 border border-violet-300/[0.18] hover:border-violet-300/38 shadow-[0_6px_18px_rgba(14,8,30,0.34)]',
     tabClass:
       'border-l border-violet-200/[0.10] bg-violet-300/[0.06] text-violet-200/85 group-hover:bg-violet-300/[0.18] group-hover:text-white',
     titleClass: 'text-violet-50',
@@ -364,7 +364,7 @@ const LIGHT_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, Resolved
   light: LIGHT_PALETTE_SURFACES.porcelain_mist,
   ocean: {
     cardClass:
-      'bg-[#e9f3fd]/90 hover:bg-[#f2f8ff]/96 backdrop-blur-xl border border-sky-200/90 hover:border-sky-300 shadow-[0_8px_22px_rgba(14,52,102,0.07)]',
+      'bg-[#e9f3fd]/95 hover:bg-[#f2f8ff] border border-sky-200/90 hover:border-sky-300 shadow-[0_6px_16px_rgba(14,52,102,0.06)]',
     tabClass:
       'border-l border-sky-200/75 bg-sky-100/55 text-sky-700 group-hover:bg-sky-200/65 group-hover:text-sky-900',
     titleClass: 'text-slate-900',
@@ -374,7 +374,7 @@ const LIGHT_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, Resolved
   },
   emerald: {
     cardClass:
-      'bg-[#e9f6f0]/90 hover:bg-[#f2fbf6]/96 backdrop-blur-xl border border-emerald-200/90 hover:border-emerald-300 shadow-[0_8px_22px_rgba(6,78,59,0.07)]',
+      'bg-[#e9f6f0]/95 hover:bg-[#f2fbf6] border border-emerald-200/90 hover:border-emerald-300 shadow-[0_6px_16px_rgba(6,78,59,0.06)]',
     tabClass:
       'border-l border-emerald-200/75 bg-emerald-100/55 text-emerald-700 group-hover:bg-emerald-200/65 group-hover:text-emerald-900',
     titleClass: 'text-slate-900',
@@ -384,7 +384,7 @@ const LIGHT_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, Resolved
   },
   amber: {
     cardClass:
-      'bg-[#fbf3e4]/92 hover:bg-[#fef8ed]/98 backdrop-blur-xl border border-amber-200/90 hover:border-amber-300 shadow-[0_8px_22px_rgba(120,53,15,0.07)]',
+      'bg-[#fbf3e4]/95 hover:bg-[#fef8ed] border border-amber-200/90 hover:border-amber-300 shadow-[0_6px_16px_rgba(120,53,15,0.06)]',
     tabClass:
       'border-l border-amber-200/75 bg-amber-100/55 text-amber-800 group-hover:bg-amber-200/65 group-hover:text-amber-950',
     titleClass: 'text-stone-900',
@@ -394,7 +394,7 @@ const LIGHT_TILE_OVERRIDES: Record<Exclude<DashboardTileStyle, 'auto'>, Resolved
   },
   violet: {
     cardClass:
-      'bg-[#f1effd]/90 hover:bg-[#f7f5ff]/96 backdrop-blur-xl border border-violet-200/90 hover:border-violet-300 shadow-[0_8px_22px_rgba(46,16,101,0.07)]',
+      'bg-[#f1effd]/95 hover:bg-[#f7f5ff] border border-violet-200/90 hover:border-violet-300 shadow-[0_6px_16px_rgba(46,16,101,0.06)]',
     tabClass:
       'border-l border-violet-200/75 bg-violet-100/55 text-violet-700 group-hover:bg-violet-200/65 group-hover:text-violet-900',
     titleClass: 'text-slate-900',
