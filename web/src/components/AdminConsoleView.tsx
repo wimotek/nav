@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { ApiError, apiRequest } from '../lib/api';
+import { openCenteredOAuthPopup } from '../lib/oauthPopup';
 import type {
   AdminSessionDeviceInfo,
   AnalyticsData,
@@ -368,7 +369,7 @@ export function AdminConsoleView({
     setOauthLinking(true);
     try {
       const { url } = await apiRequest<{ url: string }>('/api/auth/wimotek/url?mode=link');
-      const popup = window.open(url, 'wimotek_oauth_link_popup', 'width=560,height=680');
+      const popup = openCenteredOAuthPopup(url, 'wimotek_oauth_link_popup', { width: 560, height: 680 });
       if (!popup) {
         setOauthLinking(false);
         toast.error('浏览器拦截了授权弹窗，请允许弹窗后重试');
@@ -2428,14 +2429,16 @@ export function AdminConsoleView({
                             type="button"
                             onClick={() =>
                               copyText(
-                                settings.oauth_redirect_uri || `${origin}/auth/callback`,
+                                settings.oauth_redirect_uri?.trim() ||
+                                  settings.wimotek_redirect_uri ||
+                                  `${origin}/auth/callback`,
                                 'OAUTH_REDIRECT_URI',
                               )
                             }
                             className="inline-flex items-center gap-0.5 text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
                           >
                             <Copy className="w-3 h-3" />
-                            复制
+                            复制生效地址
                           </button>
                         </div>
                       </div>
@@ -2445,9 +2448,30 @@ export function AdminConsoleView({
                         type="url"
                         value={settings.oauth_redirect_uri || ''}
                         onChange={(e) => setSettings({ ...settings, oauth_redirect_uri: e.target.value })}
-                        placeholder={`${origin}/auth/callback`}
+                        placeholder={settings.wimotek_redirect_uri || `${origin}/auth/callback`}
                         className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                       />
+                      <p
+                        data-testid="admin-oauth-effective-redirect"
+                        className="text-[11px] text-slate-500 dark:text-slate-400 break-all"
+                      >
+                        实际发送的回调地址：
+                        <code className="font-mono text-slate-700 dark:text-slate-200 ml-1">
+                          {settings.oauth_redirect_uri?.trim() ||
+                            settings.wimotek_redirect_uri ||
+                            `${origin}/auth/callback`}
+                        </code>
+                      </p>
+                      {!settings.oauth_redirect_uri?.trim() &&
+                        settings.wimotek_redirect_uri &&
+                        settings.wimotek_redirect_uri !== `${origin}/auth/callback` && (
+                          <p
+                            data-testid="admin-oauth-redirect-mismatch-hint"
+                            className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-lg px-2.5 py-1.5"
+                          >
+                            当前浏览器访问域名（{origin}/auth/callback）与服务端默认回调地址不同，请确保 OAuth 平台注册的地址与上方「实际发送的回调地址」完全一致，或点击「填入当前站点回调」。
+                          </p>
+                        )}
                     </div>
                   </div>
 

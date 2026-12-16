@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { KeyRound, Link2, Mail, RefreshCw, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { ApiError, apiRequest, setAuthToken } from '../lib/api';
+import { openCenteredOAuthPopup } from '../lib/oauthPopup';
 import type { PublicUser, SiteInfo } from '../types/nav';
 import { useToast } from './ToastProvider';
 
@@ -349,7 +350,7 @@ export function AuthModal({
       const { url } = await apiRequest<{ url: string }>(
         `/api/auth/wimotek/url${queryStr ? `?${queryStr}` : ''}`,
       );
-      const popup = window.open(url, 'wimotek_oauth_popup', 'width=560,height=680');
+      const popup = openCenteredOAuthPopup(url, 'wimotek_oauth_popup', { width: 560, height: 680 });
       if (!popup) {
         setOauthConnecting(false);
         setError('浏览器拦截了登录弹窗，请允许弹窗后重试。');

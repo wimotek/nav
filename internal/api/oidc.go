@@ -164,12 +164,23 @@ func sanitizeRedirectURI(raw string) string {
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return ""
 	}
+	formatNorm := func(scheme string) string {
+		pathPart := u.Path
+		if pathPart == "/" && !strings.HasSuffix(trimmed, "/") {
+			pathPart = ""
+		}
+		out := scheme + "://" + u.Host + pathPart
+		if u.RawQuery != "" {
+			out += "?" + u.RawQuery
+		}
+		return out
+	}
 	if strings.EqualFold(u.Scheme, "https") {
-		return strings.TrimRight("https://"+u.Host+u.Path, "/")
+		return formatNorm("https")
 	}
 	host := strings.ToLower(u.Hostname())
 	if strings.EqualFold(u.Scheme, "http") && (host == "localhost" || host == "127.0.0.1") {
-		return strings.TrimRight("http://"+u.Host+u.Path, "/")
+		return formatNorm("http")
 	}
 	return ""
 }
@@ -422,8 +433,8 @@ func (s *Server) fetchJWKSKeys(ctx context.Context, jwksURI string, forceRefresh
 	return payload.Keys, nil
 }
 
-func (s *Server) verifyOAuthConfigurationLive(ctx context.Context, issuer, clientID, clientSecret, redirectURI string) OAuthLiveValidationResult {
-	checks := make([]OAuthConfigCheckItem, 0, 6)
+func (s *Server) verifyOAuthConfigurationLive(ctx context.Context, issuer, clientID, clientSecret, redirectURI, effectiveRedirectURI string) OAuthLiveValidationResult {
+	checks := make([]OAuthConfigCheckItem, 0, 7)
 	rawIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
 	_, validIssuer := validateOidcEndpointURL(rawIssuer)
 	if validIssuer {
@@ -470,9 +481,15 @@ func (s *Server) verifyOAuthConfigurationLive(ctx context.Context, issuer, clien
 
 	rawRedir := strings.TrimSpace(redirectURI)
 	sanRedir := sanitizeRedirectURI(rawRedir)
+	resolvedRedir := sanRedir
+	if resolvedRedir == "" {
+		resolvedRedir = strings.TrimSpace(effectiveRedirectURI)
+	}
 	redirOK := rawRedir == "" || sanRedir != ""
 	redirDetail := "使用当前站点自动推导 /auth/callback"
-	if rawRedir != "" {
+	if rawRedir == "" && resolvedRedir != "" {
+		redirDetail = "当前站点自动推导生效地址：" + resolvedRedir
+	} else if rawRedir != "" {
 		if sanRedir != "" {
 			redirDetail = "有效回调地址：" + sanRedir
 		} else {
@@ -545,6 +562,90 @@ func (s *Server) verifyOAuthConfigurationLive(ctx context.Context, issuer, clien
 			OK:     true,
 			Detail: "Discovery 未声明 jwks_uri，登录时将通过 UserInfo 校验",
 		})
+	}
+
+	if disc != nil && disc.AuthorizationEndpoint != "" && cleanCID != "" && resolvedRedir != "" && redirOK {
+		oauthErrCodes := map[string]bool{
+			"invalid_request":       true,
+			"invalid_client":        true,
+			"unauthorized_client":   true,
+			"redirect_uri_mismatch": true,
+		}
+		probeCheck := OAuthConfigCheckItem{
+			ID:     "authorize_probe",
+			Label:  "授权端点 Client ID 与回调地址预检",
+			OK:     true,
+			Detail: fmt.Sprintf("已就绪（登录时将发送 redirect_uri=%s）", resolvedRedir),
+		}
+		if probeU, parseErr := url.Parse(disc.AuthorizationEndpoint); parseErr == nil {
+			verifier := randomHex(24)
+			sum := sha256.Sum256([]byte(verifier))
+			challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+			pq := probeU.Query()
+			pq.Set("client_id", cleanCID)
+			pq.Set("redirect_uri", resolvedRedir)
+			pq.Set("response_type", "code")
+			pq.Set("scope", "openid profile email")
+			pq.Set("state", "probe_"+randomHex(8))
+			pq.Set("code_challenge", challenge)
+			pq.Set("code_challenge_method", "S256")
+			probeU.RawQuery = pq.Encode()
+
+			reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, probeU.String(), nil); reqErr == nil {
+				req.Header.Set("Accept", "application/json, text/html")
+				noRedirClient := &http.Client{
+					Timeout: 5 * time.Second,
+					CheckRedirect: func(*http.Request, []*http.Request) error {
+						return http.ErrUseLastResponse
+					},
+				}
+				if resp, doErr := noRedirClient.Do(req); doErr == nil {
+					defer resp.Body.Close()
+					detectedErr := ""
+					detectedDesc := ""
+					if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+						if loc := resp.Header.Get("Location"); loc != "" {
+							if locU, lErr := url.Parse(loc); lErr == nil {
+								errCode := strings.TrimSpace(locU.Query().Get("error"))
+								if oauthErrCodes[errCode] {
+									detectedErr = errCode
+									detectedDesc = strings.TrimSpace(locU.Query().Get("error_description"))
+								}
+							}
+						}
+					} else if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+						ct := strings.ToLower(resp.Header.Get("Content-Type"))
+						if strings.Contains(ct, "application/json") {
+							var errBody struct {
+								Error            string `json:"error"`
+								ErrorDescription string `json:"error_description"`
+							}
+							if json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&errBody) == nil {
+								if oauthErrCodes[errBody.Error] {
+									detectedErr = errBody.Error
+									detectedDesc = errBody.ErrorDescription
+								}
+							}
+						}
+					}
+					if detectedErr != "" {
+						descSuffix := ""
+						if detectedDesc != "" {
+							descSuffix = ": " + detectedDesc
+						}
+						probeCheck.OK = false
+						probeCheck.Detail = fmt.Sprintf("OAuth 平台拒绝参数 (%s%s)。请确认平台已精确注册 client_id=%s 且回调地址完全等于 %s",
+							detectedErr, descSuffix, cleanCID, resolvedRedir)
+					} else {
+						probeCheck.OK = true
+						probeCheck.Detail = fmt.Sprintf("授权端点校验通过（client_id=%s，redirect_uri=%s）", cleanCID, resolvedRedir)
+					}
+				}
+			}
+		}
+		checks = append(checks, probeCheck)
 	}
 
 	for _, c := range checks {

@@ -779,7 +779,7 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": s.getSiteSettings()})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": s.getSiteSettingsForRequest(r)})
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -1007,10 +1007,10 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		s.syncStoreRedisClient(r.Context(), rCfg)
 	}
 
-	updated := s.getSiteSettings()
+	updated := s.getSiteSettingsForRequest(r)
 	if updated.OAuthLinked && !updated.OAuthCredentialsReady {
 		_ = s.setSettingKV(map[string]string{"oauth_linked": "false", "wimotek_oauth_enabled": "false"})
-		updated = s.getSiteSettings()
+		updated = s.getSiteSettingsForRequest(r)
 	}
 	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.settings_updated", "site_settings", "global",
 		fmt.Sprintf("更新站点配置 (注册=%v, 邮箱验证=%v, OIDC注册=%v, SMTP=%v, Cache=%s)",
@@ -1197,7 +1197,12 @@ func (s *Server) handleAdminLinkOAuth(w http.ResponseWriter, r *http.Request) {
 		candidateSecret = strings.TrimSpace(*req.OAuthClientSecret)
 	}
 
-	validation := s.verifyOAuthConfigurationLive(r.Context(), rawIssuer, rawClientID, candidateSecret, rawRedirectURI)
+	effectiveRedirect := sanitizeRedirectURI(rawRedirectURI)
+	if effectiveRedirect == "" && rawRedirectURI == "" {
+		effectiveRedirect = s.getRedirectURI(r)
+	}
+
+	validation := s.verifyOAuthConfigurationLive(r.Context(), rawIssuer, rawClientID, candidateSecret, rawRedirectURI, effectiveRedirect)
 	if !validation.OK {
 		if current.OAuthLinked {
 			_ = s.setSettingKV(map[string]string{"oauth_linked": "false", "wimotek_oauth_enabled": "false"})
@@ -1207,7 +1212,7 @@ func (s *Server) handleAdminLinkOAuth(w http.ResponseWriter, r *http.Request) {
 			"error":     validation.Error,
 			"checks":    validation.Checks,
 			"discovery": validation.Discovery,
-			"settings":  s.getSiteSettings(),
+			"settings":  s.getSiteSettingsForRequest(r),
 		})
 		return
 	}
@@ -1247,7 +1252,7 @@ func (s *Server) handleAdminLinkOAuth(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"checks":    validation.Checks,
 		"discovery": validation.Discovery,
-		"settings":  s.getSiteSettings(),
+		"settings":  s.getSiteSettingsForRequest(r),
 	})
 }
 
@@ -1265,7 +1270,7 @@ func (s *Server) handleAdminUnlinkOAuth(w http.ResponseWriter, r *http.Request) 
 		"管理员断开 wimotek/OAuth 统一单点登录（保留已配置参数，登录入口已关闭）", clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"settings": s.getSiteSettings(),
+		"settings": s.getSiteSettingsForRequest(r),
 	})
 }
 

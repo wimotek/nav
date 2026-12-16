@@ -135,6 +135,7 @@ type SiteSettings struct {
 	OAuthClientSecretConfigured   bool       `json:"oauth_client_secret_configured"`
 	OAuthClientSecretSource       string     `json:"oauth_client_secret_source"`
 	WimotekEnvReady               bool       `json:"wimotek_env_ready"`
+	WimotekRedirectURI            string     `json:"wimotek_redirect_uri,omitempty"`
 	WimotekClientIDConfigured     bool       `json:"wimotek_client_id_configured"`
 	WimotekClientSecretConfigured bool       `json:"wimotek_client_secret_configured"`
 	DBDriver                      string     `json:"db_driver"`
@@ -911,7 +912,7 @@ func (s *Server) getSiteSettings() SiteSettings {
 	rawIssuer := getStr("oauth_issuer", getStr("wimotek_issuer", s.cfg.WimotekIssuer))
 	oauthIssuer := sanitizeWimotekIssuer(rawIssuer, s.cfg.WimotekIssuer)
 	oauthClientID := strings.TrimSpace(getStr("oauth_client_id", s.cfg.WimotekClientID))
-	oauthRedirectURI := strings.TrimRight(strings.TrimSpace(getStr("oauth_redirect_uri", s.cfg.OAuthRedirectURI)), "/")
+	oauthRedirectURI := strings.TrimSpace(getStr("oauth_redirect_uri", s.cfg.OAuthRedirectURI))
 	secretVal, secretSrc := s.getOAuthClientSecret()
 	clientIDConfigured := oauthClientID != ""
 	clientSecretConfigured := secretVal != ""
@@ -979,6 +980,12 @@ func (s *Server) getSiteSettings() SiteSettings {
 		Initialized:                   initialized,
 		Quotas:                        quotas,
 	}
+}
+
+func (s *Server) getSiteSettingsForRequest(r *http.Request) SiteSettings {
+	st := s.getSiteSettings()
+	st.WimotekRedirectURI = s.getEffectiveOAuthConfig(r).RedirectURI
+	return st
 }
 
 func sanitizeWimotekIssuer(raw, fallback string) string {

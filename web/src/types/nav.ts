@@ -248,7 +248,7 @@ export interface PublicUser {
 }
 
 export interface OAuthConfigCheckItem {
-  id: 'issuer' | 'client_id' | 'client_secret' | 'redirect_uri' | 'discovery' | 'jwks';
+  id: 'issuer' | 'client_id' | 'client_secret' | 'redirect_uri' | 'discovery' | 'jwks' | 'authorize_probe';
   label: string;
   ok: boolean;
   detail: string;
@@ -321,6 +321,7 @@ export interface SiteSettings {
   oauth_client_secret_configured?: boolean;
   oauth_client_secret_source?: 'db' | 'env' | 'none';
   wimotek_env_ready?: boolean;
+  wimotek_redirect_uri?: string;
   wimotek_client_id_configured?: boolean;
   wimotek_client_secret_configured?: boolean;
   initialized: boolean;

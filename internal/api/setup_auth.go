@@ -666,16 +666,96 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) getRedirectURI(r *http.Request) string {
-	base := strings.TrimRight(s.getSiteSettings().IssuerURL, "/")
-	if base == "" {
-		scheme := "https"
-		if !isHTTPSRequest(r) {
-			scheme = "http"
-		}
-		base = scheme + "://" + r.Host
+func isLoopbackHostname(rawHost string) bool {
+	h := strings.ToLower(strings.TrimSpace(rawHost))
+	if h == "" {
+		return true
 	}
-	return base + "/auth/callback"
+	if strings.HasPrefix(h, "[") {
+		if idx := strings.Index(h, "]"); idx > 0 {
+			h = h[1:idx]
+		}
+	} else if idx := strings.LastIndex(h, ":"); idx > 0 && strings.Count(h, ":") == 1 {
+		h = h[:idx]
+	}
+	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" || strings.HasPrefix(h, "127.")
+}
+
+func isPlaceholderOriginURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return true
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "nav.example.com" || host == "example.com" || strings.HasSuffix(host, ".example.com")
+}
+
+func buildRequestOriginGo(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	rawHost := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
+	if rawHost == "" {
+		rawHost = strings.TrimSpace(r.Host)
+	}
+	if rawHost == "" {
+		return ""
+	}
+	https := isHTTPSRequest(r)
+	hostWithPort := rawHost
+	fwdPort := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Port"), ",")[0])
+	if fwdPort != "" {
+		allDigits := true
+		for i := 0; i < len(fwdPort); i++ {
+			if fwdPort[i] < '0' || fwdPort[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			isStd := (https && fwdPort == "443") || (!https && fwdPort == "80")
+			hasPort := false
+			if strings.HasPrefix(rawHost, "[") {
+				hasPort = strings.Contains(rawHost, "]:")
+			} else {
+				hasPort = strings.Contains(rawHost, ":")
+			}
+			if !isStd && !hasPort {
+				hostWithPort = rawHost + ":" + fwdPort
+			}
+		}
+	}
+	scheme := "http"
+	if https {
+		scheme = "https"
+	}
+	return scheme + "://" + hostWithPort
+}
+
+func (s *Server) getRedirectURI(r *http.Request) string {
+	reqOrigin := buildRequestOriginGo(r)
+	if reqOrigin != "" {
+		if u, err := url.Parse(reqOrigin); err == nil && u.Host != "" && !isLoopbackHostname(u.Host) {
+			return strings.TrimRight(reqOrigin, "/") + "/auth/callback"
+		}
+	}
+	issuerBase := strings.TrimRight(strings.TrimSpace(s.getSiteSettings().IssuerURL), "/")
+	if issuerBase != "" && !isPlaceholderOriginURL(issuerBase) {
+		if u, err := url.Parse(issuerBase); err == nil && u.Host != "" && !isLoopbackHostname(u.Host) {
+			return issuerBase + "/auth/callback"
+		}
+	}
+	if reqOrigin != "" {
+		return strings.TrimRight(reqOrigin, "/") + "/auth/callback"
+	}
+	if issuerBase != "" {
+		return issuerBase + "/auth/callback"
+	}
+	return "http://localhost:8080/auth/callback"
 }
 
 func (s *Server) buildWimotekAuthorizeURL(w http.ResponseWriter, r *http.Request, linkUserID int64, returnTo, prompt, maxAge string) (string, int, map[string]any) {
