@@ -29,6 +29,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			email TEXT NOT NULL UNIQUE COLLATE NOCASE,
 			display_name TEXT NOT NULL DEFAULT '',
 			password_hash TEXT NOT NULL,
+			has_local_password INTEGER NOT NULL DEFAULT 1,
 			role TEXT NOT NULL DEFAULT 'user',
 			tier TEXT NOT NULL DEFAULT 'free',
 			is_active INTEGER NOT NULL DEFAULT 1,
@@ -36,13 +37,23 @@ func (s *Store) ensureSQLiteSchema() error {
 			search_include_site INTEGER NOT NULL DEFAULT 1,
 			homepage_template TEXT NOT NULL DEFAULT 'desktop',
 			default_focus_mode INTEGER NOT NULL DEFAULT 0,
-			theme TEXT NOT NULL DEFAULT 'dark',
+			theme TEXT NOT NULL DEFAULT 'system',
 			locale TEXT NOT NULL DEFAULT 'zh-CN',
 			oauth_provider TEXT,
 			oauth_sub TEXT,
 			created_at TEXT NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			provider TEXT NOT NULL,
+			provider_sub TEXT NOT NULL,
+			email TEXT NOT NULL DEFAULT '',
+			linked_at TEXT NOT NULL DEFAULT (datetime('now')),
+			UNIQUE(provider, provider_sub)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_oauth_identities_user ON user_oauth_identities(user_id)`,
 		`CREATE TABLE IF NOT EXISTS sessions (
 			token_hash TEXT PRIMARY KEY,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -51,6 +62,7 @@ func (s *Store) ensureSQLiteSchema() error {
 			device_name TEXT NOT NULL DEFAULT '',
 			device_note TEXT NOT NULL DEFAULT '',
 			ip TEXT NOT NULL DEFAULT '',
+			oidc_id_token TEXT,
 			last_seen_at TEXT,
 			created_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
@@ -282,13 +294,15 @@ func (s *Store) ensureSQLiteSchema() error {
 		col   string
 		def   string
 	}{
+		{"users", "has_local_password", "INTEGER NOT NULL DEFAULT 1"},
 		{"users", "is_active", "INTEGER NOT NULL DEFAULT 1"},
 		{"users", "default_focus_mode", "INTEGER NOT NULL DEFAULT 0"},
-		{"users", "theme", "TEXT NOT NULL DEFAULT 'dark'"},
+		{"users", "theme", "TEXT NOT NULL DEFAULT 'system'"},
 		{"users", "locale", "TEXT NOT NULL DEFAULT 'zh-CN'"},
 		{"users", "oauth_provider", "TEXT"},
 		{"users", "oauth_sub", "TEXT"},
 		{"sessions", "device_note", "TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "oidc_id_token", "TEXT"},
 		{"groups", "alias_name", "TEXT"},
 		{"groups", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"bookmarks", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
@@ -309,6 +323,9 @@ func (s *Store) ensureSQLiteSchema() error {
 		return err
 	}
 	if err := s.backfillSQLiteEndpoints(); err != nil {
+		return err
+	}
+	if err := s.migrateThemeAndOAuthIdentities(); err != nil {
 		return err
 	}
 	return s.ensureDefaultCrons()
@@ -485,6 +502,7 @@ func (s *Store) ensureMySQLSchema() error {
 			email VARCHAR(255) NOT NULL UNIQUE,
 			display_name VARCHAR(128) NOT NULL DEFAULT '',
 			password_hash VARCHAR(255) NOT NULL,
+			has_local_password TINYINT(1) NOT NULL DEFAULT 1,
 			role VARCHAR(24) NOT NULL DEFAULT 'user',
 			tier VARCHAR(24) NOT NULL DEFAULT 'free',
 			is_active TINYINT(1) NOT NULL DEFAULT 1,
@@ -492,12 +510,22 @@ func (s *Store) ensureMySQLSchema() error {
 			search_include_site TINYINT(1) NOT NULL DEFAULT 1,
 			homepage_template VARCHAR(32) NOT NULL DEFAULT 'desktop',
 			default_focus_mode TINYINT(1) NOT NULL DEFAULT 0,
-			theme VARCHAR(16) NOT NULL DEFAULT 'dark',
+			theme VARCHAR(16) NOT NULL DEFAULT 'system',
 			locale VARCHAR(16) NOT NULL DEFAULT 'zh-CN',
 			oauth_provider VARCHAR(64) NULL,
 			oauth_sub VARCHAR(255) NULL,
 			created_at VARCHAR(64) NOT NULL,
 			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			provider VARCHAR(64) NOT NULL,
+			provider_sub VARCHAR(255) NOT NULL,
+			email VARCHAR(255) NOT NULL DEFAULT '',
+			linked_at VARCHAR(64) NOT NULL,
+			UNIQUE KEY uq_provider_sub (provider, provider_sub),
+			INDEX idx_user_oauth_identities_user (user_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS sessions (
 			token_hash VARCHAR(128) PRIMARY KEY,
@@ -507,6 +535,7 @@ func (s *Store) ensureMySQLSchema() error {
 			device_name VARCHAR(128) NOT NULL DEFAULT '',
 			device_note VARCHAR(128) NOT NULL DEFAULT '',
 			ip VARCHAR(64) NOT NULL DEFAULT '',
+			oidc_id_token TEXT NULL,
 			last_seen_at VARCHAR(64) NULL,
 			created_at VARCHAR(64) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -724,8 +753,10 @@ func (s *Store) ensureMySQLSchema() error {
 		col   string
 		def   string
 	}{
+		{"users", "has_local_password", "TINYINT(1) NOT NULL DEFAULT 1"},
 		{"users", "default_focus_mode", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"sessions", "device_note", "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{"sessions", "oidc_id_token", "TEXT NULL"},
 		{"groups", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"bookmarks", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"dashboard_desktops", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
@@ -737,7 +768,44 @@ func (s *Store) ensureMySQLSchema() error {
 			return err
 		}
 	}
+	if err := s.migrateThemeAndOAuthIdentities(); err != nil {
+		return err
+	}
 	return s.ensureDefaultCrons()
+}
+
+func (s *Store) migrateThemeAndOAuthIdentities() error {
+	// Backfill legacy users.oauth_provider / oauth_sub into user_oauth_identities
+	if s.Driver == "mysql" {
+		_, _ = s.SQL.Exec(`
+			INSERT IGNORE INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+			SELECT id, oauth_provider, oauth_sub, email, updated_at
+			FROM users
+			WHERE oauth_provider IS NOT NULL AND oauth_provider != ''
+			  AND oauth_sub IS NOT NULL AND oauth_sub != ''
+		`)
+	} else {
+		_, _ = s.SQL.Exec(`
+			INSERT OR IGNORE INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+			SELECT id, oauth_provider, oauth_sub, email, updated_at
+			FROM users
+			WHERE oauth_provider IS NOT NULL AND oauth_provider != ''
+			  AND oauth_sub IS NOT NULL AND oauth_sub != ''
+		`)
+	}
+
+	// One-time migration: switch legacy default 'dark' theme to 'system' (follow OS appearance)
+	var migrated string
+	err := s.SQL.QueryRow("SELECT value FROM site_settings WHERE `key` = 'migrated_default_theme_system'").Scan(&migrated)
+	if err != nil || migrated != "true" {
+		_, _ = s.SQL.Exec(`UPDATE users SET theme = 'system' WHERE theme = 'dark' OR theme = ''`)
+		if s.Driver == "mysql" {
+			_, _ = s.SQL.Exec("INSERT INTO site_settings (`key`, value) VALUES ('migrated_default_theme_system', 'true') ON DUPLICATE KEY UPDATE value = 'true'")
+		} else {
+			_, _ = s.SQL.Exec(`INSERT INTO site_settings (key, value) VALUES ('migrated_default_theme_system', 'true') ON CONFLICT(key) DO UPDATE SET value = 'true'`)
+		}
+	}
+	return nil
 }
 
 func (s *Store) addMySQLColumnIfMissing(table, col, colDef string) error {

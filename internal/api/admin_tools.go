@@ -567,8 +567,8 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	var newID int64
 	err = s.store.WithWriteLock(func() error {
 		res, e := s.store.SQL.Exec(
-			`INSERT INTO users (username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, 1, 'mine', 1, 'desktop', 'dark', 'zh-CN', ?, ?)`,
+			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 1, ?, ?, 1, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?)`,
 			uname, email, disp, passHash, role, tier, now, now,
 		)
 		if e != nil {
@@ -641,13 +641,63 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Password != nil && len(strings.TrimSpace(*req.Password)) >= 6 {
 			if h, err := hashPassword(strings.TrimSpace(*req.Password)); err == nil {
-				_, _ = s.store.SQL.Exec(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, h, now, id)
+				_, _ = s.store.SQL.Exec(`UPDATE users SET password_hash = ?, has_local_password = 1, updated_at = ? WHERE id = ?`, h, now, id)
 			}
 		}
 		return nil
 	})
 	updated, _ := s.getUserByID(id)
 	writeJSON(w, http.StatusOK, map[string]any{"user": s.toPublicUser(updated)})
+}
+
+func (s *Server) handleAdminUnlinkUserOAuth(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	userID, ok1 := parsePathID(r, "id")
+	identityID, ok2 := parsePathID(r, "identityId")
+	if !ok1 || !ok2 {
+		writeErr(w, http.StatusBadRequest, "Invalid user or identity id")
+		return
+	}
+	target, err := s.getUserByID(userID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "User not found")
+		return
+	}
+	var prov, sub, email string
+	if err := s.store.SQL.QueryRow(
+		`SELECT provider, provider_sub, email FROM user_oauth_identities WHERE id = ? AND user_id = ?`,
+		identityID, userID,
+	).Scan(&prov, &sub, &email); err != nil {
+		writeErr(w, http.StatusNotFound, "OIDC identity binding not found")
+		return
+	}
+	var linkedCnt int
+	_ = s.store.SQL.QueryRow(`SELECT COUNT(*) FROM user_oauth_identities WHERE user_id = ?`, userID).Scan(&linkedCnt)
+	canUnlink, errCode, errMsg := canUnlinkOAuthIdentity(target.HasLocalPassword, linkedCnt)
+	if !canUnlink {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":  errCode,
+			"error": errMsg,
+		})
+		return
+	}
+	_ = s.store.WithWriteLock(func() error {
+		_, e := s.store.SQL.Exec(`DELETE FROM user_oauth_identities WHERE id = ? AND user_id = ?`, identityID, userID)
+		return e
+	})
+	s.syncLegacyUserOAuthColumns(userID)
+	label := email
+	if label == "" {
+		label = sub
+	}
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.oauth_unlinked", "user", fmt.Sprintf("%d", userID),
+		fmt.Sprintf("管理员解除用户 %s 的 OIDC 绑定 (%s:%s)", target.Username, prov, label), clientIP(r))
+	updated, _ := s.getUserByID(userID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": s.toPublicUser(updated)})
 }
 
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -692,6 +742,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	before := s.getSiteSettings()
 	var req map[string]any
 	if err := decodeJSON(r, &req, 65536); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
@@ -702,10 +753,13 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		"registration_enabled": true, "free_user_limit": true, "remember_login_days": true, "allow_lan_probe": true,
 		"audit_retention_days": true, "audit_max_rows": true, "backup_retention_count": true,
 		"turnstile_enabled": true, "turnstile_site_key": true,
-		"wimotek_oauth_enabled": true, "wimotek_issuer": true,
+		"wimotek_issuer": true, "oauth_issuer": true, "oauth_client_id": true,
+		"oauth_redirect_uri": true, "oauth_allow_registration": true,
 		"quotas": true,
 	}
 	kv := map[string]string{}
+	oauthConnChanged := false
+
 	for k, v := range req {
 		if !allowed[k] {
 			continue
@@ -725,35 +779,190 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				}
 			}
 			kv[k] = strconv.Itoa(days)
-		} else if k == "wimotek_issuer" {
-			kv[k] = sanitizeWimotekIssuer(fmt.Sprintf("%v", v), s.cfg.WimotekIssuer)
-		} else if k == "wimotek_oauth_enabled" {
-			switch tv := v.(type) {
-			case bool:
-				if tv {
-					kv[k] = "true"
-				} else {
-					kv[k] = "false"
+		} else if k == "wimotek_issuer" || k == "oauth_issuer" {
+			clean := sanitizeWimotekIssuer(fmt.Sprintf("%v", v), s.cfg.WimotekIssuer)
+			if clean != before.OAuthIssuer {
+				oauthConnChanged = true
+			}
+			kv["oauth_issuer"] = clean
+			kv["wimotek_issuer"] = clean
+			s.clearOidcDiscoveryCache()
+		} else if k == "oauth_client_id" {
+			clean := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if clean != before.OAuthClientID {
+				oauthConnChanged = true
+			}
+			kv["oauth_client_id"] = clean
+		} else if k == "oauth_redirect_uri" {
+			rawURI := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if rawURI != "" {
+				san := sanitizeRedirectURI(rawURI)
+				if san == "" {
+					writeErr(w, http.StatusBadRequest, "OAUTH_REDIRECT_URI 格式无效（需为有效的 https:// 回调地址）")
+					return
 				}
-			default:
-				sVal := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v)))
-				if sVal == "false" || sVal == "0" {
-					kv[k] = "false"
-				} else {
-					kv[k] = "true"
+				if san != before.OAuthRedirectURI {
+					oauthConnChanged = true
 				}
+				kv["oauth_redirect_uri"] = san
+			} else {
+				if before.OAuthRedirectURI != "" {
+					oauthConnChanged = true
+				}
+				kv["oauth_redirect_uri"] = ""
+			}
+		} else if k == "oauth_allow_registration" {
+			if b, ok := v.(bool); ok && !b {
+				kv[k] = "false"
+			} else if strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", v)), "false") {
+				kv[k] = "false"
+			} else {
+				kv[k] = "true"
 			}
 		} else {
 			kv[k] = fmt.Sprintf("%v", v)
 		}
 	}
-	_ = s.setSettingKV(kv)
+
+	// Write-only encrypted OAUTH_CLIENT_SECRET handling
+	if clearVal, ok := req["clear_oauth_client_secret"].(bool); ok && clearVal {
+		_ = s.setOAuthClientSecret("")
+		oauthConnChanged = true
+	} else if rawSec, ok := req["oauth_client_secret"].(string); ok && strings.TrimSpace(rawSec) != "" {
+		_ = s.setOAuthClientSecret(strings.TrimSpace(rawSec))
+		oauthConnChanged = true
+	}
+
+	// Auto-unlink if connection parameters changed so admin re-verifies before enabling
+	if oauthConnChanged && before.OAuthLinked {
+		kv["oauth_linked"] = "false"
+		kv["wimotek_oauth_enabled"] = "false"
+	}
+
+	if len(kv) > 0 {
+		_ = s.setSettingKV(kv)
+	}
 	updated := s.getSiteSettings()
+	if updated.OAuthLinked && !updated.OAuthCredentialsReady {
+		_ = s.setSettingKV(map[string]string{"oauth_linked": "false", "wimotek_oauth_enabled": "false"})
+		updated = s.getSiteSettings()
+	}
 	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.settings_updated", "site_settings", "global",
-		fmt.Sprintf("更新站点设置与套餐配额 (注册=%v, Free上限=%d, 免登录=%s, WimotekOAuth=%v)",
-			updated.RegistrationEnabled, updated.FreeUserLimit, formatRememberLoginLabel(updated.RememberLoginDays), updated.WimotekOAuthEnabled),
+		fmt.Sprintf("更新站点设置与 OAuth 配置 (注册=%v, OIDC新用户注册=%v, Issuer=%s, Linked=%v)",
+			updated.RegistrationEnabled, updated.OAuthAllowRegistration, updated.OAuthIssuer, updated.WimotekOAuthEnabled),
 		clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"settings": updated})
+}
+
+func (s *Server) handleAdminLinkOAuth(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		OAuthIssuer            *string `json:"oauth_issuer"`
+		OAuthClientID          *string `json:"oauth_client_id"`
+		OAuthClientSecret      *string `json:"oauth_client_secret"`
+		ClearOAuthClientSecret bool    `json:"clear_oauth_client_secret"`
+		OAuthRedirectURI       *string `json:"oauth_redirect_uri"`
+		OAuthAllowRegistration *bool   `json:"oauth_allow_registration"`
+	}
+	if err := decodeJSON(r, &req, 32768); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
+		return
+	}
+
+	current := s.getSiteSettings()
+	existingSec, _ := s.getOAuthClientSecret()
+
+	rawIssuer := current.OAuthIssuer
+	if req.OAuthIssuer != nil {
+		rawIssuer = strings.TrimSpace(*req.OAuthIssuer)
+	}
+	rawClientID := current.OAuthClientID
+	if req.OAuthClientID != nil {
+		rawClientID = strings.TrimSpace(*req.OAuthClientID)
+	}
+	rawRedirectURI := current.OAuthRedirectURI
+	if req.OAuthRedirectURI != nil {
+		rawRedirectURI = strings.TrimSpace(*req.OAuthRedirectURI)
+	}
+	candidateSecret := existingSec
+	if req.ClearOAuthClientSecret {
+		candidateSecret = ""
+	} else if req.OAuthClientSecret != nil && strings.TrimSpace(*req.OAuthClientSecret) != "" {
+		candidateSecret = strings.TrimSpace(*req.OAuthClientSecret)
+	}
+
+	validation := s.verifyOAuthConfigurationLive(r.Context(), rawIssuer, rawClientID, candidateSecret, rawRedirectURI)
+	if !validation.OK {
+		if current.OAuthLinked {
+			_ = s.setSettingKV(map[string]string{"oauth_linked": "false", "wimotek_oauth_enabled": "false"})
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":        false,
+			"error":     validation.Error,
+			"checks":    validation.Checks,
+			"discovery": validation.Discovery,
+			"settings":  s.getSiteSettings(),
+		})
+		return
+	}
+
+	normIssuer := strings.TrimRight(rawIssuer, "/")
+	normRedirect := ""
+	if rawRedirectURI != "" {
+		normRedirect = sanitizeRedirectURI(rawRedirectURI)
+	}
+	if req.OAuthClientSecret != nil && strings.TrimSpace(*req.OAuthClientSecret) != "" {
+		_ = s.setOAuthClientSecret(strings.TrimSpace(*req.OAuthClientSecret))
+	}
+	allowReg := "true"
+	if req.OAuthAllowRegistration != nil && !*req.OAuthAllowRegistration {
+		allowReg = "false"
+	} else if req.OAuthAllowRegistration == nil && !current.OAuthAllowRegistration {
+		allowReg = "false"
+	}
+
+	_ = s.setSettingKV(map[string]string{
+		"oauth_issuer":             normIssuer,
+		"wimotek_issuer":           normIssuer,
+		"oauth_client_id":          rawClientID,
+		"oauth_redirect_uri":       normRedirect,
+		"oauth_allow_registration": allowReg,
+		"oauth_linked":             "true",
+		"wimotek_oauth_enabled":    "true",
+	})
+
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.oauth_linked", "site_settings", "wimotek_oauth",
+		fmt.Sprintf("校验通过并启用 wimotek/OAuth 统一单点登录 (Issuer=%s, ClientID=%s)", normIssuer, rawClientID),
+		clientIP(r))
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"checks":    validation.Checks,
+		"discovery": validation.Discovery,
+		"settings":  s.getSiteSettings(),
+	})
+}
+
+func (s *Server) handleAdminUnlinkOAuth(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	ctx, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	_ = s.setSettingKV(map[string]string{
+		"oauth_linked":          "false",
+		"wimotek_oauth_enabled": "false",
+	})
+	s.writeAudit(&ctx.User.ID, ctx.User.Username, "admin.oauth_unlinked", "site_settings", "wimotek_oauth",
+		"管理员断开 wimotek/OAuth 统一单点登录（保留已配置参数，登录入口已关闭）", clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"settings": s.getSiteSettings(),
+	})
 }
 
 func (s *Server) handleAdminAnalytics(w http.ResponseWriter, r *http.Request) {

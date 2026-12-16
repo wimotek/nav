@@ -35,23 +35,33 @@ type Server struct {
 	cfg   config.Config
 	store *db.Store
 
-	oauthMu     sync.Mutex
-	oauthStates map[string]oauthPendingState
+	oauthMu       sync.Mutex
+	oauthStates   map[string]oauthPendingState
+	oidcDiscovery map[string]cachedDiscovery
+	oidcJwks      map[string]cachedJWKS
+	oidcPending   map[string]pendingOidcProfile
+	oauthEncKey   []byte
 }
 
 type oauthPendingState struct {
 	nonce        string
+	oidcNonce    string
 	codeVerifier string
 	linkUserID   int64
 	redirectURI  string
+	returnTo     string
 	expiresAt    time.Time
 }
 
 func NewServer(cfg config.Config, store *db.Store) *Server {
 	return &Server{
-		cfg:         cfg,
-		store:       store,
-		oauthStates: make(map[string]oauthPendingState),
+		cfg:           cfg,
+		store:         store,
+		oauthStates:   make(map[string]oauthPendingState),
+		oidcDiscovery: make(map[string]cachedDiscovery),
+		oidcJwks:      make(map[string]cachedJWKS),
+		oidcPending:   make(map[string]pendingOidcProfile),
+		oauthEncKey:   resolveOAuthEncryptionKey(cfg.OAuthEncryptionKey, cfg.DataDir),
 	}
 }
 
@@ -61,6 +71,7 @@ type UserRecord struct {
 	Email             string
 	DisplayName       string
 	PasswordHash      string
+	HasLocalPassword  bool
 	Role              string
 	Tier              string
 	IsActive          bool
@@ -83,6 +94,7 @@ type AuthContext struct {
 	SessionTokenHash      string
 	SessionExpiresAt      int64
 	SessionRememberDevice bool
+	SessionOidcIDToken    string
 }
 
 type TierQuota struct {
@@ -112,9 +124,17 @@ type SiteSettings struct {
 	TurnstileSiteKey              string     `json:"turnstile_site_key"`
 	WimotekOAuthEnabled           bool       `json:"wimotek_oauth_enabled"`
 	WimotekIssuer                 string     `json:"wimotek_issuer"`
-	WimotekEnvReady               bool       `json:"wimotek_env_ready,omitempty"`
-	WimotekClientIDConfigured     bool       `json:"wimotek_client_id_configured,omitempty"`
-	WimotekClientSecretConfigured bool       `json:"wimotek_client_secret_configured,omitempty"`
+	OAuthIssuer                   string     `json:"oauth_issuer"`
+	OAuthClientID                 string     `json:"oauth_client_id"`
+	OAuthRedirectURI              string     `json:"oauth_redirect_uri"`
+	OAuthAllowRegistration        bool       `json:"oauth_allow_registration"`
+	OAuthLinked                   bool       `json:"oauth_linked"`
+	OAuthCredentialsReady         bool       `json:"oauth_credentials_ready"`
+	OAuthClientSecretConfigured   bool       `json:"oauth_client_secret_configured"`
+	OAuthClientSecretSource       string     `json:"oauth_client_secret_source"`
+	WimotekEnvReady               bool       `json:"wimotek_env_ready"`
+	WimotekClientIDConfigured     bool       `json:"wimotek_client_id_configured"`
+	WimotekClientSecretConfigured bool       `json:"wimotek_client_secret_configured"`
 	DBDriver                      string     `json:"db_driver"`
 	CacheDriver                   string     `json:"cache_driver"`
 	RedisURL                      string     `json:"redis_url"`
@@ -123,25 +143,27 @@ type SiteSettings struct {
 }
 
 type PublicUser struct {
-	ID                   int64      `json:"id"`
-	Username             string     `json:"username"`
-	Email                string     `json:"email"`
-	DisplayName          string     `json:"display_name"`
-	Role                 string     `json:"role"`
-	Tier                 string     `json:"tier"`
-	IsActive             bool       `json:"is_active"`
-	DefaultScope         string     `json:"default_scope"`
-	SearchIncludeSite    bool       `json:"search_include_site"`
-	HomepageTemplate     string     `json:"homepage_template"`
-	DefaultFocusMode     bool       `json:"default_focus_mode"`
-	Theme                string     `json:"theme"`
-	Locale               string     `json:"locale"`
-	OAuthProvider        *string    `json:"oauth_provider"`
-	CustomDomain         *string    `json:"custom_domain"`
-	CustomDomainVerified bool       `json:"custom_domain_verified"`
-	CreatedAt            string     `json:"created_at"`
-	Usage                *UserUsage `json:"usage,omitempty"`
-	Limits               *TierQuota `json:"limits,omitempty"`
+	ID                   int64               `json:"id"`
+	Username             string              `json:"username"`
+	Email                string              `json:"email"`
+	DisplayName          string              `json:"display_name"`
+	Role                 string              `json:"role"`
+	Tier                 string              `json:"tier"`
+	IsActive             bool                `json:"is_active"`
+	HasLocalPassword     bool                `json:"has_local_password"`
+	DefaultScope         string              `json:"default_scope"`
+	SearchIncludeSite    bool                `json:"search_include_site"`
+	HomepageTemplate     string              `json:"homepage_template"`
+	DefaultFocusMode     bool                `json:"default_focus_mode"`
+	Theme                string              `json:"theme"`
+	Locale               string              `json:"locale"`
+	OAuthProvider        *string             `json:"oauth_provider"`
+	OAuthIdentities      []OAuthIdentityInfo `json:"oauth_identities"`
+	CustomDomain         *string             `json:"custom_domain"`
+	CustomDomainVerified bool                `json:"custom_domain_verified"`
+	CreatedAt            string              `json:"created_at"`
+	Usage                *UserUsage          `json:"usage,omitempty"`
+	Limits               *TierQuota          `json:"limits,omitempty"`
 }
 
 type UserUsage struct {
@@ -171,12 +193,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
 
 	// Auth & Sessions & Profile
+	mux.HandleFunc("GET /login", s.handleLoginRoute)
+	mux.HandleFunc("GET /logout", s.handleLogoutRoute)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/wimotek/url", s.handleWimotekURL)
 	mux.HandleFunc("GET /auth/callback", s.handleWimotekCallback)
 	mux.HandleFunc("GET /auth/callback/", s.handleWimotekCallback)
+	mux.HandleFunc("GET /api/auth/oidc/pending/{token}", s.handleGetPendingOidc)
+	mux.HandleFunc("POST /api/auth/oidc/bind", s.handleBindOidcLocal)
+	mux.HandleFunc("POST /api/auth/oidc/register", s.handleRegisterOidcNew)
 	mux.HandleFunc("GET /api/me", s.handleGetMe)
 	mux.HandleFunc("PUT /api/me", s.handleUpdateMe)
 	mux.HandleFunc("DELETE /api/me/oauth/wimotek", s.handleUnlinkWimotekOAuth)
@@ -243,12 +270,15 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/users", s.handleAdminListUsers)
 	mux.HandleFunc("POST /api/admin/users", s.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", s.handleAdminUpdateUser)
+	mux.HandleFunc("DELETE /api/admin/users/{id}/oauth/{identityId}", s.handleAdminUnlinkUserOAuth)
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser)
 	mux.HandleFunc("GET /api/admin/sessions", s.handleAdminListSessions)
 	mux.HandleFunc("PUT /api/admin/sessions/{id}", s.handleAdminUpdateSessionNote)
 	mux.HandleFunc("DELETE /api/admin/sessions/{id}", s.handleAdminDeleteSession)
 	mux.HandleFunc("GET /api/admin/settings", s.handleAdminGetSettings)
 	mux.HandleFunc("PUT /api/admin/settings", s.handleAdminUpdateSettings)
+	mux.HandleFunc("POST /api/admin/oauth/link", s.handleAdminLinkOAuth)
+	mux.HandleFunc("POST /api/admin/oauth/unlink", s.handleAdminUnlinkOAuth)
 	mux.HandleFunc("GET /api/admin/analytics", s.handleAdminAnalytics)
 	mux.HandleFunc("GET /api/admin/audit", s.handleAdminAudit)
 	mux.HandleFunc("GET /api/admin/crons", s.handleAdminListCrons)
@@ -526,23 +556,25 @@ func (s *Server) authenticate(r *http.Request) AuthContext {
 			ctx.TokenScopes = scopes
 			return ctx
 		}
-		if u, hash, expAt, rem := s.lookupSession(bearer); u != nil {
+		if u, hash, expAt, rem, oidcTok := s.lookupSession(bearer); u != nil {
 			ctx.User = u
 			ctx.Method = "session"
 			ctx.SessionTokenHash = hash
 			ctx.SessionExpiresAt = expAt
 			ctx.SessionRememberDevice = rem
+			ctx.SessionOidcIDToken = oidcTok
 			return ctx
 		}
 	}
 
 	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
-		if u, hash, expAt, rem := s.lookupSession(strings.TrimSpace(c.Value)); u != nil {
+		if u, hash, expAt, rem, oidcTok := s.lookupSession(strings.TrimSpace(c.Value)); u != nil {
 			ctx.User = u
 			ctx.Method = "session"
 			ctx.SessionTokenHash = hash
 			ctx.SessionExpiresAt = expAt
 			ctx.SessionRememberDevice = rem
+			ctx.SessionOidcIDToken = oidcTok
 		}
 	}
 
@@ -574,10 +606,10 @@ func (s *Server) scanUser(row interface {
 	Scan(dest ...any) error
 }) (*UserRecord, error) {
 	var u UserRecord
-	var isActive, searchInclude, defaultFocus int
+	var hasLocalPass, isActive, searchInclude, defaultFocus int
 	var oauthProv, oauthSub sql.NullString
 	err := row.Scan(
-		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
+		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash, &hasLocalPass,
 		&u.Role, &u.Tier, &isActive, &u.DefaultScope, &searchInclude,
 		&u.HomepageTemplate, &defaultFocus, &u.Theme, &u.Locale, &oauthProv, &oauthSub,
 		&u.CreatedAt, &u.UpdatedAt,
@@ -585,6 +617,7 @@ func (s *Server) scanUser(row interface {
 	if err != nil {
 		return nil, err
 	}
+	u.HasLocalPassword = hasLocalPass != 0
 	u.IsActive = isActive != 0
 	u.SearchIncludeSite = searchInclude != 0
 	u.DefaultFocusMode = defaultFocus != 0
@@ -593,22 +626,23 @@ func (s *Server) scanUser(row interface {
 	return &u, nil
 }
 
-const userSelectCols = `id, username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, default_focus_mode, theme, locale, oauth_provider, oauth_sub, created_at, updated_at`
+const userSelectCols = `id, username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, default_focus_mode, theme, locale, oauth_provider, oauth_sub, created_at, updated_at`
 
 func (s *Server) getUserByID(id int64) (*UserRecord, error) {
 	row := s.store.SQL.QueryRow(`SELECT `+userSelectCols+` FROM users WHERE id = ?`, id)
 	return s.scanUser(row)
 }
 
-func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, bool) {
+func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, bool, string) {
 	hash := sha256Hex(rawToken)
 	var userID int64
 	var expiresAt int64
 	var remInt int
 	var lastSeenAt sql.NullString
-	err := s.store.SQL.QueryRow(`SELECT user_id, expires_at, remember_device, last_seen_at FROM sessions WHERE token_hash = ?`, hash).Scan(&userID, &expiresAt, &remInt, &lastSeenAt)
+	var oidcIDTok sql.NullString
+	err := s.store.SQL.QueryRow(`SELECT user_id, expires_at, remember_device, last_seen_at, oidc_id_token FROM sessions WHERE token_hash = ?`, hash).Scan(&userID, &expiresAt, &remInt, &lastSeenAt, &oidcIDTok)
 	if err != nil {
-		return nil, "", 0, false
+		return nil, "", 0, false, ""
 	}
 	// expiresAt == 0 means permanent session (never expires until revoked/disabled)
 	if expiresAt != 0 && expiresAt <= time.Now().UnixMilli() {
@@ -616,11 +650,11 @@ func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, boo
 			_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hash)
 			return e
 		})
-		return nil, "", 0, false
+		return nil, "", 0, false, ""
 	}
 	u, err := s.getUserByID(userID)
 	if err != nil || !u.IsActive {
-		return nil, "", 0, false
+		return nil, "", 0, false, ""
 	}
 	// Throttle last_seen_at writes to at most once every 60s to prevent write-lock stalls on concurrent requests
 	shouldTouch := true
@@ -635,7 +669,7 @@ func (s *Server) lookupSession(rawToken string) (*UserRecord, string, int64, boo
 			return e
 		})
 	}
-	return u, hash, expiresAt, remInt != 0
+	return u, hash, expiresAt, remInt != 0, oidcIDTok.String
 }
 
 func (s *Server) lookupAPIToken(rawToken string) (*UserRecord, string) {
@@ -669,6 +703,10 @@ func (s *Server) lookupAPIToken(rawToken string) (*UserRecord, string) {
 }
 
 func (s *Server) createSession(userID int64, rememberDevice bool, r *http.Request) (string, int, error) {
+	return s.createSessionWithOidc(userID, rememberDevice, r, "")
+}
+
+func (s *Server) createSessionWithOidc(userID int64, rememberDevice bool, r *http.Request, oidcIDToken string) (string, int, error) {
 	rawToken := randomHex(32)
 	hash := sha256Hex(rawToken)
 	rememberDays := s.getSiteSettings().RememberLoginDays
@@ -687,11 +725,15 @@ func (s *Server) createSession(userID int64, rememberDevice bool, r *http.Reques
 	now := nowISO()
 	dev := parseDeviceName(r.Header.Get("User-Agent"))
 	ip := clientIP(r)
+	var idTokVal any
+	if strings.TrimSpace(oidcIDToken) != "" {
+		idTokVal = strings.TrimSpace(oidcIDToken)
+	}
 	err := s.store.WithWriteLock(func() error {
 		_, e := s.store.SQL.Exec(
-			`INSERT INTO sessions (token_hash, user_id, expires_at, remember_device, device_name, device_note, ip, last_seen_at, created_at)
-			 VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
-			hash, userID, expiresAt, remInt, dev, ip, now, now,
+			`INSERT INTO sessions (token_hash, user_id, expires_at, remember_device, device_name, device_note, ip, oidc_id_token, last_seen_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+			hash, userID, expiresAt, remInt, dev, ip, idTokVal, now, now,
 		)
 		return e
 	})
@@ -699,9 +741,13 @@ func (s *Server) createSession(userID int64, rememberDevice bool, r *http.Reques
 }
 
 func (s *Server) toPublicUser(u *UserRecord) PublicUser {
+	identities := s.listUserOAuthIdentities(u.ID)
 	var oauthPtr *string
 	if u.OAuthProvider != "" {
 		v := u.OAuthProvider
+		oauthPtr = &v
+	} else if len(identities) > 0 {
+		v := identities[0].Provider
 		oauthPtr = &v
 	}
 
@@ -738,7 +784,7 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 	}
 	theme := u.Theme
 	if theme == "" {
-		theme = "dark"
+		theme = "system"
 	}
 	locale := u.Locale
 	if locale == "" {
@@ -757,6 +803,7 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 		Role:                 u.Role,
 		Tier:                 u.Tier,
 		IsActive:             u.IsActive,
+		HasLocalPassword:     u.HasLocalPassword,
 		DefaultScope:         scope,
 		SearchIncludeSite:    u.SearchIncludeSite,
 		HomepageTemplate:     tpl,
@@ -764,6 +811,7 @@ func (s *Server) toPublicUser(u *UserRecord) PublicUser {
 		Theme:                theme,
 		Locale:               locale,
 		OAuthProvider:        oauthPtr,
+		OAuthIdentities:      identities,
 		CustomDomain:         domPtr,
 		CustomDomainVerified: domVerified,
 		CreatedAt:            u.CreatedAt,
@@ -829,10 +877,16 @@ func (s *Server) getSiteSettings() SiteSettings {
 		}
 	}
 
-	clientIDConfigured := strings.TrimSpace(s.cfg.WimotekClientID) != ""
-	clientSecretConfigured := strings.TrimSpace(s.cfg.WimotekClientSecret) != ""
-	envReady := clientIDConfigured && clientSecretConfigured
-	wimotekIssuer := sanitizeWimotekIssuer(getStr("wimotek_issuer", s.cfg.WimotekIssuer), s.cfg.WimotekIssuer)
+	rawIssuer := getStr("oauth_issuer", getStr("wimotek_issuer", s.cfg.WimotekIssuer))
+	oauthIssuer := sanitizeWimotekIssuer(rawIssuer, s.cfg.WimotekIssuer)
+	oauthClientID := strings.TrimSpace(getStr("oauth_client_id", s.cfg.WimotekClientID))
+	oauthRedirectURI := strings.TrimRight(strings.TrimSpace(getStr("oauth_redirect_uri", s.cfg.OAuthRedirectURI)), "/")
+	secretVal, secretSrc := s.getOAuthClientSecret()
+	clientIDConfigured := oauthClientID != ""
+	clientSecretConfigured := secretVal != ""
+	credentialsReady := oauthIssuer != "" && clientIDConfigured && clientSecretConfigured
+	oauthLinked := getBool("oauth_linked", false)
+	active := oauthLinked && credentialsReady
 
 	return SiteSettings{
 		SiteName:                      getStr("site_name", "nav"),
@@ -847,9 +901,17 @@ func (s *Server) getSiteSettings() SiteSettings {
 		BackupRetentionCount:          getInt("backup_retention_count", s.cfg.BackupRetentionCount),
 		TurnstileEnabled:              getBool("turnstile_enabled", false),
 		TurnstileSiteKey:              getStr("turnstile_site_key", s.cfg.TurnstileSiteKey),
-		WimotekOAuthEnabled:           getBool("wimotek_oauth_enabled", true),
-		WimotekIssuer:                 wimotekIssuer,
-		WimotekEnvReady:               envReady,
+		WimotekOAuthEnabled:           active,
+		WimotekIssuer:                 oauthIssuer,
+		OAuthIssuer:                   oauthIssuer,
+		OAuthClientID:                 oauthClientID,
+		OAuthRedirectURI:              oauthRedirectURI,
+		OAuthAllowRegistration:        getBool("oauth_allow_registration", true),
+		OAuthLinked:                   oauthLinked,
+		OAuthCredentialsReady:         credentialsReady,
+		OAuthClientSecretConfigured:   clientSecretConfigured,
+		OAuthClientSecretSource:       secretSrc,
+		WimotekEnvReady:               active,
 		WimotekClientIDConfigured:     clientIDConfigured,
 		WimotekClientSecretConfigured: clientSecretConfigured,
 		DBDriver:                      getStr("db_driver", s.cfg.DBDriver),
@@ -863,7 +925,7 @@ func (s *Server) getSiteSettings() SiteSettings {
 func sanitizeWimotekIssuer(raw, fallback string) string {
 	def := strings.TrimRight(strings.TrimSpace(fallback), "/")
 	if def == "" {
-		def = "https://id.wimotek.com"
+		def = "https://auth.wimotek.com"
 	}
 	cand := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if cand == "" {
@@ -873,9 +935,7 @@ func sanitizeWimotekIssuer(raw, fallback string) string {
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
 		return def
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" ||
-		strings.HasPrefix(host, "169.254.") || strings.HasSuffix(host, ".internal") {
+	if isBlockedInternalHost(u.Hostname()) {
 		return def
 	}
 	return strings.TrimRight(u.Scheme+"://"+u.Host+u.Path, "/")

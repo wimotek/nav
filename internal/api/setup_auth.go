@@ -24,18 +24,21 @@ var (
 // 1. FIRST-RUN SETUP WIZARD
 // ============================================================
 
-func (s *Server) handleSetupStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.getSiteSettings()
+	oauthCfg := s.getEffectiveOAuthConfig(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"initialized":           st.Initialized,
-		"db_driver":             st.DBDriver,
-		"cache_driver":          st.CacheDriver,
-		"issuer_url":            st.IssuerURL,
-		"wimotek_oauth_enabled": st.WimotekOAuthEnabled,
-		"wimotek_issuer":        st.WimotekIssuer,
-		"wimotek_env_ready":     st.WimotekEnvReady,
-		"wimotek_configured":    st.WimotekOAuthEnabled && st.WimotekEnvReady,
-		"turnstile_site_key":    st.TurnstileSiteKey,
+		"initialized":              st.Initialized,
+		"db_driver":                st.DBDriver,
+		"cache_driver":             st.CacheDriver,
+		"issuer_url":               st.IssuerURL,
+		"oauth_linked":             oauthCfg.Linked,
+		"wimotek_oauth_enabled":    oauthCfg.Configured,
+		"wimotek_issuer":           oauthCfg.Issuer,
+		"wimotek_env_ready":        oauthCfg.Configured,
+		"wimotek_configured":       oauthCfg.Configured,
+		"oauth_allow_registration": oauthCfg.AllowNewUserRegistration,
+		"turnstile_site_key":       st.TurnstileSiteKey,
 	})
 }
 
@@ -153,8 +156,8 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 			return e
 		}
 		res, e := s.store.SQL.Exec(
-			`INSERT INTO users (username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, 'owner', 'enterprise', 1, 'mine', 1, 'desktop', 'dark', 'zh-CN', ?, ?)`,
+			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 1, 'owner', 'enterprise', 1, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?)`,
 			username, email, username, passHash, now, now,
 		)
 		if e != nil {
@@ -348,8 +351,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var newID int64
 	err = s.store.WithWriteLock(func() error {
 		res, e := s.store.SQL.Exec(
-			`INSERT INTO users (username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, 'user', 'free', 1, 'mine', 1, 'desktop', 'dark', 'zh-CN', ?, ?)`,
+			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 1, 'user', 'free', 1, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?)`,
 			cleanUser, cleanEmail, displayName, passHash, now, now,
 		)
 		if e != nil {
@@ -385,7 +388,20 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+func (s *Server) resolveSloLogoutURL(r *http.Request, oidcIDToken string) string {
+	oauthCfg := s.getEffectiveOAuthConfig(r)
+	if !oauthCfg.Configured {
+		return ""
+	}
+	meta, err := s.discoverOidcMetadata(r.Context(), oauthCfg.Issuer, false)
+	if err != nil {
+		return ""
+	}
+	return buildEndSessionURL(meta.EndSessionEndpoint, oauthCfg.RedirectURI, oidcIDToken, oauthCfg.ClientID)
+}
+
+func (s *Server) handleLogoutRoute(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
 	ctx := s.authenticate(r)
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		_ = s.store.WithWriteLock(func() error {
@@ -400,10 +416,53 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if ctx.User != nil {
-		s.writeAudit(&ctx.User.ID, ctx.User.Username, "auth.logout", "session", fmt.Sprintf("%d", ctx.User.ID), "用户退出登录", clientIP(r))
+		s.writeAudit(&ctx.User.ID, ctx.User.Username, "auth.logout", "session", fmt.Sprintf("%d", ctx.User.ID), "用户退出登录并触发 OIDC 单点登出 (SLO)", clientIP(r))
 	}
 	http.SetCookie(w, s.sessionCookie(r, "", false, 0))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if slo := s.resolveSloLogoutURL(r, ctx.SessionOidcIDToken); slo != "" {
+		http.Redirect(w, r, slo, http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	ctx := s.authenticate(r)
+	var req struct {
+		LocalOnly bool `json:"local_only"`
+	}
+	_ = decodeJSON(r, &req, 4096)
+
+	wasOidc := ctx.SessionOidcIDToken != "" || (ctx.User != nil && ctx.User.OAuthProvider == "wimotek")
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash = ?`, sha256Hex(c.Value))
+			return e
+		})
+	}
+	if ctx.SessionTokenHash != "" {
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`DELETE FROM sessions WHERE token_hash = ?`, ctx.SessionTokenHash)
+			return e
+		})
+	}
+	if ctx.User != nil {
+		s.writeAudit(&ctx.User.ID, ctx.User.Username, "auth.logout", "session", fmt.Sprintf("%d", ctx.User.ID), "用户退出登录并吊销当前会话", clientIP(r))
+	}
+	http.SetCookie(w, s.sessionCookie(r, "", false, 0))
+
+	var sloURL any
+	if wasOidc && !req.LocalOnly {
+		if slo := s.resolveSloLogoutURL(r, ctx.SessionOidcIDToken); slo != "" {
+			sloURL = slo
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"slo_url":  sloURL,
+		"was_oidc": wasOidc,
+	})
 }
 
 func (s *Server) getRedirectURI(r *http.Request) string {
@@ -418,37 +477,32 @@ func (s *Server) getRedirectURI(r *http.Request) string {
 	return base + "/auth/callback"
 }
 
-func (s *Server) handleWimotekURL(w http.ResponseWriter, r *http.Request) {
-	st := s.getSiteSettings()
-	redirectURI := s.getRedirectURI(r)
-	if !st.WimotekOAuthEnabled {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error":        "管理员已停用 Wimotek OAuth 登录",
-			"redirect_uri": redirectURI,
-			"issuer":       st.WimotekIssuer,
-		})
-		return
-	}
-	if !st.WimotekEnvReady {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error":        "Wimotek OAuth 尚未配置服务端凭据",
-			"redirect_uri": redirectURI,
-			"issuer":       st.WimotekIssuer,
-		})
-		return
-	}
-
-	var linkUserID int64
-	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "link") {
-		ctx, ok := s.requireAuth(w, r)
-		if !ok {
-			return
+func (s *Server) buildWimotekAuthorizeURL(w http.ResponseWriter, r *http.Request, linkUserID int64, returnTo, prompt, maxAge string) (string, int, map[string]any) {
+	oauthCfg := s.getEffectiveOAuthConfig(r)
+	if !oauthCfg.Configured {
+		msg := "wimotek/OAuth 尚未配置完整凭据（请在管理后台设置 OAUTH_ISSUER / OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET）"
+		if !oauthCfg.Linked {
+			msg = "wimotek/OAuth 尚未点击 Link 连接启用（请在管理后台校验配置并开启 Link 开关）"
 		}
-		linkUserID = ctx.User.ID
+		return "", http.StatusBadRequest, map[string]any{
+			"error":        msg,
+			"redirect_uri": oauthCfg.RedirectURI,
+			"issuer":       oauthCfg.Issuer,
+		}
 	}
 
+	meta, err := s.discoverOidcMetadata(r.Context(), oauthCfg.Issuer, false)
+	if err != nil {
+		return "", http.StatusBadRequest, map[string]any{
+			"error":  err.Error(),
+			"issuer": oauthCfg.Issuer,
+		}
+	}
+
+	safeReturnTo := sanitizeReturnTo(returnTo, "/")
 	state := randomHex(16)
 	nonce := randomHex(16)
+	oidcNonce := randomHex(16)
 	verifier := randomHex(32)
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
@@ -456,9 +510,11 @@ func (s *Server) handleWimotekURL(w http.ResponseWriter, r *http.Request) {
 	s.oauthMu.Lock()
 	s.oauthStates[state] = oauthPendingState{
 		nonce:        nonce,
+		oidcNonce:    oidcNonce,
 		codeVerifier: verifier,
 		linkUserID:   linkUserID,
-		redirectURI:  redirectURI,
+		redirectURI:  oauthCfg.RedirectURI,
+		returnTo:     safeReturnTo,
 		expiresAt:    time.Now().Add(10 * time.Minute),
 	}
 	s.oauthMu.Unlock()
@@ -474,19 +530,62 @@ func (s *Server) handleWimotekURL(w http.ResponseWriter, r *http.Request) {
 	})
 
 	q := url.Values{}
-	q.Set("client_id", s.cfg.WimotekClientID)
-	q.Set("redirect_uri", redirectURI)
+	q.Set("client_id", oauthCfg.ClientID)
+	q.Set("redirect_uri", oauthCfg.RedirectURI)
 	q.Set("response_type", "code")
 	q.Set("scope", "openid profile email")
 	q.Set("state", state)
+	q.Set("nonce", oidcNonce)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
-	writeJSON(w, http.StatusOK, map[string]string{
-		"url": st.WimotekIssuer + "/oauth/authorize?" + q.Encode(),
-	})
+	if prompt == "login" || prompt == "consent" || prompt == "select_account" {
+		q.Set("prompt", prompt)
+	}
+	if maxAge == "0" {
+		q.Set("max_age", "0")
+	}
+	return meta.AuthorizationEndpoint + "?" + q.Encode(), http.StatusOK, nil
+}
+
+func (s *Server) handleLoginRoute(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	returnTo := sanitizeReturnTo(r.URL.Query().Get("returnTo"), "/")
+	prompt := r.URL.Query().Get("prompt")
+	maxAge := r.URL.Query().Get("max_age")
+	if r.URL.Query().Get("sso") == "1" || r.URL.Query().Get("provider") == "wimotek" {
+		authURL, _, errPayload := s.buildWimotekAuthorizeURL(w, r, 0, returnTo, prompt, maxAge)
+		if errPayload == nil && authURL != "" {
+			http.Redirect(w, r, authURL, http.StatusFound)
+			return
+		}
+	}
+	http.Redirect(w, r, "/?login=1&returnTo="+url.QueryEscape(returnTo), http.StatusFound)
+}
+
+func (s *Server) handleWimotekURL(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	var linkUserID int64
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "link") {
+		ctx, ok := s.requireAuth(w, r)
+		if !ok {
+			return
+		}
+		linkUserID = ctx.User.ID
+	}
+	returnTo := sanitizeReturnTo(r.URL.Query().Get("returnTo"), "/")
+	prompt := r.URL.Query().Get("prompt")
+	maxAge := r.URL.Query().Get("max_age")
+
+	authURL, status, errPayload := s.buildWimotekAuthorizeURL(w, r, linkUserID, returnTo, prompt, maxAge)
+	if errPayload != nil {
+		writeJSON(w, status, errPayload)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"url": authURL})
 }
 
 func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
 	errParam := r.URL.Query().Get("error")
 	code := r.URL.Query().Get("code")
 	state := r.URL.Query().Get("state")
@@ -507,56 +606,59 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 		mode = "link"
 	}
 
-	st := s.getSiteSettings()
+	oauthCfg := s.getEffectiveOAuthConfig(r)
 	nonceMatch := exists && len(pending.nonce) > 0 && subtle.ConstantTimeCompare([]byte(pending.nonce), []byte(cookieNonce)) == 1
-	if errParam != "" || code == "" || !exists || !nonceMatch || time.Now().After(pending.expiresAt) || !st.WimotekOAuthEnabled || !st.WimotekEnvReady {
-		renderOAuthHTML(w, http.StatusBadRequest, false, "Invalid OAuth state", mode)
+	if errParam != "" || code == "" || !exists || !nonceMatch || time.Now().After(pending.expiresAt) || !oauthCfg.Configured {
+		renderOAuthHTML(w, http.StatusBadRequest, false, "Invalid OAuth state", mode, "", "/")
 		return
 	}
 
 	redirectURI := pending.redirectURI
 	if redirectURI == "" {
-		redirectURI = s.getRedirectURI(r)
+		redirectURI = oauthCfg.RedirectURI
 	}
-	issuer := st.WimotekIssuer
+	meta, err := s.discoverOidcMetadata(r.Context(), oauthCfg.Issuer, false)
+	if err != nil {
+		renderOAuthHTML(w, http.StatusBadGateway, false, "OIDC discovery failed", mode, "", "/")
+		return
+	}
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
-	form.Set("client_id", s.cfg.WimotekClientID)
-	form.Set("client_secret", s.cfg.WimotekClientSecret)
+	form.Set("client_id", oauthCfg.ClientID)
+	form.Set("client_secret", oauthCfg.ClientSecret)
 	form.Set("code", code)
 	form.Set("code_verifier", pending.codeVerifier)
 	form.Set("redirect_uri", redirectURI)
 
-	tokReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, issuer+"/oauth/token", strings.NewReader(form.Encode()))
+	tokReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, meta.TokenEndpoint, strings.NewReader(form.Encode()))
 	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	tokReq.Header.Set("Accept", "application/json")
 	resp, err := http.DefaultClient.Do(tokReq)
 	if err != nil {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "Token exchange failed", mode)
+		renderOAuthHTML(w, http.StatusBadGateway, false, "Token exchange failed", mode, "", "/")
 		return
 	}
 	defer resp.Body.Close()
 
 	var tokData struct {
-		AccessToken string `json:"access_token"`
-		Error       string `json:"error"`
+		AccessToken      string `json:"access_token"`
+		IDToken          string `json:"id_token"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&tokData)
 	if resp.StatusCode >= 400 || tokData.AccessToken == "" {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "OAuth token error", mode)
+		msg := tokData.ErrorDescription
+		if msg == "" {
+			msg = tokData.Error
+		}
+		if msg == "" {
+			msg = "OAuth token error"
+		}
+		renderOAuthHTML(w, http.StatusBadGateway, false, msg, mode, "", "/")
 		return
 	}
-
-	uiReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, issuer+"/oauth/userinfo", nil)
-	uiReq.Header.Set("Authorization", "Bearer "+tokData.AccessToken)
-	uiReq.Header.Set("Accept", "application/json")
-	uiResp, err := http.DefaultClient.Do(uiReq)
-	if err != nil {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "Failed to load userinfo", mode)
-		return
-	}
-	defer uiResp.Body.Close()
 
 	var profile struct {
 		Sub               string `json:"sub"`
@@ -564,9 +666,49 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 		Email             string `json:"email"`
 		Name              string `json:"name"`
 	}
-	_ = json.NewDecoder(uiResp.Body).Decode(&profile)
+
+	if tokData.IDToken != "" {
+		claims, verifyErr := s.verifyOidcIDToken(r.Context(), tokData.IDToken, meta, oauthCfg.ClientID, pending.oidcNonce)
+		if verifyErr != nil {
+			renderOAuthHTML(w, http.StatusBadGateway, false, verifyErr.Error(), mode, "", "/")
+			return
+		}
+		profile.Sub, _ = claims["sub"].(string)
+		profile.PreferredUsername, _ = claims["preferred_username"].(string)
+		profile.Email, _ = claims["email"].(string)
+		profile.Name, _ = claims["name"].(string)
+	}
+
+	if (profile.Sub == "" || profile.Email == "") && meta.UserinfoEndpoint != "" {
+		uiReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, meta.UserinfoEndpoint, nil)
+		uiReq.Header.Set("Authorization", "Bearer "+tokData.AccessToken)
+		uiReq.Header.Set("Accept", "application/json")
+		if uiResp, uiErr := http.DefaultClient.Do(uiReq); uiErr == nil {
+			var ui struct {
+				Sub               string `json:"sub"`
+				PreferredUsername string `json:"preferred_username"`
+				Email             string `json:"email"`
+				Name              string `json:"name"`
+			}
+			_ = json.NewDecoder(uiResp.Body).Decode(&ui)
+			_ = uiResp.Body.Close()
+			if profile.Sub == "" {
+				profile.Sub = ui.Sub
+			}
+			if profile.PreferredUsername == "" {
+				profile.PreferredUsername = ui.PreferredUsername
+			}
+			if profile.Email == "" {
+				profile.Email = ui.Email
+			}
+			if profile.Name == "" {
+				profile.Name = ui.Name
+			}
+		}
+	}
+
 	if profile.Sub == "" {
-		renderOAuthHTML(w, http.StatusBadGateway, false, "Missing user subject", mode)
+		renderOAuthHTML(w, http.StatusBadGateway, false, "Missing user subject", mode, "", "/")
 		return
 	}
 
@@ -574,105 +716,100 @@ func (s *Server) handleWimotekCallback(w http.ResponseWriter, r *http.Request) {
 	if pending.linkUserID > 0 {
 		var taken int
 		_ = s.store.SQL.QueryRow(
-			`SELECT COUNT(*) FROM users WHERE oauth_provider = 'wimotek' AND oauth_sub = ? AND id != ?`,
+			`SELECT COUNT(*) FROM user_oauth_identities WHERE provider = 'wimotek' AND provider_sub = ? AND user_id != ?`,
 			profile.Sub, pending.linkUserID,
 		).Scan(&taken)
 		if taken > 0 {
-			renderOAuthHTML(w, http.StatusConflict, false, "该 Wimotek 账号已绑定至其他用户", "link")
+			renderOAuthHTML(w, http.StatusConflict, false, "该 wimotek/OAuth 账号已绑定至其他用户", "link", "", "/")
 			return
 		}
 		linkErr := s.store.WithWriteLock(func() error {
+			if s.store.Driver == "mysql" {
+				_, e := s.store.SQL.Exec(
+					`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+					 VALUES (?, 'wimotek', ?, ?, ?)
+					 ON DUPLICATE KEY UPDATE email = VALUES(email), linked_at = VALUES(linked_at)`,
+					pending.linkUserID, profile.Sub, strings.ToLower(strings.TrimSpace(profile.Email)), nowISO(),
+				)
+				return e
+			}
 			_, e := s.store.SQL.Exec(
-				`UPDATE users SET oauth_provider = 'wimotek', oauth_sub = ?, updated_at = ? WHERE id = ?`,
-				profile.Sub, nowISO(), pending.linkUserID,
+				`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+				 VALUES (?, 'wimotek', ?, ?, ?)
+				 ON CONFLICT(provider, provider_sub) DO UPDATE SET email = excluded.email, linked_at = excluded.linked_at`,
+				pending.linkUserID, profile.Sub, strings.ToLower(strings.TrimSpace(profile.Email)), nowISO(),
 			)
 			return e
 		})
 		if linkErr != nil {
-			renderOAuthHTML(w, http.StatusInternalServerError, false, "绑定 Wimotek 账号失败", "link")
+			renderOAuthHTML(w, http.StatusInternalServerError, false, "绑定 wimotek/OAuth 账号失败", "link", "", "/")
 			return
 		}
+		s.syncLegacyUserOAuthColumns(pending.linkUserID)
 		if linkedUser, uErr := s.getUserByID(pending.linkUserID); uErr == nil && linkedUser != nil {
 			s.writeAudit(&linkedUser.ID, linkedUser.Username, "auth.oauth_linked", "user", fmt.Sprintf("%d", linkedUser.ID),
-				"手动绑定 Wimotek OAuth 账号", clientIP(r))
+				"手动绑定 wimotek/OAuth 账号", clientIP(r))
 		}
-		renderOAuthHTML(w, http.StatusOK, true, "", "link")
+		renderOAuthHTML(w, http.StatusOK, true, "", "link", "", pending.returnTo)
 		return
 	}
 
-	// Standard login / auto-provision flow
-	row := s.store.SQL.QueryRow(
-		`SELECT `+userSelectCols+` FROM users WHERE (oauth_provider = 'wimotek' AND oauth_sub = ?) OR (email != '' AND email = ?) LIMIT 1`,
-		profile.Sub, profile.Email,
-	)
-	u, err := s.scanUser(row)
-	if err != nil {
-		if !st.RegistrationEnabled {
-			renderOAuthHTML(w, http.StatusForbidden, false, "Registration is disabled", "login")
+	// Standard login flow: look up existing binding in user_oauth_identities (or legacy column)
+	var existingUID int64
+	if err := s.store.SQL.QueryRow(
+		`SELECT user_id FROM user_oauth_identities WHERE provider = 'wimotek' AND provider_sub = ? LIMIT 1`,
+		profile.Sub,
+	).Scan(&existingUID); err != nil {
+		_ = s.store.SQL.QueryRow(
+			`SELECT id FROM users WHERE oauth_provider = 'wimotek' AND oauth_sub = ? LIMIT 1`,
+			profile.Sub,
+		).Scan(&existingUID)
+	}
+
+	if existingUID > 0 {
+		u, uErr := s.getUserByID(existingUID)
+		if uErr != nil || u == nil || !u.IsActive {
+			renderOAuthHTML(w, http.StatusForbidden, false, "账号已被管理员禁用", "login", "", "/")
 			return
 		}
-		uname := strings.ToLower(strings.TrimSpace(profile.PreferredUsername))
-		if uname == "" {
-			uname = "wmk_" + randomHex(4)
-		}
-		email := profile.Email
-		if email == "" {
-			email = uname + "@wimotek.local"
-		}
-		disp := profile.Name
-		if disp == "" {
-			disp = uname
-		}
-		passHash, _ := hashPassword(randomHex(24))
-		now := nowISO()
-		var newID int64
-		_ = s.store.WithWriteLock(func() error {
-			res, e := s.store.SQL.Exec(
-				`INSERT INTO users (username, email, display_name, password_hash, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, oauth_provider, oauth_sub, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, 'user', 'free', 1, 'mine', 1, 'desktop', 'dark', 'zh-CN', 'wimotek', ?, ?, ?)`,
-				uname, email, disp, passHash, profile.Sub, now, now,
-			)
-			if e != nil {
-				return e
-			}
-			newID, _ = res.LastInsertId()
-			return nil
-		})
-		s.ensureDefaultDesktop(newID)
-		u, _ = s.getUserByID(newID)
-	} else if u != nil && (u.OAuthProvider != "wimotek" || u.OAuthSub == "") {
-		// Auto-bind matched email account on first Wimotek OAuth login
-		_ = s.store.WithWriteLock(func() error {
-			_, e := s.store.SQL.Exec(
-				`UPDATE users SET oauth_provider = 'wimotek', oauth_sub = ?, updated_at = ? WHERE id = ?`,
-				profile.Sub, nowISO(), u.ID,
-			)
-			return e
-		})
-	}
-	if u == nil || !u.IsActive {
-		renderOAuthHTML(w, http.StatusForbidden, false, "Account disabled", "login")
+		token, rememberDays, _ := s.createSessionWithOidc(u.ID, true, r, tokData.IDToken)
+		s.writeAudit(&u.ID, u.Username, "auth.oauth_login", "user", fmt.Sprintf("%d", u.ID),
+			"通过 wimotek/OAuth (OIDC) 单点登录成功", clientIP(r))
+		http.SetCookie(w, s.sessionCookie(r, token, true, rememberDays))
+		renderOAuthHTML(w, http.StatusOK, true, "", "login", "", pending.returnTo)
 		return
 	}
-	token, rememberDays, _ := s.createSession(u.ID, true, r)
-	s.writeAudit(&u.ID, u.Username, "auth.oauth_login", "user", fmt.Sprintf("%d", u.ID),
-		"通过 Wimotek OAuth / OIDC 登录成功", clientIP(r))
-	http.SetCookie(w, s.sessionCookie(r, token, true, rememberDays))
-	renderOAuthHTML(w, http.StatusOK, true, "", "login")
+
+	// First-time OIDC user -> hand off to explicit bind-or-register onboarding modal
+	pendingToken := s.createPendingOidcOnboarding(pendingOidcProfile{
+		Provider:          "wimotek",
+		Sub:               profile.Sub,
+		Email:             strings.ToLower(strings.TrimSpace(profile.Email)),
+		Name:              strings.TrimSpace(profile.Name),
+		PreferredUsername: strings.TrimSpace(profile.PreferredUsername),
+		IDToken:           tokData.IDToken,
+		ReturnTo:          sanitizeReturnTo(pending.returnTo, "/"),
+	})
+	renderOAuthHTML(w, http.StatusOK, true, "", "onboarding", pendingToken, sanitizeReturnTo(pending.returnTo, "/"))
 }
 
-func renderOAuthHTML(w http.ResponseWriter, status int, ok bool, errMsg string, mode string) {
+func renderOAuthHTML(w http.ResponseWriter, status int, ok bool, errMsg, mode, pendingToken, returnTo string) {
+	setNoStoreAuthHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	var msg, ev string
-	if mode == "link" {
-		msg = "Wimotek 账号绑定成功，正在返回..."
+	switch mode {
+	case "link":
+		msg = "wimotek/OAuth 账号绑定成功，正在返回..."
 		ev = "OAUTH_LINK_SUCCESS"
 		if !ok {
-			msg = "Wimotek 账号绑定失败：" + html.EscapeString(errMsg)
+			msg = "wimotek/OAuth 账号绑定失败：" + html.EscapeString(errMsg)
 			ev = "OAUTH_LINK_ERROR"
 		}
-	} else {
+	case "onboarding":
+		msg = "首次 OIDC 登录，请在原页面完成账号绑定或注册..."
+		ev = "OAUTH_ONBOARDING_REQUIRED"
+	default:
 		msg = "登录成功，正在返回..."
 		ev = "OAUTH_AUTH_SUCCESS"
 		if !ok {
@@ -680,27 +817,250 @@ func renderOAuthHTML(w http.ResponseWriter, status int, ok bool, errMsg string, 
 			ev = "OAUTH_AUTH_ERROR"
 		}
 	}
-	_, _ = fmt.Fprintf(w, `<!doctype html><html><body style="font-family:sans-serif;padding:24px"><p>%s</p><script>if(window.opener){window.opener.postMessage({type:%q,error:%q},window.location.origin);window.close();}</script></body></html>`, msg, ev, errMsg)
+	fallbackRedirect := sanitizeReturnTo(returnTo, "/")
+	if mode == "onboarding" && pendingToken != "" {
+		fallbackRedirect = "/?oidc_onboarding=" + url.QueryEscape(pendingToken) + "&returnTo=" + url.QueryEscape(fallbackRedirect)
+	}
+	_, _ = fmt.Fprintf(
+		w,
+		`<!doctype html><html><body style="font-family:sans-serif;padding:24px"><p>%s</p><script>if(window.opener){window.opener.postMessage({type:%q,error:%q,pending_token:%q,returnTo:%q},window.location.origin);window.close();}else{window.location.replace(%q);}</script></body></html>`,
+		msg, ev, errMsg, pendingToken, sanitizeReturnTo(returnTo, "/"), fallbackRedirect,
+	)
+}
+
+func (s *Server) handleGetPendingOidc(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	token := strings.TrimSpace(r.PathValue("token"))
+	p, ok := s.peekPendingOidcOnboarding(token)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "OIDC 引导会话已过期或不存在，请重新通过 wimotek/OAuth 登录")
+		return
+	}
+	oauthCfg := s.getEffectiveOAuthConfig(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider":           p.Provider,
+		"email":              p.Email,
+		"name":               p.Name,
+		"preferred_username": p.PreferredUsername,
+		"returnTo":           p.ReturnTo,
+		"allow_registration": oauthCfg.AllowNewUserRegistration,
+	})
+}
+
+func (s *Server) handleBindOidcLocal(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	var req struct {
+		PendingToken   string `json:"pending_token"`
+		Username       string `json:"username"`
+		Password       string `json:"password"`
+		RememberDevice *bool  `json:"remember_device"`
+	}
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if _, ok := s.peekPendingOidcOnboarding(strings.TrimSpace(req.PendingToken)); !ok {
+		writeErr(w, http.StatusGone, "OIDC 引导会话已过期，请重新登录")
+		return
+	}
+	loginID := strings.TrimSpace(req.Username)
+	if loginID == "" || req.Password == "" {
+		writeErr(w, http.StatusBadRequest, "请输入本地账号和密码")
+		return
+	}
+	row := s.store.SQL.QueryRow(
+		`SELECT `+userSelectCols+` FROM users WHERE username = ? OR email = ? LIMIT 1`,
+		loginID, loginID,
+	)
+	u, err := s.scanUser(row)
+	if err != nil || !verifyPassword(req.Password, u.PasswordHash) {
+		writeErr(w, http.StatusUnauthorized, "本地账号或密码错误")
+		return
+	}
+	if !u.IsActive {
+		writeErr(w, http.StatusForbidden, "账号已被管理员禁用")
+		return
+	}
+
+	consumed, ok := s.consumePendingOidcOnboarding(strings.TrimSpace(req.PendingToken))
+	if !ok {
+		writeErr(w, http.StatusGone, "OIDC 引导会话已使用或过期")
+		return
+	}
+
+	if err := s.store.WithWriteLock(func() error {
+		if s.store.Driver == "mysql" {
+			_, e := s.store.SQL.Exec(
+				`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), email = VALUES(email), linked_at = VALUES(linked_at)`,
+				u.ID, consumed.Provider, consumed.Sub, consumed.Email, nowISO(),
+			)
+			return e
+		}
+		_, e := s.store.SQL.Exec(
+			`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(provider, provider_sub) DO UPDATE SET user_id = excluded.user_id, email = excluded.email, linked_at = excluded.linked_at`,
+			u.ID, consumed.Provider, consumed.Sub, consumed.Email, nowISO(),
+		)
+		return e
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "绑定本地账号失败")
+		return
+	}
+	s.syncLegacyUserOAuthColumns(u.ID)
+
+	remember := true
+	if req.RememberDevice != nil {
+		remember = *req.RememberDevice
+	}
+	token, rememberDays, _ := s.createSessionWithOidc(u.ID, remember, r, consumed.IDToken)
+	s.writeAudit(&u.ID, u.Username, "auth.oidc_bound_local", "user", fmt.Sprintf("%d", u.ID),
+		"首次 OIDC 登录验证并绑定已有本地账号", clientIP(r))
+	updated, _ := s.getUserByID(u.ID)
+	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":    token,
+		"user":     s.toPublicUser(updated),
+		"returnTo": consumed.ReturnTo,
+	})
+}
+
+func (s *Server) handleRegisterOidcNew(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
+	oauthCfg := s.getEffectiveOAuthConfig(r)
+	if !oauthCfg.AllowNewUserRegistration {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"code":  "registration_disabled",
+			"error": "管理员已关闭首次 OIDC 登录注册新账号，请绑定已有本地账号",
+		})
+		return
+	}
+	var req struct {
+		PendingToken   string `json:"pending_token"`
+		Username       string `json:"username"`
+		Email          string `json:"email"`
+		DisplayName    string `json:"display_name"`
+		RememberDevice *bool  `json:"remember_device"`
+	}
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	pending, ok := s.peekPendingOidcOnboarding(strings.TrimSpace(req.PendingToken))
+	if !ok {
+		writeErr(w, http.StatusGone, "OIDC 引导会话已过期，请重新登录")
+		return
+	}
+
+	cleanUser := strings.ToLower(strings.TrimSpace(req.Username))
+	if cleanUser == "" {
+		cleanUser = strings.ToLower(strings.TrimSpace(pending.PreferredUsername))
+	}
+	if !usernameRe.MatchString(cleanUser) {
+		writeErr(w, http.StatusBadRequest, "用户名须为 3-24 位小写字母、数字、_ 或 -")
+		return
+	}
+	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
+	if cleanEmail == "" {
+		cleanEmail = strings.ToLower(strings.TrimSpace(pending.Email))
+	}
+	if cleanEmail == "" || !strings.Contains(cleanEmail, "@") {
+		cleanEmail = cleanUser + "@wimotek.local"
+	}
+	disp := strings.TrimSpace(req.DisplayName)
+	if disp == "" {
+		disp = strings.TrimSpace(pending.Name)
+	}
+	if disp == "" {
+		disp = cleanUser
+	}
+
+	var exists int
+	_ = s.store.SQL.QueryRow(`SELECT COUNT(*) FROM users WHERE username = ? OR email = ?`, cleanUser, cleanEmail).Scan(&exists)
+	if exists > 0 {
+		writeErr(w, http.StatusConflict, "用户名或邮箱已被占用，请更换或直接绑定已有本地账号")
+		return
+	}
+
+	consumed, ok := s.consumePendingOidcOnboarding(strings.TrimSpace(req.PendingToken))
+	if !ok {
+		writeErr(w, http.StatusGone, "OIDC 引导会话已使用或过期")
+		return
+	}
+
+	passHash, _ := hashPassword(randomHex(24))
+	now := nowISO()
+	var newID int64
+	if err := s.store.WithWriteLock(func() error {
+		res, e := s.store.SQL.Exec(
+			`INSERT INTO users (username, email, display_name, password_hash, has_local_password, role, tier, is_active, default_scope, search_include_site, homepage_template, theme, locale, oauth_provider, oauth_sub, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 0, 'user', 'free', 1, 'mine', 1, 'desktop', 'system', 'zh-CN', ?, ?, ?, ?)`,
+			cleanUser, cleanEmail, disp, passHash, consumed.Provider, consumed.Sub, now, now,
+		)
+		if e != nil {
+			return e
+		}
+		newID, _ = res.LastInsertId()
+		_, _ = s.store.SQL.Exec(
+			`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at) VALUES (?, ?, ?, ?, ?)`,
+			newID, consumed.Provider, consumed.Sub, consumed.Email, now,
+		)
+		_, _ = s.store.SQL.Exec(
+			`INSERT INTO groups (user_id, name, icon, description, sort_order, created_at, updated_at) VALUES (?, '默认收藏', 'bookmark', '个人常用链接', 1, ?, ?)`,
+			newID, now, now,
+		)
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "注册新账号失败")
+		return
+	}
+	s.ensureDefaultDesktop(newID)
+
+	remember := true
+	if req.RememberDevice != nil {
+		remember = *req.RememberDevice
+	}
+	token, rememberDays, _ := s.createSessionWithOidc(newID, remember, r, consumed.IDToken)
+	s.writeAudit(&newID, cleanUser, "auth.oidc_registered", "user", fmt.Sprintf("%d", newID),
+		"首次 OIDC 登录自助注册标准用户账号 (role=user, has_local_password=0)", clientIP(r))
+	createdUser, _ := s.getUserByID(newID)
+	http.SetCookie(w, s.sessionCookie(r, token, remember, rememberDays))
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":    token,
+		"user":     s.toPublicUser(createdUser),
+		"returnTo": consumed.ReturnTo,
+	})
 }
 
 func (s *Server) handleUnlinkWimotekOAuth(w http.ResponseWriter, r *http.Request) {
+	setNoStoreAuthHeaders(w)
 	ctx, ok := s.requireAuth(w, r)
 	if !ok {
 		return
 	}
+	var linkedCnt int
+	_ = s.store.SQL.QueryRow(`SELECT COUNT(*) FROM user_oauth_identities WHERE user_id = ?`, ctx.User.ID).Scan(&linkedCnt)
+	canUnlink, errCode, errMsg := canUnlinkOAuthIdentity(ctx.User.HasLocalPassword, linkedCnt)
+	if !canUnlink {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":  errCode,
+			"error": errMsg,
+		})
+		return
+	}
 	err := s.store.WithWriteLock(func() error {
-		_, e := s.store.SQL.Exec(
-			`UPDATE users SET oauth_provider = NULL, oauth_sub = NULL, updated_at = ? WHERE id = ?`,
-			nowISO(), ctx.User.ID,
-		)
+		_, e := s.store.SQL.Exec(`DELETE FROM user_oauth_identities WHERE user_id = ? AND provider = 'wimotek'`, ctx.User.ID)
 		return e
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Failed to unlink Wimotek account")
 		return
 	}
+	s.syncLegacyUserOAuthColumns(ctx.User.ID)
 	s.writeAudit(&ctx.User.ID, ctx.User.Username, "auth.oauth_unlinked", "user", fmt.Sprintf("%d", ctx.User.ID),
-		"解除 Wimotek OAuth 账号绑定", clientIP(r))
+		"解除 wimotek/OAuth 账号绑定", clientIP(r))
 	updated, _ := s.getUserByID(ctx.User.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
@@ -715,6 +1075,7 @@ func (s *Server) handleUnlinkWimotekOAuth(w http.ResponseWriter, r *http.Request
 func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	ctx := s.authenticate(r)
 	st := s.getSiteSettings()
+	oauthCfg := s.getEffectiveOAuthConfig(r)
 	// Refresh permanent session cookies so browser Max-Age caps never expire them
 	if ctx.User != nil && ctx.Method == "session" && ctx.SessionRememberDevice && ctx.SessionExpiresAt == 0 {
 		if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
@@ -728,18 +1089,20 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": userPayload,
 		"site": map[string]any{
-			"site_name":             st.SiteName,
-			"site_tagline":          st.SiteTagline,
-			"registration_enabled":  st.RegistrationEnabled,
-			"remember_login_days":   st.RememberLoginDays,
-			"turnstile_enabled":     st.TurnstileEnabled,
-			"turnstile_site_key":    st.TurnstileSiteKey,
-			"initialized":           st.Initialized,
-			"wimotek_oauth_enabled": st.WimotekOAuthEnabled,
-			"wimotek_issuer":        st.WimotekIssuer,
-			"wimotek_env_ready":     st.WimotekEnvReady,
-			"wimotek_configured":    st.WimotekOAuthEnabled && st.WimotekEnvReady,
-			"wimotek_redirect_uri":  s.getRedirectURI(r),
+			"site_name":                st.SiteName,
+			"site_tagline":             st.SiteTagline,
+			"registration_enabled":     st.RegistrationEnabled,
+			"remember_login_days":      st.RememberLoginDays,
+			"turnstile_enabled":        st.TurnstileEnabled,
+			"turnstile_site_key":       st.TurnstileSiteKey,
+			"initialized":              st.Initialized,
+			"oauth_linked":             oauthCfg.Linked,
+			"wimotek_oauth_enabled":    oauthCfg.Configured,
+			"wimotek_issuer":           oauthCfg.Issuer,
+			"wimotek_env_ready":        oauthCfg.Configured,
+			"wimotek_configured":       oauthCfg.Configured,
+			"wimotek_redirect_uri":     oauthCfg.RedirectURI,
+			"oauth_allow_registration": oauthCfg.AllowNewUserRegistration,
 		},
 	})
 }
@@ -833,16 +1196,21 @@ func (s *Server) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	passHash := u.PasswordHash
+	hasLocalPass := 0
+	if u.HasLocalPassword {
+		hasLocalPass = 1
+	}
 	if req.Password != nil && len(strings.TrimSpace(*req.Password)) >= 6 {
 		if h, err := hashPassword(strings.TrimSpace(*req.Password)); err == nil {
 			passHash = h
+			hasLocalPass = 1
 		}
 	}
 
 	err := s.store.WithWriteLock(func() error {
 		_, e := s.store.SQL.Exec(
-			`UPDATE users SET display_name = ?, default_scope = ?, search_include_site = ?, homepage_template = ?, default_focus_mode = ?, theme = ?, locale = ?, password_hash = ?, updated_at = ? WHERE id = ?`,
-			displayName, defScope, searchSite, tpl, defaultFocus, theme, locale, passHash, nowISO(), u.ID,
+			`UPDATE users SET display_name = ?, default_scope = ?, search_include_site = ?, homepage_template = ?, default_focus_mode = ?, theme = ?, locale = ?, password_hash = ?, has_local_password = ?, updated_at = ? WHERE id = ?`,
+			displayName, defScope, searchSite, tpl, defaultFocus, theme, locale, passHash, hasLocalPass, nowISO(), u.ID,
 		)
 		return e
 	})

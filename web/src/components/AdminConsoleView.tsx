@@ -30,7 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiRequest } from '../lib/api';
 import type {
   AdminSessionDeviceInfo,
   AnalyticsData,
@@ -40,6 +40,7 @@ import type {
   CustomDomainInfo,
   HomepageTemplate,
   Locale,
+  OAuthConfigCheckItem,
   PublicUser,
   ScopeType,
   SessionDeviceInfo,
@@ -122,7 +123,7 @@ export function AdminConsoleView({
   const [prefTemplate, setPrefTemplate] = useState<HomepageTemplate | 'focus'>(
     user.default_focus_mode ? 'focus' : user.homepage_template,
   );
-  const [prefTheme, setPrefTheme] = useState<'light' | 'dark' | 'system'>(user.theme || 'dark');
+  const [prefTheme, setPrefTheme] = useState<'light' | 'dark' | 'system'>(user.theme || 'system');
   const [prefPassword, setPrefPassword] = useState('');
   const [savingPref, setSavingPref] = useState(false);
 
@@ -159,6 +160,11 @@ export function AdminConsoleView({
 
   // Site Settings & Plan Quotas
   const [settings, setSettings] = useState<SiteSettings | null>(null);
+  const [oauthClientSecretInput, setOauthClientSecretInput] = useState('');
+  const [clearOauthSecret, setClearOauthSecret] = useState(false);
+  const [oauthLinkBusy, setOauthLinkBusy] = useState(false);
+  const [oauthChecks, setOauthChecks] = useState<OAuthConfigCheckItem[] | null>(null);
+  const [oauthCheckError, setOauthCheckError] = useState<string | null>(null);
   const [lastFiniteRememberDays, setLastFiniteRememberDays] = useState<number>(30);
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -190,7 +196,7 @@ export function AdminConsoleView({
     setPrefScope(user.default_scope);
     setPrefSearchSite(user.search_include_site);
     setPrefTemplate(user.default_focus_mode ? 'focus' : user.homepage_template);
-    setPrefTheme(user.theme || 'dark');
+    setPrefTheme(user.theme || 'system');
   }, [user]);
 
   const stopOAuthLinkPolling = useCallback(() => {
@@ -251,6 +257,8 @@ export function AdminConsoleView({
       } else if (tab === 'settings' && isAdmin) {
         const res = await apiRequest<{ settings: SiteSettings }>('/api/admin/settings');
         setSettings(res.settings);
+        setOauthClientSecretInput('');
+        setClearOauthSecret(false);
         if (res.settings.remember_login_days > 0) {
           setLastFiniteRememberDays(res.settings.remember_login_days);
         }
@@ -566,26 +574,138 @@ export function AdminConsoleView({
     }
   };
 
+  const handleAdminUnlinkOAuth = async (target: PublicUser, identityId: number, label: string) => {
+    try {
+      await apiRequest(`/api/admin/users/${target.id}/oauth/${identityId}`, { method: 'DELETE' });
+      toast.success(`已解除 ${target.username} 的 OIDC 绑定（${label}）`);
+      await loadTabData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '解除 OIDC 绑定失败');
+    }
+  };
+
   // Save Site Settings & Plan Quotas
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
     setSavingSettings(true);
     try {
+      const payload: Record<string, unknown> = {
+        ...settings,
+        oauth_issuer: settings.oauth_issuer || settings.wimotek_issuer || 'https://auth.wimotek.com',
+        oauth_client_id: settings.oauth_client_id || '',
+        oauth_redirect_uri: settings.oauth_redirect_uri || '',
+        oauth_allow_registration: settings.oauth_allow_registration !== false,
+      };
+      if (clearOauthSecret) {
+        payload.clear_oauth_client_secret = true;
+      } else if (oauthClientSecretInput.trim()) {
+        payload.oauth_client_secret = oauthClientSecretInput.trim();
+      }
       const res = await apiRequest<{ settings: SiteSettings }>('/api/admin/settings', {
         method: 'PUT',
-        body: settings,
+        body: payload,
       });
       setSettings(res.settings);
+      setOauthClientSecretInput('');
+      setClearOauthSecret(false);
       if (res.settings.remember_login_days > 0) {
         setLastFiniteRememberDays(res.settings.remember_login_days);
       }
       onSiteUpdated?.(res.settings);
-      toast.success('站点设置与三档套餐配额已保存并即时生效');
+      toast.success(
+        res.settings.oauth_linked
+          ? '站点设置与套餐配额已保存并即时生效'
+          : '配置已保存（wimotek/OAuth 尚未 Link 启用，点击「Link」校验通过后生效）',
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存设置失败');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  // Validate wimotek/OAuth configuration live and enable Link switch
+  const handleLinkOAuth = async () => {
+    if (!settings || oauthLinkBusy) return;
+    setOauthLinkBusy(true);
+    setOauthCheckError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        oauth_issuer: settings.oauth_issuer || settings.wimotek_issuer || 'https://auth.wimotek.com',
+        oauth_client_id: settings.oauth_client_id || '',
+        oauth_redirect_uri: settings.oauth_redirect_uri || '',
+        oauth_allow_registration: settings.oauth_allow_registration !== false,
+      };
+      if (clearOauthSecret) {
+        payload.clear_oauth_client_secret = true;
+      } else if (oauthClientSecretInput.trim()) {
+        payload.oauth_client_secret = oauthClientSecretInput.trim();
+      }
+      const res = await apiRequest<{
+        ok: boolean;
+        checks: OAuthConfigCheckItem[];
+        settings: SiteSettings;
+      }>('/api/admin/oauth/link', {
+        method: 'POST',
+        body: payload,
+      });
+      setOauthChecks(res.checks || []);
+      setOauthCheckError(null);
+      setSettings(res.settings);
+      setOauthClientSecretInput('');
+      setClearOauthSecret(false);
+      onSiteUpdated?.(res.settings);
+      toast.success('配置校验通过，wimotek/OAuth 已 Link 连接并启用');
+    } catch (err) {
+      if (err instanceof ApiError) {
+        const checks = Array.isArray(err.data['checks'])
+          ? (err.data['checks'] as OAuthConfigCheckItem[])
+          : null;
+        if (checks) setOauthChecks(checks);
+        const nextSettings = err.data['settings'] as SiteSettings | undefined;
+        if (nextSettings) {
+          setSettings((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  oauth_linked: nextSettings.oauth_linked,
+                  wimotek_oauth_enabled: nextSettings.wimotek_oauth_enabled,
+                  wimotek_env_ready: nextSettings.wimotek_env_ready,
+                  oauth_credentials_ready: nextSettings.oauth_credentials_ready,
+                }
+              : nextSettings,
+          );
+          onSiteUpdated?.(nextSettings);
+        }
+        setOauthCheckError(err.message);
+        toast.error(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : 'OAuth 配置校验失败';
+        setOauthCheckError(msg);
+        toast.error(msg);
+      }
+    } finally {
+      setOauthLinkBusy(false);
+    }
+  };
+
+  // Disable wimotek/OAuth Link switch without deleting saved config
+  const handleUnlinkOAuth = async () => {
+    if (!settings || oauthLinkBusy) return;
+    setOauthLinkBusy(true);
+    setOauthCheckError(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; settings: SiteSettings }>('/api/admin/oauth/unlink', {
+        method: 'POST',
+      });
+      setSettings(res.settings);
+      onSiteUpdated?.(res.settings);
+      toast.info('已断开 wimotek/OAuth Link（登录页统一登录入口已停用，已填参数已保留）');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '断开 Link 失败');
+    } finally {
+      setOauthLinkBusy(false);
     }
   };
 
@@ -866,7 +986,7 @@ export function AdminConsoleView({
 
                   <div className="space-y-1.5">
                     <label htmlFor="pref-theme" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      系统主题（默认暗色）
+                      系统主题（默认跟随系统外观）
                     </label>
                     <select
                       id="pref-theme"
@@ -874,9 +994,9 @@ export function AdminConsoleView({
                       onChange={(e) => setPrefTheme(e.target.value as 'light' | 'dark' | 'system')}
                       className="ergo-input block px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     >
-                      <option value="dark">暗色主题（系统默认）</option>
+                      <option value="system">跟随系统外观（默认）</option>
                       <option value="light">亮色主题</option>
-                      <option value="system">跟随操作系统外观</option>
+                      <option value="dark">暗色主题</option>
                     </select>
                   </div>
 
@@ -930,8 +1050,10 @@ export function AdminConsoleView({
                 </form>
               </section>
 
-              {/* Wimotek OAuth / OIDC Account Linking (only shown when enabled & configured, or already linked) */}
-              {(site?.wimotek_configured || user.oauth_provider === 'wimotek') && (
+              {/* Wimotek OAuth / OIDC Account Linking (only shown when configured or already linked) */}
+              {(site?.wimotek_configured ||
+                user.oauth_provider === 'wimotek' ||
+                (user.oauth_identities && user.oauth_identities.length > 0)) && (
                 <section
                   data-testid="wimotek-oauth-link-section"
                   className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
@@ -941,15 +1063,15 @@ export function AdminConsoleView({
                       <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 mt-0.5 shrink-0" />
                       <div>
                         <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                          Wimotek OAuth / OIDC 统一账号绑定
+                          wimotek/OAuth 统一账号绑定
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                          已启用 Wimotek 统一认证，登录页可直接登录；若您此前使用本地密码注册，也可在此手动关联或解绑 Wimotek 账号。
+                          已配置 wimotek/OAuth 统一单点登录；您可在此关联或解除 Wimotek 身份绑定。
                         </p>
                       </div>
                     </div>
                     <div className="shrink-0">
-                      {user.oauth_provider === 'wimotek' ? (
+                      {user.oauth_provider === 'wimotek' || (user.oauth_identities?.length ?? 0) > 0 ? (
                         <button
                           type="button"
                           disabled={oauthUnlinking}
@@ -977,8 +1099,11 @@ export function AdminConsoleView({
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
                     <span>
                       绑定状态：
-                      {user.oauth_provider === 'wimotek' ? (
-                        <strong className="text-emerald-600 dark:text-emerald-400">已绑定 Wimotek 身份</strong>
+                      {user.oauth_provider === 'wimotek' || (user.oauth_identities?.length ?? 0) > 0 ? (
+                        <strong className="text-emerald-600 dark:text-emerald-400">
+                          已绑定
+                          {user.oauth_identities?.[0]?.email ? ` · ${user.oauth_identities[0].email}` : ''}
+                        </strong>
                       ) : (
                         <strong className="text-slate-700 dark:text-slate-300">未绑定</strong>
                       )}
@@ -988,12 +1113,15 @@ export function AdminConsoleView({
                       {site?.wimotek_configured ? (
                         <strong className="text-emerald-600 dark:text-emerald-400">已就绪</strong>
                       ) : (
-                        <strong className="text-amber-600 dark:text-amber-400">
-                          {site?.wimotek_oauth_enabled === false ? '管理员已停用' : '待配置服务端 OAuth 凭据'}
-                        </strong>
+                        <strong className="text-amber-600 dark:text-amber-400">待管理员在站点设置中配置</strong>
                       )}
                     </span>
                   </div>
+                  {user.has_local_password === false && (user.oauth_identities?.length ?? 0) <= 1 && (
+                    <p className="text-xs text-amber-600 dark:text-amber-400">
+                      当前账号仅配置了 OIDC 登录方式，为防止账号锁定，解绑前请先在上方设置本地登录密码。
+                    </p>
+                  )}
                 </section>
               )}
 
@@ -1326,6 +1454,7 @@ export function AdminConsoleView({
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
                       <th className="py-2.5 pr-4 font-medium">账号</th>
                       <th className="py-2.5 pr-4 font-medium">角色 / 等级</th>
+                      <th className="py-2.5 pr-4 font-medium">OIDC 身份绑定</th>
                       <th className="py-2.5 pr-4 font-medium">个人配额使用</th>
                       <th className="py-2.5 pr-4 font-medium">状态</th>
                       <th className="py-2.5 text-right font-medium">操作</th>
@@ -1337,6 +1466,8 @@ export function AdminConsoleView({
                       const bmLim = u.limits?.bookmarks === 0 ? '∞' : u.limits?.bookmarks;
                       const grpLim = u.limits?.groups === 0 ? '∞' : u.limits?.groups;
                       const tokLim = u.limits?.api_tokens === 0 ? '∞' : u.limits?.api_tokens;
+                      const identities = u.oauth_identities ?? [];
+                      const isSoleLoginMethod = u.has_local_password === false && identities.length <= 1;
                       return (
                         <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                           <td className="py-3 pr-4">
@@ -1351,6 +1482,45 @@ export function AdminConsoleView({
                           </td>
                           <td className="py-3 pr-4 text-xs font-mono text-slate-700 dark:text-slate-300">
                             {u.role} / {u.tier}
+                          </td>
+                          <td className="py-3 pr-4 text-xs">
+                            {identities.length === 0 ? (
+                              <span className="text-slate-400">未绑定</span>
+                            ) : (
+                              <div className="space-y-1">
+                                {identities.map((ident) => (
+                                  <div
+                                    key={ident.id}
+                                    data-testid={`user-oidc-identity-${u.id}-${ident.id}`}
+                                    className="flex items-center gap-2 text-slate-700 dark:text-slate-300"
+                                  >
+                                    <span className="font-mono text-[11px] truncate max-w-[180px]">
+                                      {ident.provider} · {ident.email || ident.provider_sub}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      data-testid={`admin-unlink-oidc-${u.id}-${ident.id}`}
+                                      onClick={() =>
+                                        handleAdminUnlinkOAuth(
+                                          u,
+                                          ident.id,
+                                          ident.email || ident.provider_sub,
+                                        )
+                                      }
+                                      title={
+                                        isSoleLoginMethod
+                                          ? '该用户未设置本地密码，解绑前请先为其设置本地密码'
+                                          : '解除该用户的 OIDC 绑定'
+                                      }
+                                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline whitespace-nowrap shrink-0"
+                                    >
+                                      <Unlink className="w-3 h-3" />
+                                      解绑
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 pr-4 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
                             书签 {u.usage?.bookmarks ?? 0}/{bmLim} · 分组 {u.usage?.groups ?? 0}/{grpLim} · 令牌{' '}
@@ -1694,103 +1864,326 @@ export function AdminConsoleView({
                 </div>
               </div>
 
-              {/* Wimotek OAuth / OIDC Identity Integration (Server-side secret protected) */}
+              {/* wimotek/OAuth (OIDC 1.0 + PKCE S256) — Strictly 4 Configurable Parameters + Registration Switch */}
               <div
                 data-testid="admin-wimotek-oauth-section"
-                className="space-y-3.5 pt-4 border-t border-slate-200 dark:border-slate-800"
+                className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-3 max-w-3xl">
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Wimotek OAuth / OIDC 统一认证配置
+                      wimotek/OAuth 统一单点登录配置（OIDC 自动发现）
                     </h2>
                   </div>
-                  <span
-                    className={`text-xs font-medium ${
-                      settings.wimotek_env_ready
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                    }`}
-                  >
-                    {settings.wimotek_env_ready ? '服务端凭据已就绪 · 登录页直接展示' : '待配置服务端环境变量'}
-                  </span>
-                </div>
 
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    data-testid="admin-wimotek-enabled-checkbox"
-                    checked={settings.wimotek_oauth_enabled !== false}
-                    onChange={(e) =>
-                      setSettings({ ...settings, wimotek_oauth_enabled: e.target.checked })
-                    }
-                  />
-                  启用 Wimotek OAuth 登录（开启且环境变量就绪后，登录弹窗直接显示，无需用户先手动绑定）
-                </label>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="set-wimotek-issuer"
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                  >
-                    Wimotek OIDC Issuer 地址（仅支持 https://）
-                  </label>
-                  <input
-                    id="set-wimotek-issuer"
-                    data-testid="admin-wimotek-issuer-input"
-                    type="url"
-                    value={settings.wimotek_issuer || 'https://auth.wimotek.com'}
-                    onChange={(e) => setSettings({ ...settings, wimotek_issuer: e.target.value })}
-                    placeholder="https://auth.wimotek.com"
-                    className="ergo-input block px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-slate-600 dark:text-slate-300 font-medium">
-                      回调地址 (Callback / Redirect URI)
+                  {/* Explicit Link Switch: SSO stays OFF until live configuration check passes */}
+                  <div className="flex items-center gap-3">
+                    <span
+                      data-testid="admin-oauth-ready-status"
+                      className={`text-xs font-medium ${
+                        settings.oauth_linked && settings.wimotek_env_ready
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {settings.oauth_linked && settings.wimotek_env_ready
+                        ? '已 Link 启用 · 登录页已展示统一登录入口'
+                        : settings.oauth_credentials_ready
+                          ? '参数已保存 · 未启用（点击 Link 校验后启用）'
+                          : '未启用 · 填写 4 项参数后点击 Link 校验启用'}
                     </span>
+
                     <button
                       type="button"
-                      onClick={() => copyText(`${origin}/auth/callback`, 'Wimotek OAuth 回调地址')}
-                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                      role="switch"
+                      aria-checked={Boolean(settings.oauth_linked)}
+                      aria-label="wimotek/OAuth Link 开关"
+                      data-testid="admin-oauth-link-switch"
+                      disabled={oauthLinkBusy}
+                      onClick={() => {
+                        if (settings.oauth_linked) {
+                          void handleUnlinkOAuth();
+                        } else {
+                          void handleLinkOAuth();
+                        }
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:opacity-50 ${
+                        settings.oauth_linked
+                          ? 'bg-emerald-600 dark:bg-emerald-500'
+                          : 'bg-slate-300 dark:bg-slate-700'
+                      }`}
                     >
-                      <Copy className="w-3 h-3" />
-                      复制回调地址
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                          settings.oauth_linked ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
                     </button>
                   </div>
-                  <code className="block font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">
-                    {origin}/auth/callback
-                  </code>
-                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>
-                      <code className="font-mono">WIMOTEK_CLIENT_ID</code>：
-                      <strong
-                        className={
-                          settings.wimotek_client_id_configured
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
-                        }
-                      >
-                        {settings.wimotek_client_id_configured ? '已配置' : '未配置'}
-                      </strong>
-                    </span>
-                    <span>
-                      <code className="font-mono">WIMOTEK_CLIENT_SECRET</code>：
-                      <strong
-                        className={
-                          settings.wimotek_client_secret_configured
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
-                        }
-                      >
-                        {settings.wimotek_client_secret_configured ? '已配置' : '未配置'}
-                      </strong>
-                    </span>
-                    <span>密钥仅通过服务端环境变量读取，不在前端暴露或输入。</span>
+                </div>
+
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-3xl">
+                  配置以下 4 项参数后默认处于未启用状态；只有点击 <strong>Link</strong> 开关并通过实时 OIDC Discovery（
+                  <code className="font-mono">{'{OAUTH_ISSUER}'}/.well-known/openid-configuration</code>
+                  ）与 JWKS 公钥校验后，登录页才会正式启用 wimotek/OAuth 统一单点登录。
+                </p>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl">
+                  {/* 1. OAUTH_ISSUER */}
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="set-oauth-issuer"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      OIDC 签发地址 (<code className="font-mono">OAUTH_ISSUER</code>)
+                    </label>
+                    <input
+                      id="set-oauth-issuer"
+                      data-testid="admin-oauth-issuer-input"
+                      type="url"
+                      value={settings.oauth_issuer || settings.wimotek_issuer || 'https://auth.wimotek.com'}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          oauth_issuer: e.target.value,
+                          wimotek_issuer: e.target.value,
+                        })
+                      }
+                      placeholder="https://auth.wimotek.com"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
                   </div>
+
+                  {/* 2. OAUTH_CLIENT_ID */}
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="set-oauth-client-id"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      客户端 ID (<code className="font-mono">OAUTH_CLIENT_ID</code>)
+                    </label>
+                    <input
+                      id="set-oauth-client-id"
+                      data-testid="admin-oauth-client-id-input"
+                      type="text"
+                      value={settings.oauth_client_id || ''}
+                      onChange={(e) => setSettings({ ...settings, oauth_client_id: e.target.value })}
+                      placeholder="wimotek_1577b4b7f516"
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  {/* 3. OAUTH_CLIENT_SECRET (Write-only, AES-256-GCM encrypted at rest) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="set-oauth-client-secret"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        客户端密钥 (<code className="font-mono">OAUTH_CLIENT_SECRET</code>)
+                      </label>
+                      <span
+                        data-testid="admin-oauth-secret-status"
+                        className={`text-[11px] font-medium ${
+                          settings.oauth_client_secret_configured && !clearOauthSecret
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {clearOauthSecret
+                          ? '保存后清除库内密钥'
+                          : settings.oauth_client_secret_configured
+                            ? settings.oauth_client_secret_source === 'db'
+                              ? '已加密保存（仅写入）'
+                              : '已通过环境变量配置'
+                            : '未配置'}
+                      </span>
+                    </div>
+                    <input
+                      id="set-oauth-client-secret"
+                      data-testid="admin-oauth-client-secret-input"
+                      type="password"
+                      autoComplete="new-password"
+                      value={oauthClientSecretInput}
+                      onChange={(e) => {
+                        setOauthClientSecretInput(e.target.value);
+                        if (clearOauthSecret) setClearOauthSecret(false);
+                      }}
+                      placeholder={
+                        settings.oauth_client_secret_configured
+                          ? '已配置密钥（留空保持不变，输入新值可轮换）'
+                          : '请输入客户端密钥（服务端加密存储，永不回显）'
+                      }
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                    {settings.oauth_client_secret_source === 'db' && !clearOauthSecret && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOauthClientSecretInput('');
+                          setClearOauthSecret(true);
+                        }}
+                        className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                      >
+                        清除已加密保存的密钥
+                      </button>
+                    )}
+                  </div>
+
+                  {/* 4. OAUTH_REDIRECT_URI */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="set-oauth-redirect-uri"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        回调地址 (<code className="font-mono">OAUTH_REDIRECT_URI</code>)
+                      </label>
+                      <div className="flex items-center gap-2.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSettings({ ...settings, oauth_redirect_uri: `${origin}/auth/callback` })
+                          }
+                          className="text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                        >
+                          填入当前站点回调
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(
+                              settings.oauth_redirect_uri || `${origin}/auth/callback`,
+                              'OAUTH_REDIRECT_URI',
+                            )
+                          }
+                          className="inline-flex items-center gap-0.5 text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
+                        >
+                          <Copy className="w-3 h-3" />
+                          复制
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      id="set-oauth-redirect-uri"
+                      data-testid="admin-oauth-redirect-uri-input"
+                      type="url"
+                      value={settings.oauth_redirect_uri || ''}
+                      onChange={(e) => setSettings({ ...settings, oauth_redirect_uri: e.target.value })}
+                      placeholder={`${origin}/auth/callback`}
+                      className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                {/* First-time OIDC user registration switch (Default ON) */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 max-w-3xl space-y-1.5">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="admin-oauth-allow-reg-checkbox"
+                      checked={settings.oauth_allow_registration !== false}
+                      onChange={(e) =>
+                        setSettings({ ...settings, oauth_allow_registration: e.target.checked })
+                      }
+                      className="rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                    />
+                    允许首次 OIDC 登录用户注册新账号（默认开启）
+                  </label>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pl-5">
+                    开启时，首次通过 wimotek/OAuth 登录的用户可选择「绑定已有本地账号」或「注册新标准账号」；关闭时，仅允许绑定已有本地账号，后端注册接口将严格返回 403 拒绝创建新账号。
+                  </p>
+                </div>
+
+                {/* Live Validation & Link / Unlink Action Bar */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 max-w-3xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {settings.oauth_linked
+                          ? '当前状态：已 Link 连接并对外启用'
+                          : '当前状态：未 Link（登录页隐藏 wimotek/OAuth 入口）'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        点击 Link 时系统将实时校验 Issuer、Client ID、Client Secret、回调地址及 OIDC Discovery / JWKS 端点，全部通过后才会启用。
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {settings.oauth_linked ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleLinkOAuth()}
+                            disabled={oauthLinkBusy}
+                            data-testid="admin-oauth-reverify-btn"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${oauthLinkBusy ? 'animate-spin' : ''}`} />
+                            重新校验
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleUnlinkOAuth()}
+                            disabled={oauthLinkBusy}
+                            data-testid="admin-oauth-unlink-btn"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                          >
+                            <Unlink className="w-3.5 h-3.5" />
+                            断开 Link 停用
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleLinkOAuth()}
+                          disabled={oauthLinkBusy}
+                          data-testid="admin-oauth-link-btn"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          {oauthLinkBusy ? '正在校验 OIDC 配置…' : '校验配置并 Link 启用'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {oauthCheckError && (
+                    <div
+                      role="alert"
+                      data-testid="admin-oauth-check-error"
+                      className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+                    >
+                      {oauthCheckError}
+                    </div>
+                  )}
+
+                  {oauthChecks && oauthChecks.length > 0 && (
+                    <div
+                      data-testid="admin-oauth-checks"
+                      className="divide-y divide-slate-200/80 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3"
+                    >
+                      {oauthChecks.map((item) => (
+                        <div key={item.id} className="py-2 flex items-start justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-800 dark:text-slate-200">{item.label}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all mt-0.5">
+                              {item.detail}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 font-mono text-[11px] font-semibold ${
+                              item.ok
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-red-600 dark:text-red-400'
+                            }`}
+                          >
+                            {item.ok ? 'PASS' : 'FAIL'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 

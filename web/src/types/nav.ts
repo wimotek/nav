@@ -210,6 +210,14 @@ export interface PlanQuotas {
   enterprise: TierQuota;
 }
 
+export interface OAuthIdentityInfo {
+  id: number;
+  provider: string;
+  provider_sub: string;
+  email: string;
+  linked_at: string;
+}
+
 export interface PublicUser {
   id: number;
   username: string;
@@ -225,6 +233,8 @@ export interface PublicUser {
   theme: 'light' | 'dark' | 'system';
   locale: Locale;
   oauth_provider: string | null;
+  has_local_password?: boolean;
+  oauth_identities?: OAuthIdentityInfo[];
   custom_domain?: string | null;
   custom_domain_verified?: boolean;
   created_at: string;
@@ -234,6 +244,13 @@ export interface PublicUser {
     api_tokens: number;
   };
   limits?: TierQuota;
+}
+
+export interface OAuthConfigCheckItem {
+  id: 'issuer' | 'client_id' | 'client_secret' | 'redirect_uri' | 'discovery' | 'jwks';
+  label: string;
+  ok: boolean;
+  detail: string;
 }
 
 export interface SiteInfo {
@@ -247,8 +264,10 @@ export interface SiteInfo {
   wimotek_configured: boolean;
   wimotek_env_ready?: boolean;
   wimotek_oauth_enabled?: boolean;
+  oauth_linked?: boolean;
   wimotek_issuer?: string;
   wimotek_redirect_uri: string;
+  oauth_allow_registration?: boolean;
 }
 
 export interface SiteSettings {
@@ -269,6 +288,14 @@ export interface SiteSettings {
   redis_url: string;
   wimotek_oauth_enabled: boolean;
   wimotek_issuer: string;
+  oauth_issuer: string;
+  oauth_client_id: string;
+  oauth_redirect_uri: string;
+  oauth_allow_registration: boolean;
+  oauth_linked: boolean;
+  oauth_credentials_ready?: boolean;
+  oauth_client_secret_configured?: boolean;
+  oauth_client_secret_source?: 'db' | 'env' | 'none';
   wimotek_env_ready?: boolean;
   wimotek_client_id_configured?: boolean;
   wimotek_client_secret_configured?: boolean;

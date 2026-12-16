@@ -19,9 +19,10 @@ services:
       NAV_DB_DSN: /data/nav.db
       NAV_ALLOW_LAN_PROBE: "false"
       APP_URL: "https://nav.example.com"
-      WIMOTEK_ISSUER: "https://auth.wimotek.com"
-      WIMOTEK_CLIENT_ID: "${WIMOTEK_CLIENT_ID:-}"
-      WIMOTEK_CLIENT_SECRET: "${WIMOTEK_CLIENT_SECRET:-}"
+      OAUTH_ISSUER: "${OAUTH_ISSUER:-https://auth.wimotek.com}"
+      OAUTH_CLIENT_ID: "${OAUTH_CLIENT_ID:-}"
+      OAUTH_CLIENT_SECRET: "${OAUTH_CLIENT_SECRET:-}"
+      OAUTH_REDIRECT_URI: "${OAUTH_REDIRECT_URI:-}"
       TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
       TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
     volumes:

@@ -27,6 +27,8 @@ type Config struct {
 	WimotekIssuer        string
 	WimotekClientID      string
 	WimotekClientSecret  string
+	OAuthRedirectURI     string
+	OAuthEncryptionKey   string
 	TurnstileSiteKey     string
 	TurnstileSecretKey   string
 	GeminiAPIKey         string
@@ -43,6 +45,10 @@ func Load() Config {
 
 	puid := getIntEnv("PUID", 1000)
 	pgid := getIntEnv("PGID", 1000)
+
+	oauthIssuer := getEnv("OAUTH_ISSUER", getEnv("WIMOTEK_ISSUER", "https://auth.wimotek.com"))
+	oauthClientID := getEnv("OAUTH_CLIENT_ID", strings.TrimSpace(os.Getenv("WIMOTEK_CLIENT_ID")))
+	oauthClientSecret := getEnv("OAUTH_CLIENT_SECRET", strings.TrimSpace(os.Getenv("WIMOTEK_CLIENT_SECRET")))
 
 	return Config{
 		ListenAddr:           getEnv("NAV_LISTEN_ADDR", ":8443"),
@@ -61,9 +67,11 @@ func Load() Config {
 		IssuerURL:            strings.TrimRight(getEnv("APP_URL", "https://localhost:8443"), "/"),
 		AllowLanProbe:        strings.EqualFold(os.Getenv("NAV_ALLOW_LAN_PROBE"), "true"),
 		BackupRetentionCount: retention,
-		WimotekIssuer:        strings.TrimRight(getEnv("WIMOTEK_ISSUER", "https://auth.wimotek.com"), "/"),
-		WimotekClientID:      os.Getenv("WIMOTEK_CLIENT_ID"),
-		WimotekClientSecret:  os.Getenv("WIMOTEK_CLIENT_SECRET"),
+		WimotekIssuer:        strings.TrimRight(oauthIssuer, "/"),
+		WimotekClientID:      oauthClientID,
+		WimotekClientSecret:  oauthClientSecret,
+		OAuthRedirectURI:     strings.TrimRight(strings.TrimSpace(os.Getenv("OAUTH_REDIRECT_URI")), "/"),
+		OAuthEncryptionKey:   strings.TrimSpace(os.Getenv("OAUTH_ENCRYPTION_KEY")),
 		TurnstileSiteKey:     os.Getenv("TURNSTILE_SITE_KEY"),
 		TurnstileSecretKey:   os.Getenv("TURNSTILE_SECRET_KEY"),
 		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),

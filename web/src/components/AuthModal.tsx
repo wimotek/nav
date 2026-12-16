@@ -1,17 +1,40 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { KeyRound, ShieldCheck, X } from 'lucide-react';
+import { KeyRound, Link2, RefreshCw, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import type { PublicUser, SiteInfo } from '../types/nav';
 import { useToast } from './ToastProvider';
 
+interface PendingOidcOnboarding {
+  token: string;
+  allowNewUserRegistration: boolean;
+  returnTo?: string;
+  profile: {
+    provider?: string;
+    email: string;
+    name: string;
+    preferred_username: string;
+  };
+}
+
 interface AuthModalProps {
   open: boolean;
   site: SiteInfo | null;
+  initialPendingToken?: string | null;
+  returnTo?: string | null;
+  onClearPendingToken?: () => void;
   onClose: () => void;
-  onAuthenticated: (user: PublicUser) => Promise<void>;
+  onAuthenticated: (user: PublicUser, returnTo?: string) => Promise<void>;
 }
 
-export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalProps) {
+export function AuthModal({
+  open,
+  site,
+  initialPendingToken,
+  returnTo,
+  onClearPendingToken,
+  onClose,
+  onAuthenticated,
+}: AuthModalProps) {
   const toast = useToast();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
@@ -24,6 +47,16 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
   const [oauthConnecting, setOauthConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // First-time OIDC user onboarding state (bind existing local account OR register new account)
+  const [pendingOidc, setPendingOidc] = useState<PendingOidcOnboarding | null>(null);
+  const [oidcStep, setOidcStep] = useState<'bind' | 'register'>('bind');
+  const [loadingPending, setLoadingPending] = useState(false);
+  const [bindUsername, setBindUsername] = useState('');
+  const [bindPassword, setBindPassword] = useState('');
+  const [regUsername, setRegUsername] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regDisplayName, setRegDisplayName] = useState('');
+
   const popupRef = useRef<Window | null>(null);
   const pollRef = useRef<number | null>(null);
 
@@ -34,6 +67,17 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
     }
   };
 
+  const applyPendingOnboarding = (payload: PendingOidcOnboarding) => {
+    setPendingOidc(payload);
+    setOidcStep(payload.allowNewUserRegistration ? 'bind' : 'bind');
+    setBindUsername(payload.profile.email || payload.profile.preferred_username || '');
+    setBindPassword('');
+    setRegUsername(payload.profile.preferred_username || '');
+    setRegEmail(payload.profile.email || '');
+    setRegDisplayName(payload.profile.name || payload.profile.preferred_username || '');
+    setError(null);
+  };
+
   // Reset transient loading/OAuth states whenever modal opens or closes
   useEffect(() => {
     stopPolling();
@@ -41,7 +85,44 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
     setSubmitting(false);
     setOauthConnecting(false);
     setError(null);
+    if (!open) {
+      setPendingOidc(null);
+      setLoadingPending(false);
+    }
   }, [open]);
+
+  // Hydrate first-time OIDC pending token when redirected via /?oidc_pending=<token>
+  useEffect(() => {
+    if (!open || !initialPendingToken) return;
+    let active = true;
+    setLoadingPending(true);
+    setError(null);
+    void apiRequest<{
+      profile: { provider: string; email: string; name: string; preferred_username: string };
+      allowNewUserRegistration: boolean;
+      returnTo?: string;
+    }>(`/api/auth/oidc/pending/${encodeURIComponent(initialPendingToken)}`)
+      .then((res) => {
+        if (!active) return;
+        applyPendingOnboarding({
+          token: initialPendingToken,
+          allowNewUserRegistration: res.allowNewUserRegistration,
+          returnTo: res.returnTo,
+          profile: res.profile,
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'OIDC 登录引导会话已过期，请重新发起登录');
+        onClearPendingToken?.();
+      })
+      .finally(() => {
+        if (active) setLoadingPending(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, initialPendingToken, onClearPendingToken]);
 
   // Strict same-origin postMessage listener for Wimotek OAuth popup
   useEffect(() => {
@@ -56,18 +137,33 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         try {
           const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
           if (me.user) {
-            toast.success(`已通过 Wimotek OAuth 登录：${me.user.display_name}`);
-            await onAuthenticated(me.user);
+            toast.success(`已通过 wimotek/OAuth 登录：${me.user.display_name}`);
+            await onAuthenticated(me.user, typeof event.data.returnTo === 'string' ? event.data.returnTo : undefined);
             onClose();
           }
         } catch (err) {
           setError(err instanceof Error ? err.message : '恢复登录态失败，请重试');
         }
+      } else if (event.data?.type === 'OAUTH_PENDING_ONBOARDING' && event.data?.pendingToken) {
+        stopPolling();
+        popupRef.current = null;
+        setOauthConnecting(false);
+        applyPendingOnboarding({
+          token: String(event.data.pendingToken),
+          allowNewUserRegistration: event.data.allowNewUserRegistration !== false,
+          returnTo: typeof event.data.returnTo === 'string' ? event.data.returnTo : undefined,
+          profile: {
+            provider: 'wimotek',
+            email: String(event.data.profile?.email || ''),
+            name: String(event.data.profile?.name || ''),
+            preferred_username: String(event.data.profile?.preferred_username || ''),
+          },
+        });
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
         setOauthConnecting(false);
-        setError(String(event.data.error || 'Wimotek OAuth 认证失败'));
+        setError(String(event.data.error || 'wimotek/OAuth 认证失败'));
       }
     };
     window.addEventListener('message', onMessage);
@@ -85,7 +181,6 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
-    // Cancel any in-flight OAuth wait when submitting local credentials
     stopPolling();
     popupRef.current = null;
     setOauthConnecting(false);
@@ -115,7 +210,7 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
             ? `欢迎回来，${res.user.display_name}（已记住此设备 · ${effLabel}，下次直达个人桌面）`
             : `欢迎回来，${res.user.display_name}`,
         );
-        await onAuthenticated(res.user);
+        await onAuthenticated(res.user, returnTo || undefined);
         onClose();
       } else {
         const res = await apiRequest<{ token: string; remember_device: boolean; user: PublicUser }>('/api/auth/register', {
@@ -131,22 +226,30 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         });
         setAuthToken(res.token);
         toast.success('账号注册成功并已自动登录');
-        await onAuthenticated(res.user);
+        await onAuthenticated(res.user, returnTo || undefined);
         onClose();
       }
     } catch (err) {
-      // Login/modal submission errors stay inline inside the modal per Toast specification
       setError(err instanceof Error ? err.message : '认证失败');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleWimotekOAuth = async () => {
+  const handleWimotekOAuth = async (forceReauth = false) => {
     setError(null);
     setOauthConnecting(true);
     try {
-      const { url } = await apiRequest<{ url: string }>('/api/auth/wimotek/url');
+      const params = new URLSearchParams();
+      if (returnTo) params.set('returnTo', returnTo);
+      if (forceReauth) {
+        params.set('prompt', 'login');
+        params.set('max_age', '0');
+      }
+      const queryStr = params.toString();
+      const { url } = await apiRequest<{ url: string }>(
+        `/api/auth/wimotek/url${queryStr ? `?${queryStr}` : ''}`,
+      );
       const popup = window.open(url, 'wimotek_oauth_popup', 'width=560,height=680');
       if (!popup) {
         setOauthConnecting(false);
@@ -163,8 +266,8 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         try {
           const me = await apiRequest<{ user: PublicUser | null }>('/api/me');
           if (me.user) {
-            toast.success(`已通过 Wimotek OAuth 登录：${me.user.display_name}`);
-            await onAuthenticated(me.user);
+            toast.success(`已通过 wimotek/OAuth 登录：${me.user.display_name}`);
+            await onAuthenticated(me.user, returnTo || undefined);
             onClose();
           }
         } catch {
@@ -175,9 +278,70 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
       setOauthConnecting(false);
       setError(
         err instanceof Error
-          ? `${err.message}（回调地址：${window.location.origin}/auth/callback）`
-          : 'Wimotek OAuth 暂未配置凭据',
+          ? `${err.message}（回调地址：${site?.wimotek_redirect_uri || `${window.location.origin}/auth/callback`}）`
+          : 'wimotek/OAuth 暂未配置凭据',
       );
+    }
+  };
+
+  const handleOidcBindLocal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingOidc || submitting) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ token: string; user: PublicUser; returnTo?: string }>(
+        '/api/auth/oidc/bind',
+        {
+          method: 'POST',
+          body: {
+            pending_token: pendingOidc.token,
+            username: bindUsername.trim(),
+            password: bindPassword,
+            remember_device: rememberDevice,
+          },
+        },
+      );
+      setAuthToken(res.token);
+      toast.success(`已成功绑定本地账号 ${res.user.display_name} 并登录`);
+      onClearPendingToken?.();
+      await onAuthenticated(res.user, res.returnTo || pendingOidc.returnTo);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '绑定已有本地账号失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleOidcRegisterNew = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingOidc || submitting) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ token: string; user: PublicUser; returnTo?: string }>(
+        '/api/auth/oidc/register',
+        {
+          method: 'POST',
+          body: {
+            pending_token: pendingOidc.token,
+            username: regUsername.trim(),
+            email: regEmail.trim(),
+            display_name: regDisplayName.trim() || regUsername.trim(),
+            remember_device: rememberDevice,
+          },
+        },
+      );
+      setAuthToken(res.token);
+      toast.success(`已通过 wimotek/OAuth 创建并登录账号：${res.user.display_name}`);
+      onClearPendingToken?.();
+      await onAuthenticated(res.user, res.returnTo || pendingOidc.returnTo);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '注册新账号失败');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -191,9 +355,17 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
           <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-blue-600" />
+            {pendingOidc ? (
+              <ShieldCheck className="w-4 h-4 text-blue-600" />
+            ) : (
+              <KeyRound className="w-4 h-4 text-blue-600" />
+            )}
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {mode === 'login' ? '登录 nav 工作台' : '注册企业成员账号'}
+              {pendingOidc
+                ? '首次 wimotek/OAuth 登录引导'
+                : mode === 'login'
+                  ? '登录 nav 工作台'
+                  : '注册企业成员账号'}
             </h3>
           </div>
           <button
@@ -207,164 +379,360 @@ export function AuthModal({ open, site, onClose, onAuthenticated }: AuthModalPro
         </div>
 
         <div className="p-5 space-y-4">
-          {/* Wimotek OAuth / OIDC SSO login option (only shown when enabled and server credentials are configured) */}
-          {site?.wimotek_configured && (
-            <>
-              <button
-                type="button"
-                disabled={oauthConnecting || submitting}
-                onClick={handleWimotekOAuth}
-                data-testid="wimotek-oauth-btn"
-                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-sm font-semibold text-slate-900 dark:text-white transition-colors disabled:opacity-60"
-              >
-                <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                {oauthConnecting ? '正在等待 Wimotek 授权…' : '使用 Wimotek OAuth / OIDC 登录'}
-              </button>
+          {loadingPending ? (
+            <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+              正在验证 wimotek/OAuth 身份信息…
+            </div>
+          ) : pendingOidc ? (
+            <div data-testid="oidc-onboarding-panel" className="space-y-4">
+              {/* Verified OIDC profile summary */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3.5 py-3 text-xs space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-slate-100">
+                  已通过 wimotek/OAuth 身份验证
+                </p>
+                <p className="text-slate-600 dark:text-slate-400 font-mono break-all">
+                  {pendingOidc.profile.name || pendingOidc.profile.preferred_username}
+                  {pendingOidc.profile.email ? ` · ${pendingOidc.profile.email}` : ''}
+                </p>
+              </div>
 
-              <div className="flex items-center gap-3 text-xs text-slate-400">
-                <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-                <span>或使用本地账号</span>
-                <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+              {pendingOidc.allowNewUserRegistration ? (
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 dark:bg-slate-950 p-1">
+                  <button
+                    type="button"
+                    data-testid="oidc-tab-bind"
+                    onClick={() => {
+                      setError(null);
+                      setOidcStep('bind');
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      oidcStep === 'bind'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    绑定已有本地账号
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="oidc-tab-register"
+                    onClick={() => {
+                      setError(null);
+                      setOidcStep('register');
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      oidcStep === 'register'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    注册新账号
+                  </button>
+                </div>
+              ) : (
+                <p
+                  data-testid="oidc-registration-disabled-notice"
+                  className="text-xs text-amber-700 dark:text-amber-300 leading-relaxed"
+                >
+                  管理员已关闭 OIDC 新用户自助注册。请验证并绑定您已有的本地账号；若尚无本地账号，请联系管理员为您创建账号。
+                </p>
+              )}
+
+              {oidcStep === 'bind' || !pendingOidc.allowNewUserRegistration ? (
+                <form onSubmit={handleOidcBindLocal} className="space-y-3.5">
+                  <div className="space-y-1">
+                    <label htmlFor="oidc-bind-user" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      已有本地账号（用户名或邮箱）
+                    </label>
+                    <input
+                      id="oidc-bind-user"
+                      type="text"
+                      required
+                      value={bindUsername}
+                      onChange={(e) => setBindUsername(e.target.value)}
+                      placeholder="owner / alice / user@company.com"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="oidc-bind-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      本地账号密码（安全校验）
+                    </label>
+                    <input
+                      id="oidc-bind-pass"
+                      type="password"
+                      required
+                      value={bindPassword}
+                      onChange={(e) => setBindPassword(e.target.value)}
+                      placeholder="请输入本地账号密码以确认归属"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  {error && (
+                    <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
+                      {error}
+                    </p>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    data-testid="oidc-bind-submit-btn"
+                    className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+                  >
+                    {submitting ? '正在校验并绑定…' : '验证密码并绑定登录'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleOidcRegisterNew} className="space-y-3.5">
+                  <div className="space-y-1">
+                    <label htmlFor="oidc-reg-user" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      新账号用户名（3-24 位小写字母/数字）
+                    </label>
+                    <input
+                      id="oidc-reg-user"
+                      type="text"
+                      required
+                      value={regUsername}
+                      onChange={(e) => setRegUsername(e.target.value)}
+                      placeholder="zhangsan"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="oidc-reg-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      邮箱地址
+                    </label>
+                    <input
+                      id="oidc-reg-email"
+                      type="email"
+                      required
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder="member@company.com"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="oidc-reg-display" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      显示名称
+                    </label>
+                    <input
+                      id="oidc-reg-display"
+                      type="text"
+                      value={regDisplayName}
+                      onChange={(e) => setRegDisplayName(e.target.value)}
+                      placeholder="张三"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  {error && (
+                    <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
+                      {error}
+                    </p>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    data-testid="oidc-register-submit-btn"
+                    className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+                  >
+                    {submitting ? '正在创建账号…' : '创建标准账号并登录'}
+                  </button>
+                </form>
+              )}
+
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingOidc(null);
+                    setError(null);
+                    onClearPendingToken?.();
+                  }}
+                  className="text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  返回本地账号登录
+                </button>
+                <span className="font-mono text-[11px]">OIDC PKCE S256</span>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Unified SSO login entry (preserves local login form below) */}
+              {site?.wimotek_configured && (
+                <>
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={oauthConnecting || submitting}
+                      onClick={() => handleWimotekOAuth(false)}
+                      data-testid="wimotek-oauth-btn"
+                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-sm font-semibold text-slate-900 dark:text-white transition-colors disabled:opacity-60"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      {oauthConnecting ? '正在等待 wimotek/OAuth 授权…' : '使用 wimotek/OAuth 统一单点登录'}
+                    </button>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={oauthConnecting || submitting}
+                        onClick={() => handleWimotekOAuth(true)}
+                        data-testid="wimotek-oauth-reauth-btn"
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        切换账号 / 重新验证 (prompt=login)
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 text-xs text-slate-400">
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                    <span>或使用本地账号</span>
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                  </div>
+                </>
+              )}
+
+              <form onSubmit={handleSubmit} className="space-y-3.5">
+                <div className="space-y-1">
+                  <label htmlFor="auth-username" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {mode === 'login' ? '用户名或邮箱' : '用户名（3-24 位小写字母/数字）'}
+                  </label>
+                  <input
+                    id="auth-username"
+                    type="text"
+                    required
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder={mode === 'login' ? 'owner / alice / bob' : 'zhangsan'}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                {mode === 'register' && (
+                  <>
+                    <div className="space-y-1">
+                      <label htmlFor="auth-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        企业邮箱
+                      </label>
+                      <input
+                        id="auth-email"
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="member@company.com"
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="auth-display" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        显示名称
+                      </label>
+                      <input
+                        id="auth-display"
+                        type="text"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder="张三"
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div className="space-y-1">
+                  <label htmlFor="auth-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    密码
+                  </label>
+                  <input
+                    id="auth-password"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="请输入密码"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                <label
+                  htmlFor="auth-remember-device"
+                  className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none pt-0.5"
+                >
+                  <input
+                    id="auth-remember-device"
+                    type="checkbox"
+                    checked={rememberDevice}
+                    onChange={(e) => setRememberDevice(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600"
+                  />
+                  <span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      记住此设备（{rememberLabel}）
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      同设备再次打开自动恢复登录态，直接进入默认个人桌面，可随时在控制台中吊销设备。
+                    </span>
+                  </span>
+                </label>
+
+                {site?.turnstile_enabled && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 bg-slate-50 dark:bg-slate-950 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                      <span>Cloudflare Turnstile 人机验证</span>
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {site.turnstile_site_key ? 'Site Key Active' : 'Configured'}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={turnstileToken}
+                      onChange={(e) => setTurnstileToken(e.target.value)}
+                      placeholder="Turnstile 响应令牌（生产环境由 CF Widget 自动填充）"
+                      className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                  </div>
+                )}
+
+                {error && (
+                  <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
+                    {error}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+                >
+                  {submitting ? '处理中…' : mode === 'login' ? '立即登录' : '创建账号'}
+                </button>
+              </form>
+
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1">
+                {site?.registration_enabled ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setMode(mode === 'login' ? 'register' : 'login');
+                    }}
+                    className="text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {mode === 'login' ? '没有账号？注册新成员' : '已有账号？返回登录'}
+                  </button>
+                ) : (
+                  <span>管理员已关闭公开注册</span>
+                )}
+                <span className="font-mono text-[11px]">HttpOnly Secure Session</span>
               </div>
             </>
           )}
-
-          <form onSubmit={handleSubmit} className="space-y-3.5">
-            <div className="space-y-1">
-              <label htmlFor="auth-username" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                {mode === 'login' ? '用户名或邮箱' : '用户名（3-24 位小写字母/数字）'}
-              </label>
-              <input
-                id="auth-username"
-                type="text"
-                required
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder={mode === 'login' ? 'owner / alice / bob' : 'zhangsan'}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {mode === 'register' && (
-              <>
-                <div className="space-y-1">
-                  <label htmlFor="auth-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    企业邮箱
-                  </label>
-                  <input
-                    id="auth-email"
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="member@company.com"
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="auth-display" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    显示名称
-                  </label>
-                  <input
-                    id="auth-display"
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="张三"
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-              </>
-            )}
-
-            <div className="space-y-1">
-              <label htmlFor="auth-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                密码
-              </label>
-              <input
-                id="auth-password"
-                type="password"
-                required
-                minLength={6}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入密码"
-                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            <label
-              htmlFor="auth-remember-device"
-              className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none pt-0.5"
-            >
-              <input
-                id="auth-remember-device"
-                type="checkbox"
-                checked={rememberDevice}
-                onChange={(e) => setRememberDevice(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600"
-              />
-              <span>
-                <span className="font-medium text-slate-800 dark:text-slate-200">
-                  记住此设备（{rememberLabel}）
-                </span>
-                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  同设备再次打开自动恢复登录态，直接进入默认个人桌面，可随时在控制台中吊销设备。
-                </span>
-              </span>
-            </label>
-
-            {/* Cloudflare Turnstile anti-bot protection block when enabled */}
-            {site?.turnstile_enabled && (
-              <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 bg-slate-50 dark:bg-slate-950 space-y-1.5">
-                <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-                  <span>Cloudflare Turnstile 人机验证</span>
-                  <span className="font-mono text-[11px] text-slate-400">
-                    {site.turnstile_site_key ? 'Site Key Active' : 'Configured'}
-                  </span>
-                </div>
-                <input
-                  type="text"
-                  value={turnstileToken}
-                  onChange={(e) => setTurnstileToken(e.target.value)}
-                  placeholder="Turnstile 响应令牌（生产环境由 CF Widget 自动填充）"
-                  className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </div>
-            )}
-
-            {error && (
-              <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
-                {error}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
-            >
-              {submitting ? '处理中…' : mode === 'login' ? '立即登录' : '创建账号'}
-            </button>
-          </form>
-
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1">
-            {site?.registration_enabled ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setMode(mode === 'login' ? 'register' : 'login');
-                }}
-                className="text-blue-600 dark:text-blue-400 hover:underline"
-              >
-                {mode === 'login' ? '没有账号？注册新成员' : '已有账号？返回登录'}
-              </button>
-            ) : (
-              <span>管理员已关闭公开注册</span>
-            )}
-            <span className="font-mono text-[11px]">HttpOnly Secure Session</span>
-          </div>
         </div>
       </div>
     </div>

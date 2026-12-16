@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Globe, Keyboard, LogIn, LogOut, Moon, Sun } from 'lucide-react';
+import { ArrowUp, Globe, Keyboard, LogIn, LogOut, Monitor, Moon, Sun } from 'lucide-react';
 import { AdminConsoleView } from './components/AdminConsoleView';
 import { AuthModal } from './components/AuthModal';
 import { type DesktopNavSignal } from './components/DesktopDashboard';
@@ -11,6 +11,13 @@ import { ShortcutGestureModal } from './components/ShortcutGestureModal';
 import { ToastProvider, useToast } from './components/ToastProvider';
 import { t } from './i18n/translations';
 import { apiRequest, setAuthToken } from './lib/api';
+import {
+  getNextThemeMode,
+  getThemeModeLabel,
+  normalizeThemeMode,
+  resolveIsDarkTheme,
+  type ThemeMode,
+} from './lib/themeRules';
 import {
   getInitialHydratedViewPosition,
   loadViewPositionMap,
@@ -51,21 +58,53 @@ function loadCachedShortcuts(): NavigationShortcutsConfig {
   }
 }
 
-function parseInitialRoute(): { page: AppPage; profileUser: string; queryDomain: string | null } {
+function sanitizeClientReturnTo(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) return null;
+  return trimmed;
+}
+
+function parseInitialRoute(): {
+  page: AppPage;
+  profileUser: string;
+  queryDomain: string | null;
+  openLogin: boolean;
+  returnTo: string | null;
+  oidcPendingToken: string | null;
+} {
   const params = new URLSearchParams(window.location.search);
   const queryDomain = params.get('domain')?.trim() || null;
+  const openLogin = params.get('login') === '1';
+  const returnTo = sanitizeClientReturnTo(params.get('returnTo'));
+  const oidcPendingToken = params.get('oidc_pending')?.trim() || null;
   if (params.get('setup') === '1') {
-    return { page: 'setup', profileUser: '', queryDomain: null };
+    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null };
   }
   if (queryDomain) {
-    return { page: 'profile', profileUser: '', queryDomain };
+    return { page: 'profile', profileUser: '', queryDomain, openLogin, returnTo, oidcPendingToken };
   }
   const cleanPath = window.location.pathname.replace(/^\/+|\/+$/g, '');
-  if (!cleanPath || cleanPath === 'index.html') return { page: 'portal', profileUser: '', queryDomain: null };
-  if (cleanPath === 'admin') return { page: 'admin', profileUser: '', queryDomain: null };
-  if (cleanPath === 'tools') return { page: 'tools', profileUser: '', queryDomain: null };
-  if (cleanPath === 'setup') return { page: 'setup', profileUser: '', queryDomain: null };
-  return { page: 'profile', profileUser: decodeURIComponent(cleanPath), queryDomain: null };
+  if (!cleanPath || cleanPath === 'index.html') {
+    return { page: 'portal', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken };
+  }
+  if (cleanPath === 'admin') {
+    return { page: 'admin', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken };
+  }
+  if (cleanPath === 'tools') {
+    return { page: 'tools', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken };
+  }
+  if (cleanPath === 'setup') {
+    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null };
+  }
+  return {
+    page: 'profile',
+    profileUser: decodeURIComponent(cleanPath),
+    queryDomain: null,
+    openLogin,
+    returnTo,
+    oidcPendingToken,
+  };
 }
 
 function NavAppShell() {
@@ -130,14 +169,25 @@ function NavAppShell() {
     lastWorkbenchTemplateRef.current = template;
   }
 
-  // Default to dark theme unless user explicitly chose light
-  const [dark, setDark] = useState<boolean>(() => {
+  // System theme defaults to following OS appearance ('system')
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
-      return localStorage.getItem('nav_theme') !== 'light';
+      return normalizeThemeMode(localStorage.getItem('nav_theme'));
     } catch {
-      return true;
+      return 'system';
     }
   });
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+        : false;
+    } catch {
+      return false;
+    }
+  });
+  const dark = resolveIsDarkTheme(themeMode, systemPrefersDark);
+
   const [locale, setLocale] = useState<Locale>(() => {
     try {
       const saved = localStorage.getItem('nav_locale');
@@ -148,7 +198,11 @@ function NavAppShell() {
     return 'zh-CN';
   });
 
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(
+    Boolean(initialRoute.openLogin || initialRoute.oidcPendingToken),
+  );
+  const [pendingOidcToken, setPendingOidcToken] = useState<string | null>(initialRoute.oidcPendingToken);
+  const [pendingReturnTo, setPendingReturnTo] = useState<string | null>(initialRoute.returnTo);
 
   const safeUpdateUser = useCallback((nextUser?: PublicUser | null) => {
     if (nextUser && typeof nextUser.id === 'number') {
@@ -156,15 +210,38 @@ function NavAppShell() {
     }
   }, []);
 
-  // Sync Tailwind v4 .dark class on <html>
+  // Listen for live OS color-scheme changes
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemPrefersDark(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // Sync Tailwind v4 .dark class on <html> and persist selected theme mode
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     try {
-      localStorage.setItem('nav_theme', dark ? 'dark' : 'light');
+      localStorage.setItem('nav_theme', themeMode);
     } catch {
       // ignore
     }
-  }, [dark]);
+  }, [dark, themeMode]);
+
+  // Clean one-shot auth handoff query params from the address bar after capturing them
+  useEffect(() => {
+    if (!initialRoute.openLogin && !initialRoute.oidcPendingToken) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('login');
+    url.searchParams.delete('oidc_pending');
+    if (url.searchParams.has('returnTo')) {
+      url.searchParams.delete('returnTo');
+    }
+    const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState({}, '', cleanUrl || '/');
+  }, [initialRoute.openLogin, initialRoute.oidcPendingToken]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -315,6 +392,7 @@ function NavAppShell() {
       }
       if (meRes.user) {
         setSearchIncludeSite(meRes.user.search_include_site);
+        setThemeMode(normalizeThemeMode(meRes.user.theme));
       }
 
       const resolvedPos = resolveBootstrappedViewPosition({
@@ -349,10 +427,34 @@ function NavAppShell() {
     void bootstrap();
   }, [bootstrap]);
 
-  const handleAuthenticated = async (authedUser: PublicUser) => {
+  const navigateByReturnTo = useCallback(
+    (rawReturnTo?: string | null): boolean => {
+      const safe = sanitizeClientReturnTo(rawReturnTo);
+      if (!safe || safe === '/') return false;
+      const cleanPath = safe.split('?')[0].replace(/^\/+|\/+$/g, '');
+      if (cleanPath === 'admin') {
+        navigateTo('admin');
+        return true;
+      }
+      if (cleanPath === 'tools') {
+        navigateTo('tools');
+        return true;
+      }
+      if (cleanPath && cleanPath !== 'setup') {
+        navigateTo('profile', decodeURIComponent(cleanPath));
+        return true;
+      }
+      return false;
+    },
+    [navigateTo],
+  );
+
+  const handleAuthenticated = async (authedUser: PublicUser, returnToOverride?: string) => {
     setUser(authedUser);
     setAuthBootstrapped(true);
     setSearchIncludeSite(authedUser.search_include_site);
+    setThemeMode(normalizeThemeMode(authedUser.theme));
+    setPendingOidcToken(null);
 
     const resolvedPos = resolveBootstrappedViewPosition({
       stored: loadViewPositionMap(),
@@ -365,6 +467,11 @@ function NavAppShell() {
     } catch {
       // Non-fatal: keep login completion responsive
     }
+    const targetReturnTo = returnToOverride || pendingReturnTo;
+    setPendingReturnTo(null);
+    if (targetReturnTo && navigateByReturnTo(targetReturnTo)) {
+      return;
+    }
     if (page === 'setup') {
       navigateTo('portal');
     } else if (!activeCustomDomain && page !== 'admin' && page !== 'tools' && page !== 'profile') {
@@ -373,8 +480,12 @@ function NavAppShell() {
   };
 
   const handleLogout = async () => {
+    let sloUrl: string | null = null;
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
+      const res = await apiRequest<{ ok: boolean; slo_url?: string | null }>('/api/auth/logout', {
+        method: 'POST',
+      });
+      sloUrl = res.slo_url || null;
     } catch {
       // Clear local session regardless
     }
@@ -387,16 +498,20 @@ function NavAppShell() {
     applyResolvedViewPosition(resolvedGuestPos);
     if (page === 'admin') navigateTo('portal');
     await refreshNavData();
+    if (sloUrl && typeof window !== 'undefined' && window.top === window.self) {
+      window.location.assign(sloUrl);
+      return;
+    }
     toast.info('已安全退出登录');
   };
 
   const handleToggleTheme = () => {
-    const nextDark = !dark;
-    setDark(nextDark);
+    const nextMode = getNextThemeMode(themeMode);
+    setThemeMode(nextMode);
     if (user) {
       void apiRequest<{ user?: PublicUser }>('/api/me', {
         method: 'PUT',
-        body: { theme: nextDark ? 'dark' : 'light' },
+        body: { theme: nextMode },
       })
         .then((res) => safeUpdateUser(res.user))
         .catch(() => {
@@ -405,18 +520,8 @@ function NavAppShell() {
     }
   };
 
-  const handleApplyThemePref = (themeMode: 'light' | 'dark' | 'system') => {
-    if (themeMode === 'light') {
-      setDark(false);
-    } else if (themeMode === 'dark') {
-      setDark(true);
-    } else {
-      const prefersDark =
-        typeof window !== 'undefined' && window.matchMedia
-          ? window.matchMedia('(prefers-color-scheme: dark)').matches
-          : true;
-      setDark(prefersDark);
-    }
+  const handleApplyThemePref = (nextThemeMode: 'light' | 'dark' | 'system') => {
+    setThemeMode(normalizeThemeMode(nextThemeMode));
   };
 
   const handleChangeTemplate = (nextTpl: HomepageTemplate) => {
@@ -763,10 +868,18 @@ function NavAppShell() {
               <button
                 type="button"
                 onClick={handleToggleTheme}
-                aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}
+                data-testid="theme-cycle-btn"
+                title={`主题：${getThemeModeLabel(themeMode)}（点击切换）`}
+                aria-label={`当前主题：${getThemeModeLabel(themeMode)}，点击切换`}
                 className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               >
-                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                {themeMode === 'system' ? (
+                  <Monitor className="w-4 h-4" />
+                ) : themeMode === 'light' ? (
+                  <Sun className="w-4 h-4" />
+                ) : (
+                  <Moon className="w-4 h-4" />
+                )}
               </button>
 
               {user ? (
@@ -962,8 +1075,8 @@ function NavAppShell() {
             onSiteUpdated={(updated) => {
               setSite((prev) => {
                 if (!prev) return prev;
-                const envReady = updated.wimotek_env_ready ?? prev.wimotek_env_ready;
-                const oauthEnabled = updated.wimotek_oauth_enabled !== false;
+                const linked = Boolean(updated.oauth_linked);
+                const configured = Boolean(linked && updated.wimotek_env_ready);
                 return {
                   ...prev,
                   site_name: updated.site_name,
@@ -972,10 +1085,13 @@ function NavAppShell() {
                   remember_login_days: updated.remember_login_days,
                   turnstile_enabled: updated.turnstile_enabled,
                   turnstile_site_key: updated.turnstile_site_key,
-                  wimotek_oauth_enabled: oauthEnabled,
-                  wimotek_issuer: updated.wimotek_issuer || prev.wimotek_issuer,
-                  wimotek_env_ready: envReady,
-                  wimotek_configured: Boolean(oauthEnabled && envReady),
+                  oauth_linked: linked,
+                  wimotek_oauth_enabled: configured,
+                  wimotek_issuer: updated.oauth_issuer || updated.wimotek_issuer || prev.wimotek_issuer,
+                  wimotek_redirect_uri: updated.oauth_redirect_uri || prev.wimotek_redirect_uri,
+                  oauth_allow_registration: updated.oauth_allow_registration !== false,
+                  wimotek_env_ready: configured,
+                  wimotek_configured: configured,
                 };
               });
             }}
@@ -1016,7 +1132,13 @@ function NavAppShell() {
       <AuthModal
         open={authModalOpen}
         site={site}
-        onClose={() => setAuthModalOpen(false)}
+        initialPendingToken={pendingOidcToken}
+        returnTo={pendingReturnTo}
+        onClearPendingToken={() => setPendingOidcToken(null)}
+        onClose={() => {
+          setAuthModalOpen(false);
+          setPendingOidcToken(null);
+        }}
         onAuthenticated={handleAuthenticated}
       />
 
