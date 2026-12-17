@@ -71,7 +71,7 @@ env:
 
   # ---------- 仓库开关 ----------
   ENABLE_GHCR: "true"               # 是否推 GHCR
-  ENABLE_DOCKERHUB: "false"         # 是否推 Docker Hub（需 DOCKERHUB_TOKEN）
+  ENABLE_DOCKERHUB: "true"         # 是否推 Docker Hub（需 DOCKERHUB_TOKEN）
 
   # ---------- 仓库地址与命名空间 ----------
   GHCR_REGISTRY: "ghcr.io"
