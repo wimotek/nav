@@ -115,6 +115,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	go store.StartMaintenanceLoop(ctx, cfg.BackupRetentionCount)
+	go apiSrv.StartDropCleanupLoop(ctx)
 
 	go func() {
 		if certMgr != nil {

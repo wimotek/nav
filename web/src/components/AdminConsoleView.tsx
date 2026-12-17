@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileText,
   Globe,
+  HardDrive,
   KeyRound,
   Laptop,
   Layers,
@@ -59,12 +60,14 @@ import type {
   UserTier,
   WebhookItem,
 } from '../types/nav';
+import { AdminDropPanel } from './AdminDropPanel';
 import { QualityConsolePanel } from './QualityConsolePanel';
 import { useToast } from './ToastProvider';
 
 type AdminTab =
   | 'preferences'
   | 'domains'
+  | 'drop'
   | 'quality'
   | 'users'
   | 'settings'
@@ -93,6 +96,7 @@ interface AdminConsoleViewProps {
   onSiteUpdated?: (settings: SiteSettings) => void;
   onThemeChange?: (theme: 'light' | 'dark' | 'system') => void;
   onVisitCustomDomain?: (domain: string) => void;
+  onOpenSharePage?: (code: string) => void;
   onRefreshNav: () => Promise<void>;
 }
 
@@ -131,6 +135,7 @@ export function AdminConsoleView({
   onSiteUpdated,
   onThemeChange,
   onVisitCustomDomain,
+  onOpenSharePage,
   onRefreshNav,
 }: AdminConsoleViewProps) {
   const toast = useToast();
@@ -1143,6 +1148,7 @@ export function AdminConsoleView({
   const tabs: Array<{ id: AdminTab; label: string; icon: React.ReactNode; adminOnly?: boolean }> = [
     { id: 'preferences', label: t(locale, 'adminPreferences'), icon: <Sliders className="w-4 h-4" /> },
     { id: 'domains', label: t(locale, 'adminDomains'), icon: <Globe className="w-4 h-4" /> },
+    { id: 'drop', label: '投递与挂载', icon: <HardDrive className="w-4 h-4" />, adminOnly: true },
     { id: 'quality', label: t(locale, 'adminQuality'), icon: <Star className="w-4 h-4" />, adminOnly: true },
     { id: 'users', label: t(locale, 'adminUsers'), icon: <Users className="w-4 h-4" />, adminOnly: true },
     { id: 'settings', label: t(locale, 'adminSettings'), icon: <Settings className="w-4 h-4" />, adminOnly: true },
@@ -3466,6 +3472,13 @@ export function AdminConsoleView({
                 </section>
               </div>
             </div>
+          )}
+
+          {/* TAB: Remote Delivery Box Mounts, Tier Quotas & Cleanup */}
+          {tab === 'drop' && isAdmin && (
+            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+              <AdminDropPanel onOpenSharePage={onOpenSharePage} />
+            </section>
           )}
 
           {/* TAB 5: Scheduled Tasks (Cron) & Rolling Backups */}

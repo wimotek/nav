@@ -451,3 +451,185 @@ export interface AnalyticsData {
     created_at: string;
   }>;
 }
+
+export type DropMountDriver = 'local' | 's3' | 'webdav';
+export type DropItemKind = 'text' | 'file';
+export type DropTextFormat = 'plain' | 'rich_html';
+
+export interface DropMountInfo {
+  id: number;
+  name: string;
+  driver: DropMountDriver;
+  mount_path: string;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  access_key_masked: string;
+  user_dir_template: string;
+  is_default: boolean;
+  enabled: boolean;
+  max_storage_mb: number;
+  note: string;
+  item_count?: number;
+  used_bytes?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DropTierPolicy {
+  daily_limit: number;
+  max_active_items: number;
+  max_file_mb: number;
+  max_total_mb: number;
+  default_retention_hours: number;
+  max_retention_hours: number;
+  allow_public_share: boolean;
+}
+
+export interface DropGuestPolicy {
+  enabled: boolean;
+  allow_file_upload: boolean;
+  daily_limit_per_ip: number;
+  max_active_per_ip: number;
+  max_file_mb: number;
+  max_total_mb_per_ip: number;
+  default_retention_hours: number;
+  max_retention_hours: number;
+  global_max_items: number;
+  global_max_storage_mb: number;
+}
+
+export interface DropGlobalPolicy {
+  enabled: boolean;
+  cleanup_enabled: boolean;
+  cleanup_schedule: string;
+  allow_anonymous_share_view: boolean;
+  blocked_extensions: string[];
+  blocked_mimes: string[];
+  password_max_attempts: number;
+  password_lockout_minutes: number;
+  chunk_size_kb: number;
+  guest: DropGuestPolicy;
+  tiers: {
+    free: DropTierPolicy;
+    pro: DropTierPolicy;
+    enterprise: DropTierPolicy;
+  };
+}
+
+export interface PublicDropItem {
+  id: number;
+  user_id: number;
+  username: string;
+  is_guest?: boolean;
+  mount_id: number;
+  mount_name: string;
+  mount_driver: DropMountDriver;
+  share_code: string;
+  pickup_code: string;
+  kind: DropItemKind;
+  title: string;
+  text_format: DropTextFormat;
+  text_preview: string;
+  text_content?: string;
+  html_content?: string;
+  original_filename: string;
+  virtual_path: string;
+  mime_type: string;
+  size_bytes: number;
+  is_public: boolean;
+  has_password: boolean;
+  burn_after_read: boolean;
+  max_downloads: number;
+  download_count: number;
+  view_count: number;
+  expires_at: string | null;
+  is_expired: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DropSummaryPayload {
+  enabled: boolean;
+  is_guest?: boolean;
+  guest_enabled?: boolean;
+  allow_file_upload?: boolean;
+  guest_token?: string;
+  active_mount: DropMountInfo | null;
+  mounts: DropMountInfo[];
+  user_dir: string;
+  limits: DropTierPolicy;
+  global_pool?: {
+    used_items: number;
+    max_items: number;
+    used_bytes: number;
+    max_bytes: number;
+  };
+  policy_hints: {
+    blocked_extensions: string[];
+    chunk_size_kb: number;
+    password_max_attempts: number;
+    password_lockout_minutes: number;
+  };
+  usage: {
+    today_count: number;
+    active_count: number;
+    total_bytes: number;
+  };
+  items: PublicDropItem[];
+}
+
+export interface DropShareLookup {
+  code: string;
+  pickup_code: string;
+  kind: DropItemKind;
+  title: string;
+  owner_username: string;
+  original_filename: string;
+  mime_type: string;
+  size_bytes: number;
+  has_password: boolean;
+  burn_after_read: boolean;
+  requires_burn_confirm?: boolean;
+  burned?: boolean;
+  unlocked: boolean;
+  text_format?: DropTextFormat;
+  text_content?: string;
+  html_content?: string;
+  download_count: number;
+  max_downloads: number;
+  view_count: number;
+  expires_at: string | null;
+  created_at: string;
+  access_token?: string;
+}
+
+export interface DropUploadInitResponse {
+  upload_id: string;
+  chunk_size: number;
+  total_chunks: number;
+  uploaded_chunks: number[];
+  direct_mode: 'local_chunked' | 's3_presigned_sim' | 'webdav_chunked_sim';
+  presigned_endpoint?: string;
+  mount_name: string;
+  target_virtual_path: string;
+  expires_at: string;
+}
+
+export interface DropAdminOverview {
+  policy: DropGlobalPolicy;
+  mounts: DropMountInfo[];
+  cron: CronJobItem | null;
+  stats: {
+    total_items: number;
+    expired_items: number;
+    total_bytes: number;
+    guest_items?: number;
+    guest_bytes?: number;
+    active_mounts: number;
+    active_lockouts: number;
+    checked_at: string;
+  };
+  items: PublicDropItem[];
+}
+

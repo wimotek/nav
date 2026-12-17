@@ -1538,6 +1538,9 @@ func (s *Server) handleAdminRunCron(w http.ResponseWriter, r *http.Request) {
 			checked++
 		}
 		summary = fmt.Sprintf("完成 %d 条站点书签健康探测", checked)
+	case "drop_cleanup":
+		_, _, _, _, dropSummary := s.runDropCleanup()
+		summary = dropSummary
 	}
 
 	_ = s.store.WithWriteLock(func() error {

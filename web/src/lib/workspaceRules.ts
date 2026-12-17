@@ -213,6 +213,7 @@ export function getNextFocusDesktopTarget(params: {
 // ============================================================
 
 export type ShortcutActionId =
+  | 'toggleDropBox'
   | 'cycleView'
   | 'cycleFocusDesktop'
   | 'switchToPublic'
@@ -221,6 +222,8 @@ export type ShortcutActionId =
   | 'openShortcutGuide';
 
 export interface ShortcutBindings {
+  /** Enter or exit the Remote Delivery Box overlay (default Alt+E) */
+  toggleDropBox: string;
   /** Cycle between Personal Desktop -> Personal Workbench -> Public Browse */
   cycleView: string;
   /** Enter Focus Mode and cycle between Focus Mode <-> Desktop Mode */
@@ -253,6 +256,7 @@ export const DEFAULT_NAVIGATION_SHORTCUTS: NavigationShortcutsConfig = {
   enabled: true,
   enableDesktopDigitKeys: true,
   bindings: {
+    toggleDropBox: 'Alt+E',
     cycleView: 'Alt+W',
     cycleFocusDesktop: 'Alt+Q',
     switchToPublic: 'Alt+P',
@@ -487,6 +491,7 @@ export function normalizeNavigationShortcutsConfig(raw: unknown): NavigationShor
     enabled: obj['enabled'] !== false,
     enableDesktopDigitKeys: obj['enableDesktopDigitKeys'] !== false,
     bindings: {
+      toggleDropBox: pickBinding('toggleDropBox'),
       cycleView: pickBinding('cycleView', 'switchToWorkbench'),
       cycleFocusDesktop: pickBinding('cycleFocusDesktop'),
       switchToPublic: pickBinding('switchToPublic'),

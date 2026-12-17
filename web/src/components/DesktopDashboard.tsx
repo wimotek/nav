@@ -27,6 +27,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Send,
   SlidersHorizontal,
   SquareStack,
   Star,
@@ -91,6 +92,7 @@ interface DesktopDashboardProps {
   onUserUpdated: (user: PublicUser) => void;
   onOpenAuth: () => void;
   onOpenShortcuts?: () => void;
+  onToggleDropBox?: () => void;
   onSyncShortcutsFromServer?: (rawJson: string) => void;
   onOpenWorkbench?: () => void;
   onOpenPublic?: () => void;
@@ -184,6 +186,7 @@ export function DesktopDashboard({
   onUserUpdated,
   onOpenAuth,
   onOpenShortcuts,
+  onToggleDropBox,
   onSyncShortcutsFromServer,
   onOpenWorkbench,
   onOpenPublic,
@@ -2192,6 +2195,26 @@ export function DesktopDashboard({
         >
           {immersiveMode ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
         </button>
+
+        {onToggleDropBox && (
+          <button
+            type="button"
+            data-testid="desktop-drop-box-btn"
+            onClick={() => {
+              setLayoutMenuOpen(false);
+              onToggleDropBox();
+            }}
+            aria-label="远程投递盒子"
+            title={`远程投递盒子 (${shortcutsConfig?.bindings.toggleDropBox || 'Alt+E'})`}
+            className={`w-11 h-11 flex items-center justify-center transition-colors border-r sm:border-r-0 sm:border-b ${
+              isLightBackdrop
+                ? 'border-slate-200 hover:bg-slate-100 hover:text-blue-600'
+                : 'border-white/10 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            <Send className="w-4 h-4" />
+          </button>
+        )}
 
         {onOpenShortcuts && (
           <button

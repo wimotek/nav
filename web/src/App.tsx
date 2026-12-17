@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Globe, Keyboard, LogIn, LogOut, Monitor, Moon, Sun } from 'lucide-react';
+import { ArrowUp, Globe, Keyboard, LogIn, LogOut, Monitor, Moon, Send, Sun } from 'lucide-react';
 import { AdminConsoleView } from './components/AdminConsoleView';
 import { AuthModal } from './components/AuthModal';
 import { type DesktopNavSignal } from './components/DesktopDashboard';
+import { DropBoxModal } from './components/DropBoxModal';
+import { DropShareView } from './components/DropShareView';
 import { ImportExportView } from './components/ImportExportView';
 import { PortalWorkspace } from './components/PortalWorkspace';
 import { PublicProfileView } from './components/PublicProfileView';
@@ -46,7 +48,7 @@ import type {
   SiteInfo,
 } from './types/nav';
 
-type AppPage = 'portal' | 'profile' | 'tools' | 'admin' | 'setup';
+type AppPage = 'portal' | 'profile' | 'tools' | 'admin' | 'setup' | 'drop_share';
 const SHORTCUTS_STORAGE_KEY = 'nav_shortcuts_config_v1';
 
 function loadCachedShortcuts(): NavigationShortcutsConfig {
@@ -100,6 +102,17 @@ function parseInitialRoute(): {
   }
   if (cleanPath === 'setup') {
     return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null };
+  }
+  if (cleanPath.startsWith('d/') && cleanPath.length > 2) {
+    return {
+      page: 'drop_share',
+      profileUser: decodeURIComponent(cleanPath.slice(2)),
+      queryDomain: null,
+      openLogin,
+      returnTo,
+      oidcPendingToken,
+      verifyEmailToken,
+    };
   }
   return {
     page: 'profile',
@@ -163,6 +176,7 @@ function NavAppShell() {
 
   const [shortcutsConfig, setShortcutsConfig] = useState<NavigationShortcutsConfig>(loadCachedShortcuts);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [dropBoxOpen, setDropBoxOpen] = useState(false);
   const [savingShortcuts, setSavingShortcuts] = useState(false);
   const [desktopNavSignal, setDesktopNavSignal] = useState<DesktopNavSignal | null>(null);
   const userIdRef = useRef<number | null>(null);
@@ -292,7 +306,9 @@ function NavAppShell() {
         ? '/'
         : nextPage === 'profile'
           ? `/${encodeURIComponent(username)}`
-          : `/${nextPage}`;
+          : nextPage === 'drop_share'
+            ? `/d/${encodeURIComponent(username)}`
+            : `/${nextPage}`;
     if (window.location.pathname !== nextPath || window.location.search) {
       window.history.pushState({}, '', nextPath);
     }
@@ -744,6 +760,16 @@ function NavAppShell() {
     if (!shortcutsConfig.enabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (authModalOpen || shortcutsModalOpen) return;
+
+      // Alt+E (toggleDropBox) ALWAYS enters & exits the Delivery Box cleanly, even when typing inside the box
+      if (matchesShortcutEvent(shortcutsConfig.bindings.toggleDropBox, e)) {
+        e.preventDefault();
+        setDropBoxOpen((prev) => !prev);
+        return;
+      }
+
+      if (dropBoxOpen) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -807,6 +833,7 @@ function NavAppShell() {
   }, [
     authModalOpen,
     shortcutsModalOpen,
+    dropBoxOpen,
     shortcutsConfig,
     page,
     template,
@@ -896,8 +923,19 @@ function NavAppShell() {
               </button>
             </nav>
 
-            {/* Zone 3: Shortcuts, Theme, Language & Primary Account Action */}
+            {/* Zone 3: DropBox, Shortcuts, Theme, Language & Primary Account Action */}
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="topbar-drop-box-btn"
+                onClick={() => setDropBoxOpen((v) => !v)}
+                aria-label="打开远程投递盒子"
+                title={`远程投递盒子 (${shortcutsConfig.bindings.toggleDropBox})`}
+                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShortcutsModalOpen(true)}
@@ -1064,9 +1102,17 @@ function NavAppShell() {
             onOpenAuth={() => setAuthModalOpen(true)}
             onVisitProfile={(uname) => navigateTo('profile', uname)}
             onOpenShortcuts={() => setShortcutsModalOpen(true)}
+            onToggleDropBox={() => setDropBoxOpen((v) => !v)}
             onSyncShortcutsFromServer={syncShortcutsFromServer}
             onSwitchToWorkbench={handleSwitchToWorkbench}
             onSwitchToPublic={handleSwitchToPublic}
+          />
+        )}
+
+        {page === 'drop_share' && (
+          <DropShareView
+            shareCode={profileUsername}
+            onBack={() => navigateTo('portal')}
           />
         )}
 
@@ -1156,6 +1202,7 @@ function NavAppShell() {
             }}
             onThemeChange={handleApplyThemePref}
             onVisitCustomDomain={visitCustomDomain}
+            onOpenSharePage={(code) => navigateTo('drop_share', code)}
             onRefreshNav={refreshNavData}
           />
         )}
@@ -1207,6 +1254,15 @@ function NavAppShell() {
         saving={savingShortcuts}
         onClose={() => setShortcutsModalOpen(false)}
         onSave={handleSaveShortcuts}
+      />
+
+      <DropBoxModal
+        open={dropBoxOpen}
+        user={user}
+        shortcutLabel={shortcutsConfig.bindings.toggleDropBox}
+        onClose={() => setDropBoxOpen(false)}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        onOpenSharePage={(code) => navigateTo('drop_share', code)}
       />
     </div>
   );

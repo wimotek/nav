@@ -1,4 +1,4 @@
-export type DocumentTitlePage = 'portal' | 'profile' | 'tools' | 'admin' | 'setup';
+export type DocumentTitlePage = 'portal' | 'profile' | 'tools' | 'admin' | 'setup' | 'drop_share';
 
 export interface FormatDocumentTitleInput {
   siteName?: string | null;
@@ -23,6 +23,8 @@ export function formatDocumentTitle(input: FormatDocumentTitleInput): string {
       return `导入导出 · ${name}`;
     case 'setup':
       return `初始化向导 · ${name}`;
+    case 'drop_share':
+      return `远程投递分享 · ${name}`;
     case 'profile': {
       const subject = (input.profileUsername || input.customDomain || '').trim();
       return subject ? `${subject} · ${name}` : `公开导航 · ${name}`;

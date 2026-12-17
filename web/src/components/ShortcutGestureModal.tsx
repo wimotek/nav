@@ -16,6 +16,7 @@ interface ShortcutGestureModalProps {
 }
 
 const ACTION_ROWS: Array<{ id: ShortcutActionId; label: string; hint: string }> = [
+  { id: 'toggleDropBox', label: '进入 / 退出投递盒子', hint: '在桌面或任意界面随时呼出和退出远程投递盒子' },
   { id: 'cycleView', label: '循环切换视图', hint: '在「个人桌面 → 个人工作台 → 公共浏览」之间循环切换' },
   { id: 'cycleFocusDesktop', label: '专注模式 / 桌面循环切换', hint: '一键进入专注模式，再次按下在专注模式与桌面模式间循环切换' },
   { id: 'switchToPublic', label: '直达公共浏览', hint: '一键浏览全站公共导航与推荐资源' },

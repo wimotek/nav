@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // EnsureSchema initializes and migrates all core tables including users, sessions,
@@ -295,6 +296,94 @@ func (s *Store) ensureSQLiteSchema() error {
 			cache_value TEXT NOT NULL,
 			expires_at INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS drop_mounts (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			driver TEXT NOT NULL DEFAULT 'local' CHECK (driver IN ('local','s3','webdav')),
+			mount_path TEXT NOT NULL UNIQUE,
+			endpoint TEXT NOT NULL DEFAULT '',
+			bucket TEXT NOT NULL DEFAULT '',
+			region TEXT NOT NULL DEFAULT 'auto',
+			access_key TEXT NOT NULL DEFAULT '',
+			secret_key TEXT NOT NULL DEFAULT '',
+			user_dir_template TEXT NOT NULL DEFAULT '{username}',
+			is_default INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			max_storage_mb INTEGER NOT NULL DEFAULT 0,
+			note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT (datetime('now')),
+			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS drop_items (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL DEFAULT 0,
+			username TEXT NOT NULL DEFAULT 'guest',
+			guest_token_hash TEXT NOT NULL DEFAULT '',
+			client_ip TEXT NOT NULL DEFAULT '',
+			mount_id INTEGER NOT NULL REFERENCES drop_mounts(id) ON DELETE RESTRICT,
+			share_code TEXT NOT NULL UNIQUE,
+			pickup_code TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL CHECK (kind IN ('text','file')),
+			title TEXT NOT NULL DEFAULT '',
+			text_format TEXT NOT NULL DEFAULT 'plain' CHECK (text_format IN ('plain','rich_html')),
+			text_content TEXT NOT NULL DEFAULT '',
+			html_content TEXT NOT NULL DEFAULT '',
+			original_filename TEXT NOT NULL DEFAULT '',
+			stored_rel_path TEXT NOT NULL DEFAULT '',
+			virtual_path TEXT NOT NULL DEFAULT '',
+			mime_type TEXT NOT NULL DEFAULT 'text/plain',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			is_public INTEGER NOT NULL DEFAULT 1,
+			password_hash TEXT NOT NULL DEFAULT '',
+			burn_after_read INTEGER NOT NULL DEFAULT 0,
+			max_downloads INTEGER NOT NULL DEFAULT 0,
+			download_count INTEGER NOT NULL DEFAULT 0,
+			view_count INTEGER NOT NULL DEFAULT 0,
+			expires_at TEXT,
+			created_at TEXT NOT NULL DEFAULT (datetime('now')),
+			updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_user ON drop_items(user_id, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_share ON drop_items(share_code)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_pickup ON drop_items(pickup_code)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_expires ON drop_items(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_mount ON drop_items(mount_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_guest_token ON drop_items(guest_token_hash, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_items_ip_created ON drop_items(user_id, client_ip, created_at)`,
+		`CREATE TABLE IF NOT EXISTS drop_share_attempts (
+			share_code TEXT NOT NULL,
+			client_ip TEXT NOT NULL,
+			failed_count INTEGER NOT NULL DEFAULT 0,
+			locked_until TEXT,
+			last_attempt_at TEXT NOT NULL DEFAULT (datetime('now')),
+			PRIMARY KEY (share_code, client_ip)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_share_attempts_locked ON drop_share_attempts(locked_until)`,
+		`CREATE TABLE IF NOT EXISTS drop_upload_sessions (
+			upload_id TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL DEFAULT 0,
+			username TEXT NOT NULL DEFAULT 'guest',
+			guest_token_hash TEXT NOT NULL DEFAULT '',
+			client_ip TEXT NOT NULL DEFAULT '',
+			mount_id INTEGER NOT NULL REFERENCES drop_mounts(id) ON DELETE CASCADE,
+			filename TEXT NOT NULL,
+			mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+			total_size INTEGER NOT NULL,
+			chunk_size INTEGER NOT NULL,
+			total_chunks INTEGER NOT NULL,
+			uploaded_chunks_json TEXT NOT NULL DEFAULT '[]',
+			title TEXT NOT NULL DEFAULT '',
+			is_public INTEGER NOT NULL DEFAULT 1,
+			password_hash TEXT NOT NULL DEFAULT '',
+			share_code TEXT NOT NULL DEFAULT '',
+			expires_in_hours INTEGER,
+			burn_after_read INTEGER NOT NULL DEFAULT 0,
+			max_downloads INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL DEFAULT (datetime('now')),
+			expires_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_uploads_user ON drop_upload_sessions(user_id, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_uploads_guest ON drop_upload_sessions(guest_token_hash, expires_at)`,
 	}
 
 	for _, stmt := range stmts {
@@ -329,6 +418,13 @@ func (s *Store) ensureSQLiteSchema() error {
 		{"dashboard_items", "open_in_new_tab", "INTEGER NOT NULL DEFAULT 1"},
 		{"dashboard_items", "is_locked", "INTEGER NOT NULL DEFAULT 0"},
 		{"dashboard_settings", "shortcuts_json", "TEXT NOT NULL DEFAULT ''"},
+		{"drop_items", "pickup_code", "TEXT NOT NULL DEFAULT ''"},
+		{"drop_items", "burn_after_read", "INTEGER NOT NULL DEFAULT 0"},
+		{"drop_items", "guest_token_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"drop_items", "client_ip", "TEXT NOT NULL DEFAULT ''"},
+		{"drop_upload_sessions", "burn_after_read", "INTEGER NOT NULL DEFAULT 0"},
+		{"drop_upload_sessions", "guest_token_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"drop_upload_sessions", "client_ip", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range colMigrations {
 		if err := s.addSQLiteColumnIfMissing(m.table, m.col, m.def); err != nil {
@@ -343,6 +439,9 @@ func (s *Store) ensureSQLiteSchema() error {
 		return err
 	}
 	if err := s.migrateThemeAndOAuthIdentities(); err != nil {
+		return err
+	}
+	if err := s.ensureDropDefaults(); err != nil {
 		return err
 	}
 	return s.ensureDefaultCrons()
@@ -382,6 +481,7 @@ func (s *Store) ensureDefaultCrons() error {
 		{"sqlite_backup", "数据库滚动备份", "0 3 * * *"},
 		{"audit_cleanup", "审计日志滚动清理", "30 3 * * *"},
 		{"quality_auto_score", "内容质量规则评分", "0 4 * * *"},
+		{"drop_cleanup", "投递盒子过期文件定时清理", "0 * * * *"},
 	}
 	for _, d := range defaults {
 		var exists int
@@ -391,6 +491,22 @@ func (s *Store) ensureDefaultCrons() error {
 				`INSERT INTO cron_jobs (id, name, schedule, enabled, last_status, last_summary) VALUES (?, ?, ?, 1, 'idle', '')`,
 				d[0], d[1], d[2],
 			)
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureDropDefaults() error {
+	var cnt int
+	if err := s.SQL.QueryRow(`SELECT COUNT(*) FROM drop_mounts`).Scan(&cnt); err == nil && cnt == 0 {
+		now := time.Now().UTC().Format(time.RFC3339)
+		_, err = s.SQL.Exec(
+			`INSERT INTO drop_mounts (name, driver, mount_path, endpoint, bucket, region, access_key, secret_key, user_dir_template, is_default, enabled, max_storage_mb, note, created_at, updated_at)
+			 VALUES ('默认本地投递仓', 'local', '/drop', '', '', 'local', '', '', '{username}', 1, 1, 2048, '系统自动初始化的本地持久化投递存储挂载点', ?, ?)`,
+			now, now,
+		)
+		if err != nil {
+			return fmt.Errorf("seed default drop mount failed: %w", err)
 		}
 	}
 	return nil
@@ -780,6 +896,93 @@ func (s *Store) ensureMySQLSchema() error {
 			cache_value MEDIUMTEXT NOT NULL,
 			expires_at BIGINT NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS drop_mounts (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			driver VARCHAR(24) NOT NULL DEFAULT 'local',
+			mount_path VARCHAR(255) NOT NULL UNIQUE,
+			endpoint VARCHAR(512) NOT NULL DEFAULT '',
+			bucket VARCHAR(128) NOT NULL DEFAULT '',
+			region VARCHAR(64) NOT NULL DEFAULT 'auto',
+			access_key VARCHAR(255) NOT NULL DEFAULT '',
+			secret_key VARCHAR(255) NOT NULL DEFAULT '',
+			user_dir_template VARCHAR(128) NOT NULL DEFAULT '{username}',
+			is_default TINYINT(1) NOT NULL DEFAULT 0,
+			enabled TINYINT(1) NOT NULL DEFAULT 1,
+			max_storage_mb INT NOT NULL DEFAULT 0,
+			note VARCHAR(512) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS drop_items (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL DEFAULT 0,
+			username VARCHAR(64) NOT NULL DEFAULT 'guest',
+			guest_token_hash VARCHAR(128) NOT NULL DEFAULT '',
+			client_ip VARCHAR(64) NOT NULL DEFAULT '',
+			mount_id BIGINT NOT NULL,
+			share_code VARCHAR(64) NOT NULL UNIQUE,
+			pickup_code VARCHAR(16) NOT NULL DEFAULT '',
+			kind VARCHAR(16) NOT NULL,
+			title VARCHAR(255) NOT NULL DEFAULT '',
+			text_format VARCHAR(24) NOT NULL DEFAULT 'plain',
+			text_content MEDIUMTEXT NOT NULL,
+			html_content MEDIUMTEXT NOT NULL,
+			original_filename VARCHAR(255) NOT NULL DEFAULT '',
+			stored_rel_path VARCHAR(512) NOT NULL DEFAULT '',
+			virtual_path VARCHAR(512) NOT NULL DEFAULT '',
+			mime_type VARCHAR(128) NOT NULL DEFAULT 'text/plain',
+			size_bytes BIGINT NOT NULL DEFAULT 0,
+			is_public TINYINT(1) NOT NULL DEFAULT 1,
+			password_hash VARCHAR(255) NOT NULL DEFAULT '',
+			burn_after_read TINYINT(1) NOT NULL DEFAULT 0,
+			max_downloads INT NOT NULL DEFAULT 0,
+			download_count INT NOT NULL DEFAULT 0,
+			view_count INT NOT NULL DEFAULT 0,
+			expires_at VARCHAR(64) NULL,
+			created_at VARCHAR(64) NOT NULL,
+			updated_at VARCHAR(64) NOT NULL,
+			INDEX idx_drop_items_user (user_id, created_at),
+			INDEX idx_drop_items_pickup (pickup_code),
+			INDEX idx_drop_items_expires (expires_at),
+			INDEX idx_drop_items_mount (mount_id),
+			INDEX idx_drop_items_guest_token (guest_token_hash, created_at),
+			INDEX idx_drop_items_ip_created (user_id, client_ip, created_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS drop_share_attempts (
+			share_code VARCHAR(64) NOT NULL,
+			client_ip VARCHAR(64) NOT NULL,
+			failed_count INT NOT NULL DEFAULT 0,
+			locked_until VARCHAR(64) NULL,
+			last_attempt_at VARCHAR(64) NOT NULL,
+			PRIMARY KEY (share_code, client_ip),
+			INDEX idx_drop_share_attempts_locked (locked_until)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS drop_upload_sessions (
+			upload_id VARCHAR(64) PRIMARY KEY,
+			user_id BIGINT NOT NULL DEFAULT 0,
+			username VARCHAR(64) NOT NULL DEFAULT 'guest',
+			guest_token_hash VARCHAR(128) NOT NULL DEFAULT '',
+			client_ip VARCHAR(64) NOT NULL DEFAULT '',
+			mount_id BIGINT NOT NULL,
+			filename VARCHAR(255) NOT NULL,
+			mime_type VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
+			total_size BIGINT NOT NULL,
+			chunk_size INT NOT NULL,
+			total_chunks INT NOT NULL,
+			uploaded_chunks_json TEXT NOT NULL,
+			title VARCHAR(255) NOT NULL DEFAULT '',
+			is_public TINYINT(1) NOT NULL DEFAULT 1,
+			password_hash VARCHAR(255) NOT NULL DEFAULT '',
+			share_code VARCHAR(64) NOT NULL DEFAULT '',
+			expires_in_hours INT NULL,
+			burn_after_read TINYINT(1) NOT NULL DEFAULT 0,
+			max_downloads INT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL,
+			expires_at VARCHAR(64) NOT NULL,
+			INDEX idx_drop_uploads_user (user_id, expires_at),
+			INDEX idx_drop_uploads_guest (guest_token_hash, expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.SQL.Exec(stmt); err != nil {
@@ -802,6 +1005,13 @@ func (s *Store) ensureMySQLSchema() error {
 		{"dashboard_desktops", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"dashboard_items", "is_locked", "TINYINT(1) NOT NULL DEFAULT 0"},
 		{"dashboard_settings", "shortcuts_json", "VARCHAR(4096) NOT NULL DEFAULT ''"},
+		{"drop_items", "pickup_code", "VARCHAR(16) NOT NULL DEFAULT ''"},
+		{"drop_items", "burn_after_read", "TINYINT(1) NOT NULL DEFAULT 0"},
+		{"drop_items", "guest_token_hash", "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{"drop_items", "client_ip", "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{"drop_upload_sessions", "burn_after_read", "TINYINT(1) NOT NULL DEFAULT 0"},
+		{"drop_upload_sessions", "guest_token_hash", "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{"drop_upload_sessions", "client_ip", "VARCHAR(64) NOT NULL DEFAULT ''"},
 	}
 	for _, m := range mysqlCols {
 		if err := s.addMySQLColumnIfMissing(m.table, m.col, m.def); err != nil {
@@ -809,6 +1019,9 @@ func (s *Store) ensureMySQLSchema() error {
 		}
 	}
 	if err := s.migrateThemeAndOAuthIdentities(); err != nil {
+		return err
+	}
+	if err := s.ensureDropDefaults(); err != nil {
 		return err
 	}
 	return s.ensureDefaultCrons()

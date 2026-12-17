@@ -103,6 +103,7 @@ interface PortalWorkspaceProps {
   onOpenAuth: () => void;
   onVisitProfile: (username: string) => void;
   onOpenShortcuts?: () => void;
+  onToggleDropBox?: () => void;
   onSyncShortcutsFromServer?: (rawJson: string) => void;
   onSwitchToWorkbench?: () => void;
   onSwitchToPublic?: () => void;
@@ -146,6 +147,7 @@ export function PortalWorkspace({
   onOpenAuth,
   onVisitProfile,
   onOpenShortcuts,
+  onToggleDropBox,
   onSyncShortcutsFromServer,
   onSwitchToWorkbench,
   onSwitchToPublic,
@@ -1318,6 +1320,7 @@ export function PortalWorkspace({
         onUserUpdated={onUserUpdated}
         onOpenAuth={onOpenAuth}
         onOpenShortcuts={onOpenShortcuts}
+        onToggleDropBox={onToggleDropBox}
         onSyncShortcutsFromServer={onSyncShortcutsFromServer}
         onOpenWorkbench={onSwitchToWorkbench}
         onOpenPublic={onSwitchToPublic}
