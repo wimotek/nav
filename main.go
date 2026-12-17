@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"embed"
+	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"path"
 	"strings"
@@ -23,8 +26,70 @@ import (
 //go:embed all:web/dist
 var embeddedWebFS embed.FS
 
+func runHealthcheck(cfg config.Config) int {
+	if cfg.ListenConfigErr != nil {
+		fmt.Fprintf(os.Stderr, "[nav] healthcheck config error: %v\n", cfg.ListenConfigErr)
+		return 1
+	}
+	targetURL, err := cfg.HealthcheckTargetURL()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[nav] healthcheck target error: %v\n", err)
+		return 1
+	}
+	client := &http.Client{
+		Timeout: 4 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[nav] healthcheck failed (%s): %v\n", targetURL, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Fprintf(os.Stderr, "[nav] healthcheck non-2xx (%s): %d\n", targetURL, resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+func buildHTTPSRedirectHandler(next http.Handler, httpsAddr string) http.Handler {
+	_, httpsPort, _ := net.SplitHostPort(httpsAddr)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host == "" {
+			host = "localhost"
+		}
+		targetHost := host
+		if httpsPort != "" && httpsPort != "443" {
+			targetHost = net.JoinHostPort(host, httpsPort)
+		}
+		targetURL := "https://" + targetHost + r.URL.RequestURI()
+		http.Redirect(w, r, targetURL, http.StatusPermanentRedirect)
+	})
+}
+
 func main() {
 	cfg := config.Load()
+
+	for _, arg := range os.Args[1:] {
+		if arg == "--healthcheck" || arg == "-healthcheck" {
+			os.Exit(runHealthcheck(cfg))
+		}
+	}
+
+	if cfg.ListenConfigErr != nil {
+		log.Fatalf("[nav] invalid port configuration: %v", cfg.ListenConfigErr)
+	}
 
 	// Step 1 (while root, if container started as root): ensure /data exists and is owned by PUID:PGID.
 	if err := sysutil.EnsureDirOwnership(cfg.DataDir, cfg.PUID, cfg.PGID); err != nil {
@@ -33,8 +98,9 @@ func main() {
 
 	// Step 2 (while root, if container started as root): load mounted TLS certs (e.g. Baota root:root 0600)
 	// directly into memory, or generate/reuse fallback self-signed cert inside <DataDir>/certs.
+	// Skipped completely when HTTPS port is disabled (NAV_HTTPS_PORT=off / 0).
 	var certMgr *tlsutil.CertManager
-	if !cfg.DisableTLS {
+	if cfg.HTTPSAddr != "" {
 		var err error
 		certMgr, err = tlsutil.LoadTLSManager(tlsutil.LoadOptions{
 			ExplicitCertFile: cfg.TLSCertFile,
@@ -105,38 +171,68 @@ func main() {
 		_, _ = w.Write(indexHTML)
 	})
 
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       90 * time.Second,
-	}
-
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	go store.StartMaintenanceLoop(ctx, cfg.BackupRetentionCount)
 	go apiSrv.StartDropCleanupLoop(ctx)
 
-	go func() {
-		if certMgr != nil {
-			srv.TLSConfig = &tls.Config{
+	var servers []*http.Server
+	errCh := make(chan error, 2)
+
+	if cfg.HTTPAddr != "" {
+		var httpHandler http.Handler = mux
+		if cfg.HTTPRedirectHTTPS && cfg.HTTPSAddr != "" {
+			httpHandler = buildHTTPSRedirectHandler(mux, cfg.HTTPSAddr)
+		}
+		httpSrv := &http.Server{
+			Addr:              cfg.HTTPAddr,
+			Handler:           httpHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       90 * time.Second,
+		}
+		servers = append(servers, httpSrv)
+		go func() {
+			log.Printf("[nav] production HTTP server listening on %s (redirect_https=%v)", cfg.HTTPAddr, cfg.HTTPRedirectHTTPS && cfg.HTTPSAddr != "")
+			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("HTTP server error (%s): %w", cfg.HTTPAddr, err)
+			}
+		}()
+	} else {
+		log.Printf("[nav] HTTP listener disabled (NAV_HTTP_PORT=off)")
+	}
+
+	if cfg.HTTPSAddr != "" && certMgr != nil {
+		httpsSrv := &http.Server{
+			Addr:              cfg.HTTPSAddr,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       90 * time.Second,
+			TLSConfig: &tls.Config{
 				MinVersion:     tls.VersionTLS12,
 				GetCertificate: certMgr.GetCertificate,
-			}
-			log.Printf("[nav] production HTTPS server listening on %s (source=%s, cert=%s)", cfg.ListenAddr, certMgr.Source(), certMgr.CertPath())
-			if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("[nav] HTTPS server error: %v", err)
-			}
-			return
+			},
 		}
-		log.Printf("[nav] production HTTP server listening on %s", cfg.ListenAddr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[nav] HTTP server error: %v", err)
-		}
-	}()
+		servers = append(servers, httpsSrv)
+		go func() {
+			log.Printf("[nav] production HTTPS server listening on %s (source=%s, cert=%s)", cfg.HTTPSAddr, certMgr.Source(), certMgr.CertPath())
+			if err := httpsSrv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("HTTPS server error (%s): %w", cfg.HTTPSAddr, err)
+			}
+		}()
+	} else {
+		log.Printf("[nav] HTTPS listener disabled (NAV_HTTPS_PORT=off)")
+	}
 
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case srvErr := <-errCh:
+		log.Printf("[nav] fatal listener error: %v", srvErr)
+		cancel()
+	}
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-	_ = srv.Shutdown(shutdownCtx)
+	for _, s := range servers {
+		_ = s.Shutdown(shutdownCtx)
+	}
 }

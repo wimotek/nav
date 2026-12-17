@@ -48,13 +48,22 @@ export function PublicProfileView({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
 
+  const cleanUsername = username.trim();
+  const needsAuthPrompt = !customDomain && !cleanUsername;
+
   useEffect(() => {
+    if (needsAuthPrompt) {
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     let active = true;
     setLoading(true);
     setError(null);
     const endpoint = customDomain
       ? `/api/domain/resolve?domain=${encodeURIComponent(customDomain)}`
-      : `/api/profiles/${encodeURIComponent(username)}`;
+      : `/api/profiles/${encodeURIComponent(cleanUsername)}`;
 
     apiRequest<ProfileResponse>(endpoint)
       .then((res) => {
@@ -78,7 +87,7 @@ export function PublicProfileView({
     return () => {
       active = false;
     };
-  }, [username, customDomain, viewer?.id]);
+  }, [cleanUsername, customDomain, needsAuthPrompt, viewer?.id]);
 
   const filteredBookmarks = useMemo(() => {
     if (!data) return [];
@@ -129,15 +138,51 @@ export function PublicProfileView({
               <Globe className="w-3.5 h-3.5" />
               {customDomain}
             </span>
-          ) : (
-            <span>/{username}</span>
-          )}
+          ) : cleanUsername ? (
+            <span>/{cleanUsername}</span>
+          ) : null}
         </div>
       </div>
 
-      {loading && (
+      {needsAuthPrompt && (
+        <section
+          data-testid="public-profile-login-prompt"
+          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-4"
+        >
+          <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 mx-auto flex items-center justify-center text-slate-600 dark:text-slate-300">
+            <Lock className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-base font-semibold text-slate-900 dark:text-white">请先登录以查看您的个人公开页</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              登录后可访问您的专属公开收藏主页，或通过访问具体用户路径（如 /username）浏览他人的公开收藏。
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-3 pt-1">
+            {onOpenAuth && (
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {t(locale, 'signIn')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {t(locale, 'backToPortal')}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {loading && !needsAuthPrompt && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-sm text-slate-500">
-          正在加载 {customDomain ? customDomain : `/${username}`} 收藏页…
+          正在加载 {customDomain ? customDomain : `/${cleanUsername}`} 收藏页…
         </div>
       )}
 

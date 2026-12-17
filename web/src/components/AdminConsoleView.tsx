@@ -568,7 +568,7 @@ export function AdminConsoleView({
       if (res.verified) {
         toast.success(`DNS 解析验证通过 (${res.method?.toUpperCase()})，域名已立即生效`);
       } else {
-        toast.warning('尚未检测到指向目标域名的 CNAME 记录，请等待 DNS 传播后重试');
+        toast.warning('尚未检测到有效的 DNS 解析记录（CNAME 或 CDN 备用 TXT），请等待 DNS 传播后重试');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '验证失败');
@@ -1586,7 +1586,7 @@ export function AdminConsoleView({
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${domainBusy ? 'animate-spin' : ''}`} />
-                          验证 CNAME 解析
+                          验证解析
                         </button>
                         <button
                           type="button"
@@ -1654,7 +1654,7 @@ export function AdminConsoleView({
                       </summary>
                       <div className="mt-2.5 space-y-2 text-[11px] text-slate-500 dark:text-slate-400">
                         <p>
-                          仅当您开启 Cloudflare 橙云代理等 CDN 导致外部无法直接查到原始 CNAME 记录时，才需添加下方 TXT 记录辅助验证归属（仍需保持反向代理/回源指向本站才能访问）。
+                          仅当您开启 Cloudflare 橙云代理等 CDN 导致外部无法直接查到原始 CNAME 记录时，才需添加下方 TXT 记录辅助验证归属；点击「验证解析」会自动优先检测 CNAME，并在 CDN 代理场景下自动回退校验 TXT 记录（仍需保持反向代理/回源指向本站才能访问）。
                         </p>
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-slate-700 dark:text-slate-200">
                           <span className="break-all">

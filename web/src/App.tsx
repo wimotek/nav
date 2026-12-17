@@ -144,10 +144,10 @@ function NavAppShell() {
   const [mineBookmarks, setMineBookmarks] = useState<ResolvedBookmark[]>([]);
 
   const [scope, setScope] = useState<ScopeType>(initialViewPos?.scope ?? 'site');
-  const [template, setTemplate] = useState<HomepageTemplate>(initialViewPos?.template ?? 'desktop');
-  // Personal Desktop hides the top bar by default; users can expand it via "显示顶栏"
+  const [template, setTemplate] = useState<HomepageTemplate>(initialViewPos?.template ?? 'command');
+  // Unauthenticated first visit lands on Workbench (top bar visible); Personal Desktop hides top bar by default
   const [immersiveMode, setImmersiveMode] = useState<boolean>(
-    initialViewPos ? (initialViewPos.template === 'desktop' ? initialViewPos.immersiveMode : false) : true,
+    initialViewPos ? (initialViewPos.template === 'desktop' ? initialViewPos.immersiveMode : false) : false,
   );
   const [workbenchFocusMode, setWorkbenchFocusMode] = useState<boolean>(
     initialViewPos?.workbenchFocusMode ?? false,
@@ -181,6 +181,8 @@ function NavAppShell() {
   const [desktopNavSignal, setDesktopNavSignal] = useState<DesktopNavSignal | null>(null);
   const userIdRef = useRef<number | null>(null);
   userIdRef.current = user?.id ?? null;
+  const templateRef = useRef<HomepageTemplate>(template);
+  templateRef.current = template;
   const lastWorkbenchTemplateRef = useRef<HomepageTemplate>(
     initialViewPos?.template && initialViewPos.template !== 'desktop' ? initialViewPos.template : 'command',
   );
@@ -299,7 +301,7 @@ function NavAppShell() {
     setProfileUsername(username);
     setActiveCustomDomain(null);
     if (nextPage === 'portal') {
-      setImmersiveMode(true);
+      setImmersiveMode(templateRef.current === 'desktop');
     }
     const nextPath =
       nextPage === 'portal'
@@ -884,7 +886,14 @@ function NavAppShell() {
               </button>
               <button
                 type="button"
-                onClick={() => navigateTo('profile', user?.username || 'alice')}
+                onClick={() => {
+                  if (!user) {
+                    toast.info('请先登录后查看您的个人公开页');
+                    setAuthModalOpen(true);
+                    return;
+                  }
+                  navigateTo('profile', user.username);
+                }}
                 className={`whitespace-nowrap shrink-0 transition-colors ${
                   page === 'profile'
                     ? 'text-blue-600 dark:text-blue-400'
@@ -1020,7 +1029,14 @@ function NavAppShell() {
             </button>
             <button
               type="button"
-              onClick={() => navigateTo('profile', user?.username || 'alice')}
+              onClick={() => {
+                if (!user) {
+                  toast.info('请先登录后查看您的个人公开页');
+                  setAuthModalOpen(true);
+                  return;
+                }
+                navigateTo('profile', user.username);
+              }}
               className={page === 'profile' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-600 dark:text-slate-400'}
             >
               {t(locale, 'navPublicProfile')}
@@ -1118,7 +1134,7 @@ function NavAppShell() {
 
         {page === 'profile' && (
           <PublicProfileView
-            username={profileUsername || 'alice'}
+            username={profileUsername}
             customDomain={activeCustomDomain}
             viewer={user}
             locale={locale}

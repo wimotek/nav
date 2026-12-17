@@ -45,14 +45,15 @@ ENV PUID=1000 \
     PGID=1000 \
     NAV_DATA_DIR=/data \
     NAV_CERTS_DIR=/certs \
-    NAV_LISTEN_ADDR=:8443 \
+    NAV_HTTP_PORT=8080 \
+    NAV_HTTPS_PORT=8443 \
     NAV_DB_DRIVER=sqlite3 \
     NAV_ALLOW_LAN_PROBE=false
 
 VOLUME ["/data"]
-EXPOSE 8443
+EXPOSE 8080 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- --no-check-certificate https://127.0.0.1:8443/healthz || exit 1
+  CMD ["/usr/local/bin/nav", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/nav"]

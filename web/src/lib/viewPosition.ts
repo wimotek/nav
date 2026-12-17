@@ -236,9 +236,10 @@ export function resolveBootstrappedViewPosition(params: {
   }
 
   return createDefaultViewPosition({
-    template: 'desktop',
+    template: 'command',
     scope: 'site',
-    immersiveMode: true,
+    immersiveMode: false,
+    workbenchFocusMode: false,
   });
 }
 

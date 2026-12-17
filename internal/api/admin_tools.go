@@ -174,7 +174,7 @@ func (s *Server) handleVerifyMyDomain(w http.ResponseWriter, r *http.Request) {
 			return e
 		})
 	} else {
-		detail = fmt.Sprintf("未检测到指向 %s 的 CNAME 记录（如正在使用 CDN 代理，也可在高级选项中配置 TXT 记录验证）", dom.CNAMETarget)
+		detail = fmt.Sprintf("未检测到有效的 DNS 解析：请添加指向 %s 的 CNAME 记录，如开启 CDN 代理也可配置备用 TXT 记录（%s）验证", dom.CNAMETarget, dom.TXTHost)
 		_ = s.store.WithWriteLock(func() error {
 			_, e := s.store.SQL.Exec(
 				`UPDATE custom_domains SET last_checked_at = ?, last_error = ?, updated_at = ? WHERE user_id = ?`,

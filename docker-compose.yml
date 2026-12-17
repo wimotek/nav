@@ -6,37 +6,84 @@ services:
     image: nav:latest
     container_name: nav
     restart: unless-stopped
-    # Do NOT force user: "1000:1000" when mounting root-owned 0600 certs (e.g. Baota / Let's Encrypt).
-    # nav automatically loads /certs into memory at startup, fixes /data ownership, and drops to PUID:PGID.
+    # 挂载宿主机 root:root 0600 证书（如宝塔 / Let's Encrypt）时请勿强制指定 user: "1000:1000"。
+    # nav 启动时会先读取 /certs 到内存并修正 /data 目录权限，随后自动降权至 PUID:PGID 运行。
     ports:
+      # HTTP 端口映射（宿主机端口:容器内端口）；可自定义端口并同步修改下方 NAV_HTTP_PORT，
+      # 若关闭 HTTP 端口（NAV_HTTP_PORT=off），请同时注释掉本行。
+      - "8080:8080"
+      # HTTPS 端口映射（宿主机端口:容器内端口）；可自定义端口并同步修改下方 NAV_HTTPS_PORT，
+      # 若前面已有 Nginx/宝塔/Caddy 反向代理并希望关闭内置 HTTPS（NAV_HTTPS_PORT=off），请注释掉本行。
       - "8443:8443"
     environment:
-      PUID: "1000"
-      PGID: "1000"
-      NAV_DATA_DIR: /data
-      NAV_CERTS_DIR: /certs
-      NAV_DB_DRIVER: sqlite3
-      NAV_DB_DSN: /data/nav.db
-      NAV_REDIS_URL: "${NAV_REDIS_URL:-}"
-      NAV_REDIS_PASSWORD: "${NAV_REDIS_PASSWORD:-}"
-      NAV_ALLOW_LAN_PROBE: "false"
-      APP_URL: "https://nav.example.com"
-      OAUTH_ISSUER: "${OAUTH_ISSUER:-https://auth.wimotek.com}"
-      OAUTH_CLIENT_ID: "${OAUTH_CLIENT_ID:-}"
-      OAUTH_CLIENT_SECRET: "${OAUTH_CLIENT_SECRET:-}"
-      OAUTH_REDIRECT_URI: "${OAUTH_REDIRECT_URI:-}"
-      SMTP_HOST: "${SMTP_HOST:-}"
-      SMTP_PORT: "${SMTP_PORT:-465}"
-      SMTP_SECURE: "${SMTP_SECURE:-tls}"
-      SMTP_USER: "${SMTP_USER:-}"
-      SMTP_PASS: "${SMTP_PASS:-}"
-      SMTP_FROM_EMAIL: "${SMTP_FROM_EMAIL:-}"
-      SMTP_FROM_NAME: "${SMTP_FROM_NAME:-nav}"
-      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
-      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
+      # ========================
+      # 核心基础配置
+      # ========================
+      PUID: "1000"                              # 运行进程 UID（自动修正 /data 权限后降权运行）
+      PGID: "1000"                              # 运行进程 GID
+      NAV_DATA_DIR: /data                       # 持久化数据目录（数据库、自动生成的证书、备份、投递文件）
+      NAV_HTTP_PORT: "8080"                     # HTTP 监听端口；可自定义端口号（如 3000），设为 off / 0 则关闭 HTTP 端口
+      NAV_HTTPS_PORT: "8443"                    # HTTPS 监听端口；可自定义端口号（如 9443），设为 off / 0 则关闭 HTTPS 端口
+      NAV_DB_DRIVER: sqlite3                    # 数据库驱动：sqlite3（默认）或 mysql
+      NAV_DB_DSN: /data/nav.db                  # SQLite 路径，或 MySQL DSN（user:pass@tcp(host:3306)/nav?parseTime=true）
+      APP_URL: "https://nav.example.com"        # 对外访问根地址（用于 OAuth 回调、邮件链接及自定义域名 CNAME 目标）
+
+      # ========================
+      # 端口与 TLS 可选配置（按需取消注释）
+      # ========================
+      # NAV_BIND_HOST: "0.0.0.0"                # 可选：监听网卡地址（默认监听全部网卡；设为 127.0.0.1 仅本机监听）
+      # NAV_HTTP_REDIRECT_HTTPS: "false"        # 可选：设为 true 时，HTTP 请求自动 308 跳转至 HTTPS（需同时启用双端口）
+      # NAV_CERTS_DIR: "/certs"                 # 可选：外部 TLS 证书目录（默认 /certs；为空或未挂载时自动生成自签名证书）
+      # NAV_TLS_CERT_FILE: ""                   # 可选：显式指定证书文件路径（优先级高于 NAV_CERTS_DIR）
+      # NAV_TLS_KEY_FILE: ""                    # 可选：显式指定私钥文件路径
+      # NAV_TLS_CN: "nav.local"                 # 可选：自签名证书的默认 CommonName
+      # NAV_KEEP_ROOT: "false"                  # 可选：设为 true 保持 root 运行（例如容器内直接监听 80/443 特权端口）
+
+      # ========================
+      # 安全探测与备份可选配置（按需取消注释）
+      # ========================
+      # NAV_ALLOW_LAN_PROBE: "false"            # 可选：是否允许探活检测局域网/内网地址（默认 false，防止 SSRF）
+      # NAV_BACKUP_RETENTION: "7"               # 可选：自动数据库备份保留份数（默认 7 份）
+
+      # ========================
+      # Redis 缓存可选配置（未配置或连接失败时自动降级为 SQL Cache）
+      # ========================
+      # NAV_REDIS_URL: "redis://127.0.0.1:6379/0"  # 可选：Redis 连接地址（支持 redis:// 与 rediss://）
+      # NAV_REDIS_PASSWORD: ""                     # 可选：Redis 密码（若 URL 中未包含密码）
+
+      # ========================
+      # OAuth / OIDC 单点登录可选配置（也可在管理后台在线配置）
+      # ========================
+      # OAUTH_ISSUER: "https://auth.wimotek.com"   # 可选：OIDC Issuer 地址
+      # OAUTH_CLIENT_ID: ""                        # 可选：OAuth Client ID
+      # OAUTH_CLIENT_SECRET: ""                    # 可选：OAuth Client Secret
+      # OAUTH_REDIRECT_URI: ""                     # 可选：自定义回调地址（默认自动使用 APP_URL/api/auth/wimotek/callback）
+      # OAUTH_ENCRYPTION_KEY: ""                   # 可选：后台敏感密钥加密主密钥（留空自动生成并持久化）
+
+      # ========================
+      # SMTP 邮件验证可选配置（也可在管理后台在线配置）
+      # ========================
+      # SMTP_HOST: ""                              # 可选：SMTP 服务器地址（如 smtp.qq.com / smtp.gmail.com）
+      # SMTP_PORT: "465"                           # 可选：SMTP 端口（465=TLS，587=STARTTLS，25=明文）
+      # SMTP_SECURE: "tls"                         # 可选：加密方式：tls | starttls | none
+      # SMTP_USER: ""                              # 可选：SMTP 账号
+      # SMTP_PASS: ""                              # 可选：SMTP 密码或授权码
+      # SMTP_FROM_EMAIL: ""                        # 可选：发件人邮箱地址
+      # SMTP_FROM_NAME: "nav"                      # 可选：发件人显示名称
+
+      # ========================
+      # Cloudflare Turnstile 人机校验可选配置
+      # ========================
+      # TURNSTILE_SITE_KEY: ""                     # 可选：Turnstile Site Key
+      # TURNSTILE_SECRET_KEY: ""                   # 可选：Turnstile Secret Key
+
+      # ========================
+      # AI 辅助评分可选配置
+      # ========================
+      # GEMINI_API_KEY: ""                         # 可选：Gemini API Key（用于管理后台书签 AI 评分）
     volumes:
       - ./data:/data
-      # Mount real TLS certificates read-only (e.g. Baota: /www/server/panel/vhost/cert/your-domain:/certs:ro).
-      # Supports fullchain.pem+privkey.pem, fullchain+prikey, cert.pem+key.pem, ssl.pem+ssl.key, or custom *.pem+*.key.
-      # If left empty or omitted, the Go binary automatically generates a self-signed certificate in /data/certs.
+      # 可选：只读挂载真实 TLS 证书目录（例如宝塔：/www/server/panel/vhost/cert/your-domain:/certs:ro）。
+      # 支持 fullchain.pem+privkey.pem、fullchain+prikey、cert.pem+key.pem、ssl.pem+ssl.key 等常见命名。
+      # 若已关闭 HTTPS 端口（NAV_HTTPS_PORT=off）或使用内置自签名证书，可注释掉下方挂载。
       - ./certs:/certs:ro
