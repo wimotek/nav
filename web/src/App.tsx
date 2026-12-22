@@ -76,6 +76,7 @@ function parseInitialRoute(): {
   returnTo: string | null;
   oidcPendingToken: string | null;
   verifyEmailToken: string | null;
+  resetPasswordToken: string | null;
 } {
   const params = new URLSearchParams(window.location.search);
   const queryDomain = params.get('domain')?.trim() || null;
@@ -84,24 +85,25 @@ function parseInitialRoute(): {
   const oidcPendingToken =
     params.get('oidc_pending')?.trim() || params.get('oidc_onboarding')?.trim() || null;
   const verifyEmailToken = params.get('verify_email')?.trim() || null;
+  const resetPasswordToken = params.get('reset_password')?.trim() || null;
   if (params.get('setup') === '1') {
-    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null };
+    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null, resetPasswordToken: null };
   }
   if (queryDomain) {
-    return { page: 'profile', profileUser: '', queryDomain, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
+    return { page: 'profile', profileUser: '', queryDomain, openLogin, returnTo, oidcPendingToken, verifyEmailToken, resetPasswordToken };
   }
   const cleanPath = window.location.pathname.replace(/^\/+|\/+$/g, '');
   if (!cleanPath || cleanPath === 'index.html') {
-    return { page: 'portal', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
+    return { page: 'portal', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken, resetPasswordToken };
   }
   if (cleanPath === 'admin') {
-    return { page: 'admin', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
+    return { page: 'admin', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken, resetPasswordToken };
   }
   if (cleanPath === 'tools') {
-    return { page: 'tools', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken };
+    return { page: 'tools', profileUser: '', queryDomain: null, openLogin, returnTo, oidcPendingToken, verifyEmailToken, resetPasswordToken };
   }
   if (cleanPath === 'setup') {
-    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null };
+    return { page: 'setup', profileUser: '', queryDomain: null, openLogin: false, returnTo: null, oidcPendingToken: null, verifyEmailToken: null, resetPasswordToken: null };
   }
   if (cleanPath.startsWith('d/') && cleanPath.length > 2) {
     return {
@@ -112,6 +114,7 @@ function parseInitialRoute(): {
       returnTo,
       oidcPendingToken,
       verifyEmailToken,
+      resetPasswordToken,
     };
   }
   return {
@@ -122,6 +125,7 @@ function parseInitialRoute(): {
     returnTo,
     oidcPendingToken,
     verifyEmailToken,
+    resetPasswordToken,
   };
 }
 
@@ -220,9 +224,10 @@ function NavAppShell() {
   });
 
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(
-    Boolean(initialRoute.openLogin || initialRoute.oidcPendingToken),
+    Boolean(initialRoute.openLogin || initialRoute.oidcPendingToken || initialRoute.resetPasswordToken),
   );
   const [pendingOidcToken, setPendingOidcToken] = useState<string | null>(initialRoute.oidcPendingToken);
+  const [pendingResetToken, setPendingResetToken] = useState<string | null>(initialRoute.resetPasswordToken);
   const [pendingReturnTo, setPendingReturnTo] = useState<string | null>(initialRoute.returnTo);
 
   const safeUpdateUser = useCallback((nextUser?: PublicUser | null) => {
@@ -253,18 +258,31 @@ function NavAppShell() {
 
   // Clean one-shot auth handoff query params from the address bar after capturing them
   useEffect(() => {
-    if (!initialRoute.openLogin && !initialRoute.oidcPendingToken && !initialRoute.verifyEmailToken) return;
+    if (
+      !initialRoute.openLogin &&
+      !initialRoute.oidcPendingToken &&
+      !initialRoute.verifyEmailToken &&
+      !initialRoute.resetPasswordToken
+    ) {
+      return;
+    }
     const url = new URL(window.location.href);
     url.searchParams.delete('login');
     url.searchParams.delete('oidc_pending');
     url.searchParams.delete('oidc_onboarding');
     url.searchParams.delete('verify_email');
+    url.searchParams.delete('reset_password');
     if (url.searchParams.has('returnTo')) {
       url.searchParams.delete('returnTo');
     }
     const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
     window.history.replaceState({}, '', cleanUrl || '/');
-  }, [initialRoute.openLogin, initialRoute.oidcPendingToken, initialRoute.verifyEmailToken]);
+  }, [
+    initialRoute.openLogin,
+    initialRoute.oidcPendingToken,
+    initialRoute.verifyEmailToken,
+    initialRoute.resetPasswordToken,
+  ]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -1255,11 +1273,14 @@ function NavAppShell() {
         open={authModalOpen}
         site={site}
         initialPendingToken={pendingOidcToken}
+        initialResetToken={pendingResetToken}
         returnTo={pendingReturnTo}
         onClearPendingToken={() => setPendingOidcToken(null)}
+        onClearResetToken={() => setPendingResetToken(null)}
         onClose={() => {
           setAuthModalOpen(false);
           setPendingOidcToken(null);
+          setPendingResetToken(null);
         }}
         onAuthenticated={handleAuthenticated}
       />

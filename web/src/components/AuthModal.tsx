@@ -8,6 +8,7 @@ import {
 } from '../lib/oauthPopup';
 import type { PublicUser, SiteInfo } from '../types/nav';
 import { useToast } from './ToastProvider';
+import { TurnstileWidget } from './TurnstileWidget';
 
 interface PendingOidcOnboarding {
   token: string;
@@ -25,8 +26,10 @@ interface AuthModalProps {
   open: boolean;
   site: SiteInfo | null;
   initialPendingToken?: string | null;
+  initialResetToken?: string | null;
   returnTo?: string | null;
   onClearPendingToken?: () => void;
+  onClearResetToken?: () => void;
   onClose: () => void;
   onAuthenticated: (user: PublicUser, returnTo?: string) => Promise<void>;
 }
@@ -35,22 +38,35 @@ export function AuthModal({
   open,
   site,
   initialPendingToken,
+  initialResetToken,
   returnTo,
   onClearPendingToken,
+  onClearResetToken,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
   const toast = useToast();
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [rememberDevice, setRememberDevice] = useState(true);
   const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetSeq, setTurnstileResetSeq] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [oauthConnecting, setOauthConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Forgot password / reset flow state
+  const [forgotStep, setForgotStep] = useState<'request' | 'reset'>('request');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotMessage, setForgotMessage] = useState<string | null>(null);
+  const [resetCode, setResetCode] = useState('');
+  const [resetTokenLink, setResetTokenLink] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [forgotCooldown, setForgotCooldown] = useState(0);
 
   // Registration email verification step (6-digit code + resend cooldown)
   const [verifyEmailStep, setVerifyEmailStep] = useState<{ email: string; message?: string } | null>(null);
@@ -139,14 +155,31 @@ export function AuthModal({
     setSubmitting(false);
     setOauthConnecting(false);
     setError(null);
-    if (!open) {
+    setTurnstileToken('');
+    if (open && initialResetToken) {
+      setMode('forgot');
+      setForgotStep('reset');
+      setResetTokenLink(initialResetToken);
+      setForgotMessage('已识别邮件中的重置链接，请设置新密码（至少 6 位）。');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setResetCode('');
+    } else if (!open) {
       setPendingOidc(null);
       setLoadingPending(false);
       setVerifyEmailStep(null);
       setVerifyCode('');
       setResendCooldown(0);
+      setMode('login');
+      setForgotStep('request');
+      setResetTokenLink(null);
+      setForgotMessage(null);
+      setResetCode('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setForgotCooldown(0);
     }
-  }, [open]);
+  }, [open, initialResetToken]);
 
   // Countdown timer for verification email resend cooldown
   useEffect(() => {
@@ -156,6 +189,15 @@ export function AuthModal({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [resendCooldown]);
+
+  // Countdown timer for forgot-password email cooldown
+  useEffect(() => {
+    if (forgotCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setForgotCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [forgotCooldown]);
 
   // Hydrate first-time OIDC pending token when redirected via /?oidc_pending=<token>
   useEffect(() => {
@@ -357,7 +399,105 @@ export function AuthModal({
         setError(null);
       } else {
         setError(err instanceof Error ? err.message : '认证失败');
+        if (site?.turnstile_enabled) {
+          setTurnstileToken('');
+          setTurnstileResetSeq((n) => n + 1);
+        }
       }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRequestPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting || forgotCooldown > 0) return;
+    const cleanEmail = forgotEmail.trim().toLowerCase();
+    if (!cleanEmail) {
+      setError('请输入注册邮箱地址');
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        retry_after_seconds?: number;
+        message?: string;
+      }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: {
+          email: cleanEmail,
+          turnstile_token: turnstileToken || undefined,
+        },
+      });
+      setForgotCooldown(res.retry_after_seconds ?? 60);
+      setForgotMessage(
+        res.message || '如果该邮箱已注册，我们已向其发送 6 位重置验证码与重置链接，请在 15 分钟内查收邮箱',
+      );
+      setForgotStep('reset');
+      setResetTokenLink(null);
+      setResetCode('');
+      if (site?.turnstile_enabled) {
+        setTurnstileToken('');
+        setTurnstileResetSeq((n) => n + 1);
+      }
+      toast.info('重置密码请求已提交，请查收邮箱');
+    } catch (err) {
+      if (err instanceof ApiError && typeof err.data['retry_after_seconds'] === 'number') {
+        setForgotCooldown(err.data['retry_after_seconds']);
+      }
+      setError(err instanceof Error ? err.message : '发送重置邮件失败');
+      if (site?.turnstile_enabled) {
+        setTurnstileToken('');
+        setTurnstileResetSeq((n) => n + 1);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    if (newPassword.length < 6) {
+      setError('新密码长度至少为 6 位');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setError('两次输入的新密码不一致');
+      return;
+    }
+    if (!resetTokenLink && resetCode.trim().length !== 6) {
+      setError('请输入 6 位重置验证码');
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message?: string }>('/api/auth/reset-password', {
+        method: 'POST',
+        body: resetTokenLink
+          ? { token: resetTokenLink, new_password: newPassword }
+          : {
+              email: forgotEmail.trim().toLowerCase(),
+              code: resetCode.trim(),
+              new_password: newPassword,
+            },
+      });
+      toast.success(res.message || '密码已重置，请使用新密码登录');
+      setPassword('');
+      if (forgotEmail.trim()) setUsername(forgotEmail.trim());
+      setForgotStep('request');
+      setResetTokenLink(null);
+      setForgotMessage(null);
+      setResetCode('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      onClearResetToken?.();
+      setMode('login');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重置密码失败');
     } finally {
       setSubmitting(false);
     }
@@ -562,9 +702,13 @@ export function AuthModal({
                 ? '验证注册邮箱'
                 : pendingOidc
                   ? '首次 wimotek/OAuth 登录引导'
-                  : mode === 'login'
-                    ? '登录 nav 工作台'
-                    : '注册新用户账号'}
+                  : mode === 'forgot'
+                    ? forgotStep === 'reset'
+                      ? '重置登录密码'
+                      : '找回登录密码'
+                    : mode === 'login'
+                      ? '登录 nav 工作台'
+                      : '注册新用户账号'}
             </h3>
           </div>
           <button
@@ -828,44 +972,188 @@ export function AuthModal({
                 <span className="font-mono text-[11px]">OIDC PKCE S256</span>
               </div>
             </div>
-          ) : (
-            <>
-              {/* Unified SSO login entry (preserves local login form below) */}
-              {site?.wimotek_configured && (
-                <>
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      disabled={oauthConnecting || submitting}
-                      onClick={() => handleWimotekOAuth(false)}
-                      data-testid="wimotek-oauth-btn"
-                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-sm font-semibold text-slate-900 dark:text-white transition-colors disabled:opacity-60"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                      {oauthConnecting ? '正在等待 wimotek/OAuth 授权…' : '使用 wimotek/OAuth 统一单点登录'}
-                    </button>
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        disabled={oauthConnecting || submitting}
-                        onClick={() => handleWimotekOAuth(true)}
-                        data-testid="wimotek-oauth-reauth-btn"
-                        className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        切换账号 / 重新验证 (prompt=login)
-                      </button>
-                    </div>
+          ) : mode === 'forgot' ? (
+            <div data-testid="forgot-password-panel" className="space-y-4">
+              {forgotStep === 'request' ? (
+                <form onSubmit={handleRequestPasswordReset} className="space-y-3.5">
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    输入账号绑定的邮箱地址，我们将向您发送 6 位重置验证码与一次性重置链接（15 分钟内有效）。
+                  </p>
+                  <div className="space-y-1">
+                    <label htmlFor="auth-forgot-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      注册邮箱地址
+                    </label>
+                    <input
+                      id="auth-forgot-email"
+                      data-testid="forgot-email-input"
+                      type="email"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="user@example.com"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
                   </div>
 
-                  <div className="flex items-center gap-3 text-xs text-slate-400">
-                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-                    <span>或使用本地账号</span>
-                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                  {site?.turnstile_enabled && (
+                    <TurnstileWidget
+                      siteKey={site.turnstile_site_key}
+                      action="forgot_password"
+                      resetSignal={turnstileResetSeq}
+                      onToken={setTurnstileToken}
+                    />
+                  )}
+
+                  {error && (
+                    <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
+                      {error}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    data-testid="forgot-send-submit-btn"
+                    disabled={submitting || forgotCooldown > 0}
+                    className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+                  >
+                    {submitting
+                      ? '正在发送…'
+                      : forgotCooldown > 0
+                        ? `${forgotCooldown} 秒后可重新发送`
+                        : '发送重置验证码'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleConfirmPasswordReset} className="space-y-3.5">
+                  {forgotMessage && (
+                    <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                      {forgotMessage}
+                    </div>
+                  )}
+
+                  {!resetTokenLink && (
+                    <>
+                      <div className="space-y-1">
+                        <label htmlFor="auth-reset-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          邮箱地址
+                        </label>
+                        <input
+                          id="auth-reset-email"
+                          type="email"
+                          required
+                          value={forgotEmail}
+                          onChange={(e) => setForgotEmail(e.target.value)}
+                          placeholder="user@example.com"
+                          className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="auth-reset-code" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          6 位重置验证码
+                        </label>
+                        <input
+                          id="auth-reset-code"
+                          data-testid="reset-code-input"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          required
+                          value={resetCode}
+                          onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder="请输入 6 位数字验证码"
+                          className="w-full px-3 py-2.5 text-center text-lg font-mono tracking-[0.35em] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div className="space-y-1">
+                    <label htmlFor="auth-reset-newpass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      新密码（至少 6 位）
+                    </label>
+                    <input
+                      id="auth-reset-newpass"
+                      data-testid="reset-new-password-input"
+                      type="password"
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="请输入新密码"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
                   </div>
-                </>
+
+                  <div className="space-y-1">
+                    <label htmlFor="auth-reset-confirmpass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      确认新密码
+                    </label>
+                    <input
+                      id="auth-reset-confirmpass"
+                      data-testid="reset-confirm-password-input"
+                      type="password"
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      placeholder="再次输入新密码"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  {error && (
+                    <p role="alert" className="text-xs text-red-600 dark:text-red-400 leading-relaxed">
+                      {error}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    data-testid="reset-password-submit-btn"
+                    disabled={submitting}
+                    className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+                  >
+                    {submitting ? '正在重置…' : '确认重置密码'}
+                  </button>
+                </form>
               )}
 
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setMode('login');
+                    setForgotStep('request');
+                    setResetTokenLink(null);
+                    setForgotMessage(null);
+                    setTurnstileToken('');
+                    setTurnstileResetSeq((n) => n + 1);
+                    onClearResetToken?.();
+                  }}
+                  className="text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  返回密码登录
+                </button>
+                {forgotStep === 'reset' && !resetTokenLink && (
+                  <button
+                    type="button"
+                    disabled={forgotCooldown > 0}
+                    onClick={() => {
+                      setError(null);
+                      setForgotStep('request');
+                    }}
+                    className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 disabled:text-slate-400"
+                  >
+                    {forgotCooldown > 0 ? `${forgotCooldown} 秒后可重发` : '重新发送验证码'}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
               <form onSubmit={handleSubmit} className="space-y-3.5">
                 <div className="space-y-1">
                   <label htmlFor="auth-username" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -915,9 +1203,30 @@ export function AuthModal({
                 )}
 
                 <div className="space-y-1">
-                  <label htmlFor="auth-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    密码
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="auth-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      密码
+                    </label>
+                    {mode === 'login' && (
+                      <button
+                        type="button"
+                        data-testid="auth-forgot-password-btn"
+                        onClick={() => {
+                          setError(null);
+                          setForgotEmail(username.includes('@') ? username.trim() : '');
+                          setForgotStep('request');
+                          setForgotMessage(null);
+                          setResetTokenLink(null);
+                          setTurnstileToken('');
+                          setTurnstileResetSeq((n) => n + 1);
+                          setMode('forgot');
+                        }}
+                        className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
+                      >
+                        忘记密码？
+                      </button>
+                    )}
+                  </div>
                   <input
                     id="auth-password"
                     type="password"
@@ -952,21 +1261,12 @@ export function AuthModal({
                 </label>
 
                 {site?.turnstile_enabled && (
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 bg-slate-50 dark:bg-slate-950 space-y-1.5">
-                    <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-                      <span>Cloudflare Turnstile 人机验证</span>
-                      <span className="font-mono text-[11px] text-slate-400">
-                        {site.turnstile_site_key ? 'Site Key Active' : 'Configured'}
-                      </span>
-                    </div>
-                    <input
-                      type="text"
-                      value={turnstileToken}
-                      onChange={(e) => setTurnstileToken(e.target.value)}
-                      placeholder="Turnstile 响应令牌（生产环境由 CF Widget 自动填充）"
-                      className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                  </div>
+                  <TurnstileWidget
+                    siteKey={site.turnstile_site_key}
+                    action={mode === 'login' ? 'login' : 'register'}
+                    resetSignal={turnstileResetSeq}
+                    onToken={setTurnstileToken}
+                  />
                 )}
 
                 {error && (
@@ -1005,6 +1305,8 @@ export function AuthModal({
                     type="button"
                     onClick={() => {
                       setError(null);
+                      setTurnstileToken('');
+                      setTurnstileResetSeq((n) => n + 1);
                       setMode(mode === 'login' ? 'register' : 'login');
                     }}
                     className="text-blue-600 dark:text-blue-400 hover:underline"
@@ -1016,6 +1318,42 @@ export function AuthModal({
                 )}
                 <span className="font-mono text-[11px]">HttpOnly Secure Session</span>
               </div>
+
+              {/* Unified SSO login entry placed below the local login form */}
+              {site?.wimotek_configured && (
+                <>
+                  <div className="flex items-center gap-3 text-xs text-slate-400 pt-1">
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                    <span>或使用统一单点登录</span>
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                  </div>
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={oauthConnecting || submitting}
+                      onClick={() => handleWimotekOAuth(false)}
+                      data-testid="wimotek-oauth-btn"
+                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-sm font-semibold text-slate-900 dark:text-white transition-colors disabled:opacity-60"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      {oauthConnecting ? '正在等待 wimotek/OAuth 授权…' : '使用 wimotek/OAuth 统一单点登录'}
+                    </button>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={oauthConnecting || submitting}
+                        onClick={() => handleWimotekOAuth(true)}
+                        data-testid="wimotek-oauth-reauth-btn"
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        切换账号 / 重新验证 (prompt=login)
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </>
           )}
         </div>

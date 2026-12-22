@@ -1070,6 +1070,7 @@ export function DesktopDashboard({
         onUserUpdated({
           ...user,
           homepage_template: nextDefaultFlag ? 'desktop' : 'command',
+          default_focus_mode: nextDefaultFlag ? false : user.default_focus_mode,
         });
       }
       if (successMsg) toast.success(successMsg);

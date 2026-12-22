@@ -1217,11 +1217,11 @@ func (s *Server) handleUpdateDashboardSettings(w http.ResponseWriter, r *http.Re
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_items SET tile_style = 'auto', updated_at = ? WHERE user_id = ?`, now, ctx.User.ID)
 		}
 		if req.SetAsDefault != nil {
-			nextTpl := "command"
 			if *req.SetAsDefault {
-				nextTpl = "desktop"
+				_, _ = s.store.SQL.Exec(`UPDATE users SET homepage_template = 'desktop', default_focus_mode = 0, updated_at = ? WHERE id = ?`, now, ctx.User.ID)
+			} else {
+				_, _ = s.store.SQL.Exec(`UPDATE users SET homepage_template = 'command', updated_at = ? WHERE id = ?`, now, ctx.User.ID)
 			}
-			_, _ = s.store.SQL.Exec(`UPDATE users SET homepage_template = ?, updated_at = ? WHERE id = ?`, nextTpl, now, ctx.User.ID)
 		}
 		return nil
 	})
@@ -1231,7 +1231,7 @@ func (s *Server) handleUpdateDashboardSettings(w http.ResponseWriter, r *http.Re
 	}
 	resp := map[string]any{
 		"settings":   cur,
-		"is_default": updatedUser.HomepageTemplate == "desktop",
+		"is_default": updatedUser.HomepageTemplate == "desktop" && !updatedUser.DefaultFocusMode,
 		"user":       s.toPublicUser(updatedUser),
 	}
 	if shouldResetTiles {

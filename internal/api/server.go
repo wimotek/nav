@@ -50,6 +50,9 @@ type Server struct {
 	settingsCache   map[string]string
 	settingsCacheAt time.Time
 
+	resetRateMu      sync.Mutex
+	resetRateBuckets map[string][]int64
+
 	httpClient *http.Client
 }
 
@@ -72,8 +75,9 @@ func NewServer(cfg config.Config, store *db.Store) *Server {
 		oidcJwks:       make(map[string]cachedJWKS),
 		oidcPending:    make(map[string]pendingOidcProfile),
 		oauthEncKey:    resolveOAuthEncryptionKey(cfg.OAuthEncryptionKey, cfg.DataDir),
-		sessionTouched: make(map[string]time.Time),
-		tokenTouched:   make(map[int64]time.Time),
+		sessionTouched:   make(map[string]time.Time),
+		tokenTouched:     make(map[int64]time.Time),
+		resetRateBuckets: make(map[string][]int64),
 		httpClient: &http.Client{
 			Timeout: 8 * time.Second,
 		},
@@ -240,6 +244,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	mux.HandleFunc("POST /api/auth/verify-email", s.handleVerifyEmail)
 	mux.HandleFunc("POST /api/auth/resend-verification", s.handleResendVerification)
+	mux.HandleFunc("POST /api/auth/forgot-password", s.handleForgotPassword)
+	mux.HandleFunc("POST /api/auth/reset-password", s.handleResetPassword)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/wimotek/url", s.handleWimotekURL)
 	mux.HandleFunc("GET /auth/callback", s.handleWimotekCallback)

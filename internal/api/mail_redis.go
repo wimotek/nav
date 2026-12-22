@@ -5,14 +5,17 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"math/big"
 	"mime"
 	"net"
+	"net/http"
 	"net/smtp"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -698,3 +701,369 @@ func (s *Server) consumeEmailVerification(email, code, token string) (int64, err
 	}
 	return userID, nil
 }
+
+// ============================================================
+// Forgot Password / Reset Password (Anti-Spam Protected)
+// ============================================================
+
+const (
+	passwordResetTTLMs          = 15 * 60 * 1000 // 15 minutes
+	genericForgotPasswordPrompt = "如果该邮箱已注册，我们已向其发送 6 位重置验证码与重置链接，请在 15 分钟内查收邮箱"
+)
+
+var sixDigitCodeRe = regexp.MustCompile(`^[0-9]{6}$`)
+
+func (s *Server) verifyTurnstileToken(ctx context.Context, token, ip string) bool {
+	settings := s.getSiteSettings()
+	kv := s.loadSettingsKV()
+	secret, _ := s.getEncryptedSettingFromKV(kv, "turnstile_secret_key_enc", s.cfg.TurnstileSecretKey)
+	if !settings.TurnstileEnabled || secret == "" {
+		return true
+	}
+	cleanTok := strings.TrimSpace(token)
+	if cleanTok == "" {
+		return false
+	}
+	form := url.Values{}
+	form.Set("secret", secret)
+	form.Set("response", cleanTok)
+	if ip != "" {
+		form.Set("remoteip", ip)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://challenges.cloudflare.com/turnstile/v0/siteverify", strings.NewReader(form.Encode()))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	client := s.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out struct {
+		Success bool `json:"success"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false
+	}
+	return out.Success
+}
+
+func (s *Server) checkResetRateLimit(key string, maxCount int, windowMs int64, record bool) (bool, int) {
+	now := time.Now().UnixMilli()
+	cutoff := now - windowMs
+	s.resetRateMu.Lock()
+	defer s.resetRateMu.Unlock()
+
+	if s.resetRateBuckets == nil {
+		s.resetRateBuckets = make(map[string][]int64)
+	}
+	raw := s.resetRateBuckets[key]
+	kept := raw[:0]
+	for _, ts := range raw {
+		if ts > cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= maxCount {
+		s.resetRateBuckets[key] = kept
+		retrySec := int((kept[0] + windowMs - now + 999) / 1000)
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		return false, retrySec
+	}
+	if record {
+		kept = append(kept, now)
+		s.resetRateBuckets[key] = kept
+		if len(s.resetRateBuckets) > 2000 {
+			for k, list := range s.resetRateBuckets {
+				fresh := list[:0]
+				for _, ts := range list {
+					if ts > cutoff {
+						fresh = append(fresh, ts)
+					}
+				}
+				if len(fresh) == 0 {
+					delete(s.resetRateBuckets, k)
+				} else {
+					s.resetRateBuckets[k] = fresh
+				}
+			}
+		}
+	} else {
+		s.resetRateBuckets[key] = kept
+	}
+	return true, 0
+}
+
+func sendPasswordResetEmail(ctx context.Context, cfg SMTPConfig, toEmail, siteName, username, code, resetURL string, expiresMinutes int) error {
+	cleanSite := sanitizeEmailHeader(siteName)
+	if cleanSite == "" {
+		cleanSite = "nav"
+	}
+	if expiresMinutes <= 0 {
+		expiresMinutes = 15
+	}
+	subject := fmt.Sprintf("[%s] 重置您的登录密码（验证码：%s）", cleanSite, code)
+	textBody := fmt.Sprintf(
+		"您好 %s，\n\n我们收到了您的 %s 账号密码重置请求。请在 %d 分钟内使用以下 6 位验证码或点击链接重置密码：\n\n6 位验证码：%s\n或打开重置链接：%s\n\n如果这不是您的操作，请忽略此邮件，您的账号密码不会被修改。",
+		username, cleanSite, expiresMinutes, code, resetURL,
+	)
+	htmlBody := fmt.Sprintf(
+		`<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#0f172a;background:#f8fafc;border-radius:12px;border:1px solid #e2e8f0">`+
+			`<h2 style="margin:0 0 12px;font-size:18px;color:#0f172a">重置您的 %s 登录密码</h2>`+
+			`<p style="margin:0 0 16px;font-size:14px;line-height:1.6;color:#334155">您好 <strong>%s</strong>，我们收到了密码重置请求。请在 %d 分钟内输入下方 6 位验证码，或点击按钮直接设置新密码：</p>`+
+			`<div style="margin:0 0 18px;padding:14px 18px;text-align:center;font-size:28px;font-weight:700;letter-spacing:6px;font-family:monospace;background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;color:#1d4ed8">%s</div>`+
+			`<p style="margin:0 0 16px;text-align:center"><a href="%s" style="display:inline-block;padding:10px 22px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:8px;font-size:14px;font-weight:600">立即重置密码</a></p>`+
+			`<p style="margin:0 0 8px;font-size:12px;color:#64748b">如果按钮无法点击，请复制链接到浏览器打开：%s</p>`+
+			`<p style="margin:0;font-size:12px;color:#94a3b8">如非本人操作请忽略本邮件，原有密码不会发生变更。</p>`+
+			`</div>`,
+		html.EscapeString(cleanSite), html.EscapeString(username), expiresMinutes,
+		html.EscapeString(code), html.EscapeString(resetURL), html.EscapeString(resetURL),
+	)
+	return sendSMTPEmail(ctx, cfg, toEmail, subject, textBody, htmlBody)
+}
+
+func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ip := clientIP(r)
+	var req struct {
+		Email          string `json:"email"`
+		TurnstileToken string `json:"turnstile_token"`
+	}
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	if !s.verifyTurnstileToken(r.Context(), req.TurnstileToken, ip) {
+		writeErr(w, http.StatusBadRequest, "Cloudflare Turnstile 人机验证失败，请重新完成验证")
+		return
+	}
+
+	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
+	if !isValidEmailAddress(cleanEmail) {
+		writeErr(w, http.StatusBadRequest, "请输入有效的邮箱地址")
+		return
+	}
+
+	if ok, retry := s.checkResetRateLimit("forgot:ip:"+ip, 5, 15*60*1000, true); !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"retry_after_seconds": retry,
+			"error":               fmt.Sprintf("请求过于频繁，请在 %d 秒后重试", retry),
+		})
+		return
+	}
+	if ok, retry := s.checkResetRateLimit("forgot:email-cd:"+cleanEmail, 1, 60*1000, true); !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"retry_after_seconds": retry,
+			"error":               fmt.Sprintf("发送过于频繁，请在 %d 秒后重试", retry),
+		})
+		return
+	}
+	if ok, retry := s.checkResetRateLimit("forgot:email:"+cleanEmail, 3, 15*60*1000, true); !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"retry_after_seconds": retry,
+			"error":               fmt.Sprintf("该邮箱请求次数已达上限，请在 %d 秒后重试", retry),
+		})
+		return
+	}
+
+	kv := s.loadSettingsKV()
+	smtpCfg := s.getEffectiveSMTPConfigFromKV(kv)
+	if !smtpCfg.Ready {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"code":  "smtp_not_configured",
+			"error": "站点尚未启用并配置 SMTP 邮件服务，请联系管理员重置密码",
+		})
+		return
+	}
+
+	// Non-enumeration: identical response whether account exists or is inactive
+	row := s.store.SQL.QueryRow(
+		`SELECT `+userSelectCols+` FROM users WHERE LOWER(email) = ? LIMIT 1`,
+		cleanEmail,
+	)
+	u, err := s.scanUser(row)
+	if err != nil || u == nil || !u.IsActive {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                  true,
+			"expires_in_seconds":  900,
+			"retry_after_seconds": 60,
+			"message":             genericForgotPasswordPrompt,
+		})
+		return
+	}
+
+	rawToken := randomHex(24)
+	code := generateSixDigitCode()
+	tokenHash := sha256Hex(rawToken)
+	codeHash := sha256Hex(cleanEmail + ":" + code)
+	expiresAt := time.Now().UnixMilli() + passwordResetTTLMs
+	now := nowISO()
+
+	if err := s.store.WithWriteLock(func() error {
+		_, _ = s.store.SQL.Exec(`UPDATE password_reset_tokens SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL`, now, u.ID)
+		_, e := s.store.SQL.Exec(
+			`INSERT INTO password_reset_tokens (user_id, email, token_hash, code_hash, expires_at, ip, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			u.ID, cleanEmail, tokenHash, codeHash, expiresAt, ip, now,
+		)
+		return e
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "生成密码重置令牌失败")
+		return
+	}
+
+	settings := s.getSiteSettings()
+	baseURL := strings.TrimRight(settings.IssuerURL, "/")
+	if baseURL == "" {
+		scheme := "https"
+		if !isHTTPSRequest(r) {
+			scheme = "http"
+		}
+		baseURL = scheme + "://" + r.Host
+	}
+	resetURL := baseURL + "/?reset_password=" + url.QueryEscape(rawToken)
+
+	if sendErr := sendPasswordResetEmail(r.Context(), smtpCfg, cleanEmail, settings.SiteName, u.Username, code, resetURL, 15); sendErr != nil {
+		_ = s.store.WithWriteLock(func() error {
+			_, e := s.store.SQL.Exec(`UPDATE password_reset_tokens SET consumed_at = ? WHERE token_hash = ?`, now, tokenHash)
+			return e
+		})
+		writeErr(w, http.StatusBadGateway, "重置邮件发送失败："+sendErr.Error())
+		return
+	}
+
+	s.writeAudit(&u.ID, u.Username, "auth.password_reset_requested", "user", fmt.Sprintf("%d", u.ID),
+		fmt.Sprintf("申请找回密码，已发送重置验证码 (%s)", cleanEmail), ip)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"expires_in_seconds":  900,
+		"retry_after_seconds": 60,
+		"message":             genericForgotPasswordPrompt,
+	})
+}
+
+func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ip := clientIP(r)
+	var req struct {
+		Email       string `json:"email"`
+		Code        string `json:"code"`
+		Token       string `json:"token"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	if ok, retry := s.checkResetRateLimit("reset:ip:"+ip, 10, 15*60*1000, true); !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"retry_after_seconds": retry,
+			"error":               fmt.Sprintf("尝试次数过多，请在 %d 秒后重试", retry),
+		})
+		return
+	}
+
+	cleanToken := strings.TrimSpace(req.Token)
+	cleanEmail := strings.ToLower(strings.TrimSpace(req.Email))
+	cleanCode := strings.TrimSpace(req.Code)
+	if len(req.NewPassword) < 6 {
+		writeErr(w, http.StatusBadRequest, "新密码长度至少为 6 位")
+		return
+	}
+
+	failKey := "reset:fail:tok:" + ip
+	if cleanEmail != "" {
+		failKey = "reset:fail:" + cleanEmail
+	}
+	if ok, retry := s.checkResetRateLimit(failKey, 5, 15*60*1000, false); !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"retry_after_seconds": retry,
+			"error":               fmt.Sprintf("验证码错误次数过多，已暂时锁定，请在 %d 秒后重试", retry),
+		})
+		return
+	}
+
+	var rowID, userID int64
+	var recEmail string
+	var expiresAt int64
+	var consumedAt sql.NullString
+	var err error
+
+	if cleanToken != "" {
+		err = s.store.SQL.QueryRow(
+			`SELECT id, user_id, email, expires_at, consumed_at
+			 FROM password_reset_tokens
+			 WHERE token_hash = ?
+			 ORDER BY id DESC LIMIT 1`,
+			sha256Hex(cleanToken),
+		).Scan(&rowID, &userID, &recEmail, &expiresAt, &consumedAt)
+	} else if cleanEmail != "" && sixDigitCodeRe.MatchString(cleanCode) {
+		err = s.store.SQL.QueryRow(
+			`SELECT id, user_id, email, expires_at, consumed_at
+			 FROM password_reset_tokens
+			 WHERE email = ? AND code_hash = ?
+			 ORDER BY id DESC LIMIT 1`,
+			cleanEmail, sha256Hex(cleanEmail+":"+cleanCode),
+		).Scan(&rowID, &userID, &recEmail, &expiresAt, &consumedAt)
+	} else {
+		writeErr(w, http.StatusBadRequest, "请提供有效的邮箱与 6 位验证码，或点击邮件中的重置链接")
+		return
+	}
+
+	if err != nil || (consumedAt.Valid && consumedAt.String != "") {
+		_, _ = s.checkResetRateLimit(failKey, 5, 15*60*1000, true)
+		writeErr(w, http.StatusBadRequest, "重置验证码或链接无效，请核对或重新获取")
+		return
+	}
+	if expiresAt < time.Now().UnixMilli() {
+		writeErr(w, http.StatusBadRequest, "重置验证码或链接已过期，请重新获取")
+		return
+	}
+
+	u, uErr := s.getUserByID(userID)
+	if uErr != nil || u == nil || !u.IsActive {
+		writeErr(w, http.StatusBadRequest, "对应账号不可用，请联系管理员")
+		return
+	}
+
+	passHash, hErr := hashPassword(req.NewPassword)
+	if hErr != nil {
+		writeErr(w, http.StatusInternalServerError, "密码加密失败")
+		return
+	}
+	now := nowISO()
+	if err := s.store.WithWriteLock(func() error {
+		if _, e := s.store.SQL.Exec(`UPDATE password_reset_tokens SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL`, now, u.ID); e != nil {
+			return e
+		}
+		if _, e := s.store.SQL.Exec(`UPDATE users SET password_hash = ?, has_local_password = 1, updated_at = ? WHERE id = ?`, passHash, now, u.ID); e != nil {
+			return e
+		}
+		// Revoke all existing sessions after password reset
+		_, _ = s.store.SQL.Exec(`DELETE FROM sessions WHERE user_id = ?`, u.ID)
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "密码重置写入失败")
+		return
+	}
+
+	http.SetCookie(w, s.sessionCookie(r, "", false, 0))
+	s.writeAudit(&u.ID, u.Username, "auth.password_reset_completed", "user", fmt.Sprintf("%d", u.ID),
+		fmt.Sprintf("通过邮箱验证重置密码并注销全部旧会话 (%s)", recEmail), ip)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "密码已重置成功，旧登录会话已全部注销，请使用新密码登录",
+	})
+}
+

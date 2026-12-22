@@ -60,6 +60,19 @@ func (s *Store) ensureSQLiteSchema() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_email_verify_user ON email_verification_tokens(user_id, expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_email_verify_email ON email_verification_tokens(email, expires_at)`,
+		`CREATE TABLE IF NOT EXISTS password_reset_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			email TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			code_hash TEXT NOT NULL,
+			expires_at INTEGER NOT NULL,
+			consumed_at TEXT,
+			ip TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT (datetime('now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_pw_reset_user ON password_reset_tokens(user_id, expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_pw_reset_email ON password_reset_tokens(email, expires_at)`,
 		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -670,6 +683,19 @@ func (s *Store) ensureMySQLSchema() error {
 			created_at VARCHAR(64) NOT NULL,
 			INDEX idx_email_verify_user (user_id, expires_at),
 			INDEX idx_email_verify_email (email, expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS password_reset_tokens (
+			id BIGINT AUTO_INCREMENT PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			email VARCHAR(255) NOT NULL,
+			token_hash VARCHAR(128) NOT NULL UNIQUE,
+			code_hash VARCHAR(128) NOT NULL,
+			expires_at BIGINT NOT NULL,
+			consumed_at VARCHAR(64) NULL,
+			ip VARCHAR(64) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL,
+			INDEX idx_pw_reset_user (user_id, expires_at),
+			INDEX idx_pw_reset_email (email, expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
 			id BIGINT AUTO_INCREMENT PRIMARY KEY,
