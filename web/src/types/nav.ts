@@ -287,6 +287,8 @@ export interface SiteSettings {
   backup_retention_count: number;
   turnstile_enabled: boolean;
   turnstile_site_key: string;
+  turnstile_secret_key_configured?: boolean;
+  turnstile_secret_key_source?: 'db' | 'env' | 'none';
   db_driver: 'sqlite3' | 'mysql';
   cache_driver: 'sql' | 'redis';
   redis_url: string;

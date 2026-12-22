@@ -213,6 +213,11 @@ export function DesktopDashboard({
   const [draggedId, setDraggedId] = useState<number | null>(null);
   const [dragOverId, setDragOverId] = useState<number | null>(null);
   const [savingOrder, setSavingOrder] = useState(false);
+  const dragJustEndedRef = useRef(false);
+  const dragEndTimerRef = useRef<number | null>(null);
+  const [draggedDesktopId, setDraggedDesktopId] = useState<number | null>(null);
+  const [dragOverDesktopId, setDragOverDesktopId] = useState<number | null>(null);
+  const [savingDesktopOrder, setSavingDesktopOrder] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchEngine, setSearchEngine] = useState<SearchEngineId>('local');
@@ -306,6 +311,15 @@ export function DesktopDashboard({
     if (!authReady) return;
     void loadDashboard();
   }, [loadDashboard, user?.id, authReady]);
+
+  // Clean up drag-click guard timer on unmount
+  useEffect(() => {
+    return () => {
+      if (dragEndTimerRef.current !== null) {
+        window.clearTimeout(dragEndTimerRef.current);
+      }
+    };
+  }, []);
 
   // Persist active desktop selection so refreshing lands directly on the last desktop
   useEffect(() => {
@@ -948,25 +962,78 @@ export function DesktopDashboard({
     toast.success(`已将「${moved.title}」移至首位`);
   };
 
-  const handleDropOnCard = (targetId: number) => {
+  const markDragJustEnded = () => {
+    dragJustEndedRef.current = true;
+    if (dragEndTimerRef.current !== null) {
+      window.clearTimeout(dragEndTimerRef.current);
+    }
+    dragEndTimerRef.current = window.setTimeout(() => {
+      dragJustEndedRef.current = false;
+      dragEndTimerRef.current = null;
+    }, 120);
+  };
+
+  const handleDropOnCard = (targetId: number, explicitSourceId?: number | null) => {
     setDragOverId(null);
-    if (!draggedId || draggedId === targetId) {
-      setDraggedId(null);
+    const sourceId = explicitSourceId ?? draggedId;
+    setDraggedId(null);
+    if (!sourceId || sourceId === targetId) {
       return;
     }
     if (!requireSignedIn()) {
-      setDraggedId(null);
       return;
     }
-    const fromIdx = activeDesktopItems.findIndex((i) => i.id === draggedId);
+    const fromIdx = activeDesktopItems.findIndex((i) => i.id === sourceId);
     const toIdx = activeDesktopItems.findIndex((i) => i.id === targetId);
-    setDraggedId(null);
     if (fromIdx < 0 || toIdx < 0) return;
     const next = [...activeDesktopItems];
     const [moved] = next.splice(fromIdx, 1);
     next.splice(toIdx, 0, moved);
     void persistOrder(next);
     toast.success('卡片顺序已保存');
+  };
+
+  const handleDropOnDesktop = async (targetDesktopId: number, explicitSourceId?: number | null) => {
+    setDragOverDesktopId(null);
+    const sourceId = explicitSourceId ?? draggedDesktopId;
+    setDraggedDesktopId(null);
+    if (!sourceId || sourceId === targetDesktopId) return;
+    if (!requireSignedIn()) return;
+    const fromIdx = desktops.findIndex((d) => d.id === sourceId);
+    const toIdx = desktops.findIndex((d) => d.id === targetDesktopId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const prevDesktops = desktops;
+    const next = [...desktops];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    const normalized = next.map((d, idx) => ({ ...d, sort_order: idx + 1 }));
+    setDesktops(normalized);
+    setSavingDesktopOrder(true);
+    try {
+      let latestDesktops = normalized;
+      for (let i = 0; i < normalized.length; i += 1) {
+        const d = normalized[i];
+        const prevItem = prevDesktops.find((p) => p.id === d.id);
+        if (prevItem && prevItem.sort_order === d.sort_order) continue;
+        const res = await apiRequest<{ desktop: DashboardDesktop; desktops: DashboardDesktop[] }>(
+          `/api/dashboard/desktops/${d.id}`,
+          {
+            method: 'PUT',
+            body: { sort_order: d.sort_order },
+          },
+        );
+        if (Array.isArray(res.desktops)) {
+          latestDesktops = res.desktops;
+        }
+      }
+      setDesktops(latestDesktops);
+      toast.success('桌面顺序已保存');
+    } catch (err) {
+      setDesktops(prevDesktops);
+      toast.error(err instanceof Error ? err.message : '桌面排序保存失败');
+    } finally {
+      setSavingDesktopOrder(false);
+    }
   };
 
   const handleUpdateSettings = async (
@@ -1549,6 +1616,8 @@ export function DesktopDashboard({
                         ? [item.title, defaultTileEp.label, defaultTileEp.note].filter(Boolean).join(' · ')
                         : item.title;
 
+                    const canDragCard = !readOnly && Boolean(user) && (reorderMode || activeDesktopItems.length > 1);
+
                     return (
                       <div
                         key={item.id}
@@ -1557,27 +1626,35 @@ export function DesktopDashboard({
                         data-card-title={item.title}
                         data-tile-style={item.tile_style}
                         data-locked={item.is_locked ? 'true' : 'false'}
-                        draggable={reorderMode && !readOnly}
+                        draggable={canDragCard}
                         onDragStart={(e) => {
-                          if (!reorderMode) return;
+                          if (!canDragCard) return;
                           e.dataTransfer.effectAllowed = 'move';
                           e.dataTransfer.setData('text/plain', String(item.id));
+                          dragJustEndedRef.current = false;
                           setDraggedId(item.id);
                         }}
                         onDragOver={(e) => {
-                          if (!reorderMode) return;
+                          if (!canDragCard) return;
                           e.preventDefault();
                           e.dataTransfer.dropEffect = 'move';
                           if (dragOverId !== item.id) setDragOverId(item.id);
                         }}
-                        onDragLeave={() => {
+                        onDragLeave={(e) => {
+                          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
                           if (dragOverId === item.id) setDragOverId(null);
                         }}
                         onDrop={(e) => {
+                          if (!canDragCard) return;
                           e.preventDefault();
-                          handleDropOnCard(item.id);
+                          e.stopPropagation();
+                          const rawId = Number(e.dataTransfer.getData('text/plain'));
+                          const sourceId = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+                          markDragJustEnded();
+                          handleDropOnCard(item.id, sourceId);
                         }}
                         onDragEnd={() => {
+                          markDragJustEnded();
                           setDraggedId(null);
                           setDragOverId(null);
                         }}
@@ -1586,7 +1663,9 @@ export function DesktopDashboard({
                         } ${
                           reorderMode
                             ? 'cursor-grab active:cursor-grabbing ring-1 ring-blue-400/40'
-                            : 'hover:-translate-y-0.5 hover:shadow-[0_10px_24px_rgba(2,6,23,0.24)]'
+                            : canDragCard
+                              ? 'hover:-translate-y-0.5 hover:shadow-[0_10px_24px_rgba(2,6,23,0.24)] active:cursor-grabbing'
+                              : 'hover:-translate-y-0.5 hover:shadow-[0_10px_24px_rgba(2,6,23,0.24)]'
                         } ${isDragging ? 'opacity-45 scale-[0.98]' : ''} ${
                           isDropTarget ? 'ring-2 ring-blue-400 scale-[1.02]' : ''
                         }`}
@@ -1600,6 +1679,7 @@ export function DesktopDashboard({
                               <img
                                 src={item.icon_url}
                                 alt={item.title}
+                                draggable={false}
                                 loading="lazy"
                                 decoding="async"
                                 referrerPolicy="no-referrer"
@@ -1733,12 +1813,27 @@ export function DesktopDashboard({
                             </div>
                           </div>
                         ) : (
-                          <div className="w-full h-full flex items-center justify-between pl-4 pr-0">
+                          <div className="w-full h-full flex items-center justify-between pl-4 pr-0 relative">
+                            {canDragCard && (
+                              <span
+                                aria-hidden="true"
+                                title="按住拖动调整顺序"
+                                className={`pointer-events-none absolute left-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-45 transition-opacity ${styleCfg.titleClass}`}
+                              >
+                                <GripHorizontal className="w-3 h-3 rotate-90" />
+                              </span>
+                            )}
                             <a
                               href={href}
+                              draggable={false}
                               target={item.open_in_new_tab ? '_blank' : '_self'}
                               rel={item.open_in_new_tab ? 'noopener noreferrer' : undefined}
                               title={mainTileTip}
+                              onClick={(e) => {
+                                if (dragJustEndedRef.current || draggedId !== null) {
+                                  e.preventDefault();
+                                }
+                              }}
                               className="flex items-center gap-3 min-w-0 flex-1 h-full pr-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-l-2xl"
                             >
                               <div
@@ -1747,6 +1842,7 @@ export function DesktopDashboard({
                                 <img
                                   src={item.icon_url}
                                   alt={item.title}
+                                  draggable={false}
                                   loading="lazy"
                                   decoding="async"
                                   referrerPolicy="no-referrer"
@@ -1799,9 +1895,15 @@ export function DesktopDashboard({
 
                             <a
                               href={href}
+                              draggable={false}
                               target={item.open_in_new_tab ? '_blank' : '_self'}
                               rel={item.open_in_new_tab ? 'noopener noreferrer' : undefined}
                               aria-label={`打开 ${item.title}`}
+                              onClick={(e) => {
+                                if (dragJustEndedRef.current || draggedId !== null) {
+                                  e.preventDefault();
+                                }
+                              }}
                               className={`w-9 h-full flex items-center justify-center shrink-0 rounded-r-2xl transition-all duration-200 ${styleCfg.tabClass}`}
                             >
                               <ArrowRightToLine className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
@@ -1955,9 +2057,12 @@ export function DesktopDashboard({
           >
             <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">多桌面管理</h3>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                  多桌面管理
+                  {savingDesktopOrder && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />}
+                </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  创建、重命名或设置登录后默认进入的桌面
+                  拖动列表可调整顺序，支持重命名与默认桌面设置
                 </p>
               </div>
               <button
@@ -1973,14 +2078,49 @@ export function DesktopDashboard({
             <div className="p-3 space-y-1.5 max-h-60 overflow-y-auto">
               {desktops.map((d) => {
                 const isEditing = renamingDesktopId === d.id;
+                const canDragDesktop = desktops.length > 1 && !isEditing;
+                const isDraggingDesk = draggedDesktopId === d.id;
+                const isDropTargetDesk = dragOverDesktopId === d.id && draggedDesktopId !== d.id;
                 return (
                   <div
                     key={d.id}
-                    className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-colors ${
+                    data-testid={`desktop-manager-row-${d.id}`}
+                    draggable={canDragDesktop}
+                    onDragStart={(e) => {
+                      if (!canDragDesktop) return;
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(d.id));
+                      setDraggedDesktopId(d.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!canDragDesktop) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragOverDesktopId !== d.id) setDragOverDesktopId(d.id);
+                    }}
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                      if (dragOverDesktopId === d.id) setDragOverDesktopId(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!canDragDesktop) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rawId = Number(e.dataTransfer.getData('text/plain'));
+                      const sourceId = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+                      void handleDropOnDesktop(d.id, sourceId);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedDesktopId(null);
+                      setDragOverDesktopId(null);
+                    }}
+                    className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border transition-all ${
                       d.id === activeDesktopId
                         ? 'border-blue-500/50 bg-blue-50/70 dark:bg-blue-950/30'
                         : 'border-slate-200/70 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
+                    } ${canDragDesktop ? 'cursor-grab active:cursor-grabbing' : ''} ${
+                      isDraggingDesk ? 'opacity-45 scale-[0.98]' : ''
+                    } ${isDropTargetDesk ? 'ring-2 ring-blue-500 border-blue-500' : ''}`}
                   >
                     {isEditing ? (
                       <form
@@ -2012,6 +2152,9 @@ export function DesktopDashboard({
                           onClick={() => handleSelectDesktop(d.id)}
                           className="flex-1 min-w-0 text-left flex items-center gap-2"
                         >
+                          {desktops.length > 1 && (
+                            <GripHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                          )}
                           <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
                             {d.name}
                           </span>
@@ -2124,7 +2267,7 @@ export function DesktopDashboard({
           }}
           aria-label="管理卡片顺序与编辑"
           aria-pressed={reorderMode}
-          title={reorderMode ? '退出排序管理' : '管理顺序与编辑卡片'}
+          title={reorderMode ? '退出排序管理' : '管理顺序与编辑卡片（卡片也支持直接拖动排序）'}
           className={`w-11 h-11 flex items-center justify-center transition-colors border-r sm:border-r-0 sm:border-b ${
             isLightBackdrop ? 'border-slate-200' : 'border-white/10'
           } ${

@@ -193,6 +193,8 @@ export function AdminConsoleView({
   const [oauthChecks, setOauthChecks] = useState<OAuthConfigCheckItem[] | null>(null);
   const [oauthCheckError, setOauthCheckError] = useState<string | null>(null);
   const [lastFiniteRememberDays, setLastFiniteRememberDays] = useState<number>(30);
+  const [turnstileSecretInput, setTurnstileSecretInput] = useState('');
+  const [clearTurnstileSecret, setClearTurnstileSecret] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
   // SMTP Mail Configuration & Test state
@@ -738,6 +740,11 @@ export function AdminConsoleView({
       } else if (redisPassInput.trim()) {
         payload.redis_password = redisPassInput.trim();
       }
+      if (clearTurnstileSecret) {
+        payload.clear_turnstile_secret_key = true;
+      } else if (turnstileSecretInput.trim()) {
+        payload.turnstile_secret_key = turnstileSecretInput.trim();
+      }
       const res = await apiRequest<{ settings: SiteSettings }>('/api/admin/settings', {
         method: 'PUT',
         body: payload,
@@ -749,6 +756,8 @@ export function AdminConsoleView({
       setClearSmtpPass(false);
       setRedisPassInput('');
       setClearRedisPass(false);
+      setTurnstileSecretInput('');
+      setClearTurnstileSecret(false);
       if (res.settings.remember_login_days > 0) {
         setLastFiniteRememberDays(res.settings.remember_login_days);
       }
@@ -2267,19 +2276,86 @@ export function AdminConsoleView({
                   </div>
 
                   {/* Security & Probe Settings */}
-                  <div className="space-y-3 max-w-3xl">
-                    <div className="space-y-1.5">
-                      <label htmlFor="set-ts-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Cloudflare Turnstile Site Key（防刷/防机器人）
-                      </label>
-                      <input
-                        id="set-ts-key"
-                        type="text"
-                        value={settings.turnstile_site_key}
-                        onChange={(e) => setSettings({ ...settings, turnstile_site_key: e.target.value })}
-                        placeholder="0x4AAAAAAA..."
-                        className="ergo-input block px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                      />
+                  <div className="space-y-4 max-w-3xl">
+                    <div className="space-y-2">
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Cloudflare Turnstile 人机验证（防刷/防机器人，需同时配置两个参数）
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <label htmlFor="set-ts-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                            Site Key (<code className="font-mono">TURNSTILE_SITE_KEY</code>)
+                          </label>
+                          <input
+                            id="set-ts-key"
+                            data-testid="admin-turnstile-site-key-input"
+                            type="text"
+                            value={settings.turnstile_site_key}
+                            onChange={(e) => setSettings({ ...settings, turnstile_site_key: e.target.value })}
+                            placeholder="0x4AAAAAAA..."
+                            className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label htmlFor="set-ts-secret" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Secret Key (<code className="font-mono">TURNSTILE_SECRET_KEY</code>)
+                            </label>
+                            <span
+                              data-testid="admin-turnstile-secret-status"
+                              className={`text-[11px] font-medium ${
+                                settings.turnstile_secret_key_configured && !clearTurnstileSecret
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {clearTurnstileSecret
+                                ? '保存后清除库内密钥'
+                                : settings.turnstile_secret_key_configured
+                                  ? settings.turnstile_secret_key_source === 'db'
+                                    ? '已加密保存（仅写入）'
+                                    : '已通过环境变量配置'
+                                  : '未配置'}
+                            </span>
+                          </div>
+                          <input
+                            id="set-ts-secret"
+                            data-testid="admin-turnstile-secret-key-input"
+                            type="password"
+                            autoComplete="new-password"
+                            value={turnstileSecretInput}
+                            onChange={(e) => {
+                              setTurnstileSecretInput(e.target.value);
+                              if (clearTurnstileSecret) setClearTurnstileSecret(false);
+                            }}
+                            placeholder={
+                              settings.turnstile_secret_key_configured
+                                ? '已配置密钥（留空保持不变，输入新值可更新）'
+                                : '0x4AAAAAAA...（服务端校验，永不回显）'
+                            }
+                            className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          />
+                          {settings.turnstile_secret_key_source === 'db' && !clearTurnstileSecret && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTurnstileSecretInput('');
+                                setClearTurnstileSecret(true);
+                              }}
+                              className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                            >
+                              清除已加密保存的 Secret Key
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {settings.turnstile_enabled &&
+                        (!settings.turnstile_site_key.trim() || !settings.turnstile_secret_key_configured) && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                            提示：已开启人机防护，请同时填写 Site Key 与 Secret Key（服务端校验才会真正生效）。
+                          </p>
+                        )}
                     </div>
 
                     <div className="flex flex-wrap gap-6 pt-1">

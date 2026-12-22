@@ -574,6 +574,7 @@ func (s *Server) handleUpdateDesktop(w http.ResponseWriter, r *http.Request) {
 		Name      *string `json:"name"`
 		IsDefault *bool   `json:"is_default"`
 		IsLocked  *bool   `json:"is_locked"`
+		SortOrder *int    `json:"sort_order"`
 	}
 	if err := decodeJSON(r, &req, 4096); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid payload")
@@ -594,6 +595,9 @@ func (s *Server) handleUpdateDesktop(w http.ResponseWriter, r *http.Request) {
 				lockInt = 1
 			}
 			_, _ = s.store.SQL.Exec(`UPDATE dashboard_desktops SET is_locked = ?, updated_at = ? WHERE id = ? AND user_id = ?`, lockInt, now, id, ctx.User.ID)
+		}
+		if req.SortOrder != nil {
+			_, _ = s.store.SQL.Exec(`UPDATE dashboard_desktops SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?`, *req.SortOrder, now, id, ctx.User.ID)
 		}
 		return nil
 	})

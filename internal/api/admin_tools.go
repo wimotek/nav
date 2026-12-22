@@ -952,7 +952,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				portHint = clampPort(parseIntVal(pRaw, 465), 465)
 			}
 			kv["smtp_secure"] = normalizeSMTPSecure(fmt.Sprintf("%v", v), portHint)
-		case "smtp_user", "smtp_from_email", "smtp_from_name":
+		case "smtp_user", "smtp_from_email", "smtp_from_name", "turnstile_site_key":
 			kv[k] = strings.TrimSpace(fmt.Sprintf("%v", v))
 		default:
 			kv[k] = fmt.Sprintf("%v", v)
@@ -978,6 +978,11 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	} else if rawPass, ok := req["redis_password"].(string); ok && strings.TrimSpace(rawPass) != "" {
 		_ = s.setEncryptedSetting("redis_password_enc", strings.TrimSpace(rawPass))
 		redisChanged = true
+	}
+	if clearVal, ok := req["clear_turnstile_secret_key"].(bool); ok && clearVal {
+		_ = s.setEncryptedSetting("turnstile_secret_key_enc", "")
+	} else if rawSec, ok := req["turnstile_secret_key"].(string); ok && strings.TrimSpace(rawSec) != "" {
+		_ = s.setEncryptedSetting("turnstile_secret_key_enc", strings.TrimSpace(rawSec))
 	}
 
 	// Synchronize OIDC new-user registration with public registration toggle

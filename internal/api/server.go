@@ -139,6 +139,8 @@ type SiteSettings struct {
 	BackupRetentionCount          int        `json:"backup_retention_count"`
 	TurnstileEnabled              bool       `json:"turnstile_enabled"`
 	TurnstileSiteKey              string     `json:"turnstile_site_key"`
+	TurnstileSecretKeyConfigured  bool       `json:"turnstile_secret_key_configured"`
+	TurnstileSecretKeySource      string     `json:"turnstile_secret_key_source"`
 	WimotekOAuthEnabled           bool       `json:"wimotek_oauth_enabled"`
 	WimotekIssuer                 string     `json:"wimotek_issuer"`
 	OAuthIssuer                   string     `json:"oauth_issuer"`
@@ -1046,6 +1048,7 @@ func (s *Server) getSiteSettings() SiteSettings {
 
 	smtpCfg := s.getEffectiveSMTPConfigFromKV(kv)
 	redisCfg := s.getEffectiveRedisConfigFromKV(kv)
+	tsSecret, tsSecretSrc := s.getEncryptedSettingFromKV(kv, "turnstile_secret_key_enc", s.cfg.TurnstileSecretKey)
 
 	return SiteSettings{
 		SiteName:                      getStr("site_name", "nav"),
@@ -1061,6 +1064,8 @@ func (s *Server) getSiteSettings() SiteSettings {
 		BackupRetentionCount:          getInt("backup_retention_count", s.cfg.BackupRetentionCount),
 		TurnstileEnabled:              getBool("turnstile_enabled", false),
 		TurnstileSiteKey:              getStr("turnstile_site_key", s.cfg.TurnstileSiteKey),
+		TurnstileSecretKeyConfigured:  tsSecret != "",
+		TurnstileSecretKeySource:      tsSecretSrc,
 		WimotekOAuthEnabled:           active,
 		WimotekIssuer:                 oauthIssuer,
 		OAuthIssuer:                   oauthIssuer,
