@@ -257,6 +257,15 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 // ============================================================
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if allowed, retrySec := s.checkResetRateLimit("login:ip:"+ip, 15, 15*60*1000, true); !allowed {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retrySec))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               fmt.Sprintf("登录尝试过于频繁，请 %d 秒后再试", retrySec),
+			"retry_after_seconds": retrySec,
+		})
+		return
+	}
 	var req struct {
 		Username       string `json:"username"`
 		Password       string `json:"password"`
@@ -271,15 +280,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Username and password are required")
 		return
 	}
+	failKey := "login:fail:" + ip + ":" + strings.ToLower(loginID)
+	if allowed, retrySec := s.checkResetRateLimit(failKey, 8, 15*60*1000, false); !allowed {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retrySec))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               fmt.Sprintf("该账号错误尝试次数过多，请 %d 秒后再试", retrySec),
+			"retry_after_seconds": retrySec,
+		})
+		return
+	}
 	row := s.store.SQL.QueryRow(
 		`SELECT `+userSelectCols+` FROM users WHERE username = ? OR email = ? LIMIT 1`,
 		loginID, loginID,
 	)
 	u, err := s.scanUser(row)
 	if err != nil || !verifyPassword(req.Password, u.PasswordHash) {
+		_, _ = s.checkResetRateLimit(failKey, 8, 15*60*1000, true)
 		writeErr(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
+	s.clearResetRateLimit(failKey)
 	if !u.IsActive {
 		writeErr(w, http.StatusForbidden, "Account has been disabled by an administrator")
 		return
@@ -322,6 +342,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	settings := s.getSiteSettings()
 	if !settings.RegistrationEnabled {
 		writeErr(w, http.StatusForbidden, "User registration is currently disabled")
+		return
+	}
+	ip := clientIP(r)
+	if allowed, retrySec := s.checkResetRateLimit("register:ip:"+ip, 10, 60*60*1000, true); !allowed {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retrySec))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               fmt.Sprintf("注册请求过于频繁，请 %d 秒后再试", retrySec),
+			"retry_after_seconds": retrySec,
+		})
 		return
 	}
 	var req struct {

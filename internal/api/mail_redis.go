@@ -801,6 +801,12 @@ func (s *Server) checkResetRateLimit(key string, maxCount int, windowMs int64, r
 	return true, 0
 }
 
+func (s *Server) clearResetRateLimit(key string) {
+	s.resetRateMu.Lock()
+	delete(s.resetRateBuckets, key)
+	s.resetRateMu.Unlock()
+}
+
 func sendPasswordResetEmail(ctx context.Context, cfg SMTPConfig, toEmail, siteName, username, code, resetURL string, expiresMinutes int) error {
 	cleanSite := sanitizeEmailHeader(siteName)
 	if cleanSite == "" {

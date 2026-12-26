@@ -98,6 +98,7 @@ export async function apiRequest<T>(
       method: options.method || 'GET',
       headers,
       credentials: 'include',
+      cache: 'no-store',
       signal: controller.signal,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });

@@ -488,24 +488,35 @@ func parsePathID(r *http.Request, name string) (int64, bool) {
 	return id, true
 }
 
+func clampClientIP(raw string) string {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return "127.0.0.1"
+	}
+	if len(ip) > 64 {
+		return ip[:64]
+	}
+	return ip
+}
+
 func clientIP(r *http.Request) string {
 	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
 		parts := strings.Split(fwd, ",")
 		if p := strings.TrimSpace(parts[0]); p != "" {
-			return p
+			return clampClientIP(p)
 		}
 	}
 	if rip := strings.TrimSpace(r.Header.Get("X-Real-IP")); rip != "" {
-		return rip
+		return clampClientIP(rip)
 	}
 	host := r.RemoteAddr
 	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		return strings.Trim(host[:idx], "[]")
+		return clampClientIP(strings.Trim(host[:idx], "[]"))
 	}
 	if host == "" {
 		return "127.0.0.1"
 	}
-	return host
+	return clampClientIP(host)
 }
 
 func isHTTPSRequest(r *http.Request) bool {

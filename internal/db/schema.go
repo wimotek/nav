@@ -397,6 +397,14 @@ func (s *Store) ensureSQLiteSchema() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_drop_uploads_user ON drop_upload_sessions(user_id, expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_drop_uploads_guest ON drop_upload_sessions(guest_token_hash, expires_at)`,
+		`CREATE TABLE IF NOT EXISTS drop_daily_usage (
+			scope_key TEXT NOT NULL,
+			day_key TEXT NOT NULL,
+			count INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (scope_key, day_key)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_drop_daily_usage_day ON drop_daily_usage(day_key)`,
 	}
 
 	for _, stmt := range stmts {
@@ -1008,6 +1016,14 @@ func (s *Store) ensureMySQLSchema() error {
 			expires_at VARCHAR(64) NOT NULL,
 			INDEX idx_drop_uploads_user (user_id, expires_at),
 			INDEX idx_drop_uploads_guest (guest_token_hash, expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS drop_daily_usage (
+			scope_key VARCHAR(128) NOT NULL,
+			day_key VARCHAR(16) NOT NULL,
+			count INT NOT NULL DEFAULT 0,
+			updated_at VARCHAR(64) NOT NULL,
+			PRIMARY KEY (scope_key, day_key),
+			INDEX idx_drop_daily_usage_day (day_key)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {

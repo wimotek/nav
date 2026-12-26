@@ -75,6 +75,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
   const toast = useToast();
   const pasteBoxRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const summarySeqRef = useRef(0);
 
   const [summary, setSummary] = useState<DropSummaryPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -166,12 +167,20 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
     }
   }, []);
 
+  const applyLatestSummary = useCallback((next: DropSummaryPayload | undefined) => {
+    if (!next) return;
+    summarySeqRef.current += 1;
+    setSummary(next);
+  }, []);
+
   const fetchSummary = useCallback(async () => {
+    const seq = ++summarySeqRef.current;
     setLoading(true);
     try {
       const data = await apiRequest<DropSummaryPayload>('/api/drop/summary', {
         headers: getGuestHeaders(),
       });
+      if (seq !== summarySeqRef.current) return;
       syncGuestToken(data.guest_token);
       setSummary(data);
       setRetentionHours((prev) => {
@@ -336,7 +345,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
           },
         });
         syncGuestToken(res.summary.guest_token);
-        setSummary(res.summary);
+        applyLatestSummary(res.summary);
         setLastCreated(res.item);
         resetComposer();
         if (override?.autoCopyLink) {
@@ -525,7 +534,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
             { method: 'POST', headers: getGuestHeaders() },
           );
           syncGuestToken(completed.summary.guest_token);
-          setSummary(completed.summary);
+          applyLatestSummary(completed.summary);
           setLastCreated(completed.item);
           setUploadProgress(null);
           resetComposer();
@@ -584,7 +593,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
           throw new Error(data.error || `上传失败 (${resp.status})`);
         }
         syncGuestToken(data.summary?.guest_token);
-        setSummary(data.summary);
+        applyLatestSummary(data.summary);
         setLastCreated(data.item);
         resetComposer();
         if (autoCopyLink) {
@@ -793,7 +802,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
         headers: getGuestHeaders(),
       });
       syncGuestToken(res.summary.guest_token);
-      setSummary(res.summary);
+      applyLatestSummary(res.summary);
       if (previewItem?.id === item.id) setPreviewItem(null);
       if (lastCreated?.id === item.id) setLastCreated(null);
       toast.success(`已删除「${item.title}」`);
@@ -835,7 +844,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
         },
       );
       syncGuestToken(res.summary.guest_token);
-      setSummary(res.summary);
+      applyLatestSummary(res.summary);
       if (previewItem?.id === item.id) setPreviewItem(res.item);
       setSettingsItemId(null);
       setSettingsPassword('');
@@ -864,7 +873,7 @@ export const DropBoxModal: React.FC<DropBoxModalProps> = ({
         },
       );
       syncGuestToken(res.summary.guest_token);
-      setSummary(res.summary);
+      applyLatestSummary(res.summary);
       setPreviewItem(res.item);
       setShowInlineEdit(false);
       toast.success('文字内容已更新');

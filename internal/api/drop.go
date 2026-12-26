@@ -316,13 +316,43 @@ var (
 	dropHexIDRe           = regexp.MustCompile(`^[a-fA-F0-9]{16,64}$`)
 	dropUnsafeSegmentRe   = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 	dropMultiSlashRe      = regexp.MustCompile(`/+`)
-	dropScriptStyleRe     = regexp.MustCompile(`(?is)<(script|style|iframe|object|embed|svg|math|form|input|textarea|button|meta|link|base)\b[^>]*>.*?</(script|style|iframe|object|embed|svg|math|form|input|textarea|button|meta|link|base)>`)
-	dropSelfClosingBadRe  = regexp.MustCompile(`(?is)<(script|style|iframe|object|embed|svg|math|form|input|textarea|button|meta|link|base)\b[^>]*/?>`)
-	dropEventAttrRe       = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
-	dropJsProtoRe         = regexp.MustCompile(`(?is)(href|src|action|formaction)\s*=\s*["']?\s*(javascript|vbscript|data\s*:\s*text/html):[^"'>\s]*["']?`)
+	dropDangerousBlockRes = compileDangerousBlockRegexes([]string{
+		"script", "style", "iframe", "object", "embed", "form", "svg", "math",
+		"meta", "link", "base", "input", "textarea", "button",
+	})
+	dropDangerousSingleRe = regexp.MustCompile(`(?is)<(script|style|iframe|object|embed|form|svg|math|meta|link|base|input|textarea|button)\b[^>]*/?>`)
+	dropHTMLCommentRe     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	dropHTMLTagRe         = regexp.MustCompile(`<(/?)([a-zA-Z0-9-]+)([^>]*)>`)
+	dropHrefAttrRe        = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	dropStyleAttrRe       = regexp.MustCompile(`(?is)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	dropColspanAttrRe     = regexp.MustCompile(`(?is)\bcolspan\s*=\s*"?(\d{1,2})"?`)
+	dropRowspanAttrRe     = regexp.MustCompile(`(?is)\browspan\s*=\s*"?(\d{1,2})"?`)
+	dropUnsafeCSSValRe    = regexp.MustCompile(`(?i)(expression|url\s*\(|javascript:|behavior|@import)`)
+	dropSafeCSSValRe      = regexp.MustCompile(`^[a-zA-Z0-9#%(),.\s-]+$`)
 	dropPlainStripTagsRe  = regexp.MustCompile(`<[^>]+>`)
 	dropPickupDigitsRe    = regexp.MustCompile(`\D+`)
+
+	dropAllowedRichTags = map[string]bool{
+		"p": true, "br": true, "div": true, "span": true, "b": true, "strong": true,
+		"i": true, "em": true, "u": true, "s": true, "del": true, "mark": true,
+		"code": true, "pre": true, "blockquote": true, "ul": true, "ol": true, "li": true,
+		"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+		"table": true, "thead": true, "tbody": true, "tr": true, "th": true, "td": true,
+		"hr": true, "a": true, "sub": true, "sup": true,
+	}
+	dropAllowedStyleProps = map[string]bool{
+		"font-weight": true, "font-style": true, "text-decoration": true,
+		"text-align": true, "white-space": true, "color": true, "background-color": true,
+	}
 )
+
+func compileDangerousBlockRegexes(tags []string) []*regexp.Regexp {
+	res := make([]*regexp.Regexp, 0, len(tags))
+	for _, tag := range tags {
+		res = append(res, regexp.MustCompile(`(?is)<`+tag+`\b[^>]*>.*?</`+tag+`\s*>`))
+	}
+	return res
+}
 
 func defaultDropPolicy() DropGlobalPolicy {
 	return DropGlobalPolicy{
@@ -670,16 +700,101 @@ func resolveGuestExclusiveDir(mountPath, guestTokenHash string) (virtualDir, rel
 	return virtualDir, relSubdir
 }
 
+func sanitizeInlineCSS(rawStyle string) string {
+	var safeParts []string
+	for _, decl := range strings.Split(rawStyle, ";") {
+		idx := strings.IndexByte(decl, ':')
+		if idx <= 0 {
+			continue
+		}
+		prop := strings.ToLower(strings.TrimSpace(decl[:idx]))
+		val := strings.TrimSpace(decl[idx+1:])
+		if !dropAllowedStyleProps[prop] || val == "" {
+			continue
+		}
+		if dropUnsafeCSSValRe.MatchString(val) || !dropSafeCSSValRe.MatchString(val) {
+			continue
+		}
+		safeParts = append(safeParts, prop+": "+val)
+	}
+	return strings.Join(safeParts, "; ")
+}
+
+func escapeRichAttr(val string) string {
+	r := strings.ReplaceAll(val, `"`, `&quot;`)
+	r = strings.ReplaceAll(r, "<", "&lt;")
+	r = strings.ReplaceAll(r, ">", "&gt;")
+	return r
+}
+
 func sanitizeRichHTML(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	s = dropScriptStyleRe.ReplaceAllString(s, "")
-	s = dropSelfClosingBadRe.ReplaceAllString(s, "")
-	s = dropEventAttrRe.ReplaceAllString(s, "")
-	s = dropJsProtoRe.ReplaceAllString(s, `$1="#"`)
-	return s
+	for _, re := range dropDangerousBlockRes {
+		s = re.ReplaceAllString(s, "")
+	}
+	s = dropDangerousSingleRe.ReplaceAllString(s, "")
+	s = dropHTMLCommentRe.ReplaceAllString(s, "")
+	s = dropHTMLTagRe.ReplaceAllStringFunc(s, func(match string) string {
+		parts := dropHTMLTagRe.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return ""
+		}
+		slash := parts[1]
+		tag := strings.ToLower(parts[2])
+		rawAttrs := parts[3]
+		if !dropAllowedRichTags[tag] {
+			return ""
+		}
+		if slash != "" {
+			return "</" + tag + ">"
+		}
+		var kept []string
+		if tag == "a" {
+			if m := dropHrefAttrRe.FindStringSubmatch(rawAttrs); len(m) == 4 {
+				href := m[1]
+				if href == "" {
+					href = m[2]
+				}
+				if href == "" {
+					href = m[3]
+				}
+				href = strings.TrimSpace(href)
+				lowHref := strings.ToLower(href)
+				if strings.HasPrefix(lowHref, "http://") || strings.HasPrefix(lowHref, "https://") || strings.HasPrefix(lowHref, "mailto:") {
+					kept = append(kept, `href="`+escapeRichAttr(href)+`"`, `target="_blank"`, `rel="noopener noreferrer nofollow"`)
+				}
+			}
+		}
+		if tag == "td" || tag == "th" {
+			if m := dropColspanAttrRe.FindStringSubmatch(rawAttrs); len(m) == 2 {
+				kept = append(kept, `colspan="`+m[1]+`"`)
+			}
+			if m := dropRowspanAttrRe.FindStringSubmatch(rawAttrs); len(m) == 2 {
+				kept = append(kept, `rowspan="`+m[1]+`"`)
+			}
+		}
+		if m := dropStyleAttrRe.FindStringSubmatch(rawAttrs); len(m) == 3 {
+			rawStyle := m[1]
+			if rawStyle == "" {
+				rawStyle = m[2]
+			}
+			if safeStyle := sanitizeInlineCSS(rawStyle); safeStyle != "" {
+				kept = append(kept, `style="`+escapeRichAttr(safeStyle)+`"`)
+			}
+		}
+		attrStr := ""
+		if len(kept) > 0 {
+			attrStr = " " + strings.Join(kept, " ")
+		}
+		if tag == "br" || tag == "hr" {
+			return "<" + tag + " />"
+		}
+		return "<" + tag + attrStr + ">"
+	})
+	return strings.TrimSpace(s)
 }
 
 func extractPlainPreview(textContent, htmlContent string) string {
@@ -748,10 +863,25 @@ func isDropExpired(expiresAt *string) bool {
 	return !t.After(time.Now().UTC())
 }
 
+func utcDayKey() string {
+	return time.Now().UTC().Format("2006-01-02")
+}
+
 func utcDayStartISO() string {
 	now := time.Now().UTC()
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	return start.Format(time.RFC3339)
+}
+
+func normalizeDropClientIP(raw string) string {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return "unknown"
+	}
+	if len(ip) > 64 {
+		return ip[:64]
+	}
+	return ip
 }
 
 func maskAccessKey(raw string) string {
@@ -852,7 +982,7 @@ func (s *Server) resolveDropActor(w http.ResponseWriter, r *http.Request) dropAc
 		IsGuest:        true,
 		GuestTokenHash: sha256Hex(rawToken),
 		RawGuestToken:  rawToken,
-		ClientIP:       clientIP(r),
+		ClientIP:       normalizeDropClientIP(clientIP(r)),
 	}
 }
 
@@ -890,14 +1020,52 @@ func (s *Server) tierLimitsForUser(u *UserRecord, policy DropGlobalPolicy) DropT
 	return policy.Tiers.Free
 }
 
+func (s *Server) readDailyDropUsageCount(scopeKey, dayKey string) int {
+	var count int
+	_ = s.store.SQL.QueryRow(
+		`SELECT count FROM drop_daily_usage WHERE scope_key = ? AND day_key = ?`,
+		scopeKey, dayKey,
+	).Scan(&count)
+	return count
+}
+
+func (s *Server) recordDailyDropUsageLocked(scopeKey, dayKey string, existingRowsToday int) {
+	now := nowISO()
+	if res, err := s.store.SQL.Exec(
+		`UPDATE drop_daily_usage SET count = count + 1, updated_at = ? WHERE scope_key = ? AND day_key = ?`,
+		now, scopeKey, dayKey,
+	); err == nil {
+		if affected, err2 := res.RowsAffected(); err2 == nil && affected > 0 {
+			return
+		}
+	}
+	initial := existingRowsToday
+	if initial < 1 {
+		initial = 1
+	}
+	if _, err := s.store.SQL.Exec(
+		`INSERT INTO drop_daily_usage (scope_key, day_key, count, updated_at) VALUES (?, ?, ?, ?)`,
+		scopeKey, dayKey, initial, now,
+	); err != nil {
+		// Concurrent insert fallback: retry increment
+		_, _ = s.store.SQL.Exec(
+			`UPDATE drop_daily_usage SET count = count + 1, updated_at = ? WHERE scope_key = ? AND day_key = ?`,
+			now, scopeKey, dayKey,
+		)
+	}
+}
+
 func (s *Server) getUserDropUsage(userID int64) dropUsageInfo {
 	var u dropUsageInfo
 	now := nowISO()
-	dayStart := utcDayStartISO()
+	dayKey := utcDayKey()
 	_ = s.store.SQL.QueryRow(
-		`SELECT COUNT(*) FROM drop_items WHERE user_id = ? AND created_at >= ?`,
-		userID, dayStart,
+		`SELECT COUNT(*) FROM drop_items WHERE user_id = ? AND substr(created_at, 1, 10) = ?`,
+		userID, dayKey,
 	).Scan(&u.TodayCount)
+	if ledger := s.readDailyDropUsageCount(fmt.Sprintf("user:%d", userID), dayKey); ledger > u.TodayCount {
+		u.TodayCount = ledger
+	}
 	_ = s.store.SQL.QueryRow(
 		`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM drop_items
 		 WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)`,
@@ -908,15 +1076,19 @@ func (s *Server) getUserDropUsage(userID int64) dropUsageInfo {
 
 func (s *Server) getGuestDropUsage(ip string) (ipUsage dropUsageInfo, pool dropGlobalPool) {
 	now := nowISO()
-	dayStart := utcDayStartISO()
+	dayKey := utcDayKey()
+	cleanIP := normalizeDropClientIP(ip)
 	_ = s.store.SQL.QueryRow(
-		`SELECT COUNT(*) FROM drop_items WHERE user_id = 0 AND client_ip = ? AND created_at >= ?`,
-		ip, dayStart,
+		`SELECT COUNT(*) FROM drop_items WHERE user_id = 0 AND client_ip = ? AND substr(created_at, 1, 10) = ?`,
+		cleanIP, dayKey,
 	).Scan(&ipUsage.TodayCount)
+	if ledger := s.readDailyDropUsageCount("guest:"+cleanIP, dayKey); ledger > ipUsage.TodayCount {
+		ipUsage.TodayCount = ledger
+	}
 	_ = s.store.SQL.QueryRow(
 		`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM drop_items
 		 WHERE user_id = 0 AND client_ip = ? AND (expires_at IS NULL OR expires_at > ?)`,
-		ip, now,
+		cleanIP, now,
 	).Scan(&ipUsage.ActiveCount, &ipUsage.TotalBytes)
 	_ = s.store.SQL.QueryRow(
 		`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM drop_items
@@ -1382,6 +1554,8 @@ func (s *Server) runDropCleanup() (purgedItems int, freedBytes int64, purgedUplo
 				purgedLockouts = int(n)
 			}
 		}
+		staleDayKey := time.Now().UTC().AddDate(0, 0, -30).Format("2006-01-02")
+		_, _ = s.store.SQL.Exec(`DELETE FROM drop_daily_usage WHERE day_key < ?`, staleDayKey)
 		return nil
 	})
 
@@ -1732,6 +1906,23 @@ func (s *Server) handleDropCreateText(w http.ResponseWriter, r *http.Request) {
 			return e
 		}
 		newID, _ = res.LastInsertId()
+		dayKey := utcDayKey()
+		if actor.IsGuest {
+			cleanIP := normalizeDropClientIP(actor.ClientIP)
+			var cnt int
+			_ = s.store.SQL.QueryRow(
+				`SELECT COUNT(*) FROM drop_items WHERE user_id = 0 AND client_ip = ? AND substr(created_at, 1, 10) = ?`,
+				cleanIP, dayKey,
+			).Scan(&cnt)
+			s.recordDailyDropUsageLocked("guest:"+cleanIP, dayKey, cnt)
+		} else {
+			var cnt int
+			_ = s.store.SQL.QueryRow(
+				`SELECT COUNT(*) FROM drop_items WHERE user_id = ? AND substr(created_at, 1, 10) = ?`,
+				userID, dayKey,
+			).Scan(&cnt)
+			s.recordDailyDropUsageLocked(fmt.Sprintf("user:%d", userID), dayKey, cnt)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1879,6 +2070,23 @@ func (s *Server) persistDropFileRecord(
 			return e
 		}
 		newID, _ = res.LastInsertId()
+		dayKey := utcDayKey()
+		if actor.IsGuest {
+			cleanIP := normalizeDropClientIP(actor.ClientIP)
+			var cnt int
+			_ = s.store.SQL.QueryRow(
+				`SELECT COUNT(*) FROM drop_items WHERE user_id = 0 AND client_ip = ? AND substr(created_at, 1, 10) = ?`,
+				cleanIP, dayKey,
+			).Scan(&cnt)
+			s.recordDailyDropUsageLocked("guest:"+cleanIP, dayKey, cnt)
+		} else {
+			var cnt int
+			_ = s.store.SQL.QueryRow(
+				`SELECT COUNT(*) FROM drop_items WHERE user_id = ? AND substr(created_at, 1, 10) = ?`,
+				userID, dayKey,
+			).Scan(&cnt)
+			s.recordDailyDropUsageLocked(fmt.Sprintf("user:%d", userID), dayKey, cnt)
+		}
 		return nil
 	})
 	if err != nil {
@@ -2510,8 +2718,13 @@ func (s *Server) handleDropOwnerDownload(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "底层存储文件已被清理")
 		return
 	}
+	safeMime := strings.TrimSpace(item.MimeType)
+	if safeMime == "" {
+		safeMime = "application/octet-stream"
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Type", item.MimeType)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Type", safeMime)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(item.OriginalFilename)))
 	http.ServeFile(w, r, absPath)
 }
@@ -2521,6 +2734,15 @@ func (s *Server) handleDropOwnerDownload(w http.ResponseWriter, r *http.Request)
 // ============================================================
 
 func (s *Server) handleDropPickup(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if allowed, retrySec := s.checkResetRateLimit("pickup:ip:"+ip, 30, 15*60*1000, true); !allowed {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retrySec))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               fmt.Sprintf("取件码查询过于频繁，请 %d 秒后再试", retrySec),
+			"retry_after_seconds": retrySec,
+		})
+		return
+	}
 	authCtx := s.authenticate(r)
 	clean := normalizePickupCode(r.PathValue("pickupCode"))
 	if len(clean) != 6 {
@@ -2841,13 +3063,18 @@ func (s *Server) handleDropShareDownload(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "底层存储文件已被清理")
 		return
 	}
+	safeMime := strings.TrimSpace(item.MimeType)
+	if safeMime == "" {
+		safeMime = "application/octet-stream"
+	}
 	disp := "attachment"
-	lowMime := strings.ToLower(strings.TrimSpace(item.MimeType))
+	lowMime := strings.ToLower(safeMime)
 	if r.URL.Query().Get("inline") == "1" && strings.HasPrefix(lowMime, "image/") && !strings.Contains(lowMime, "svg") {
 		disp = "inline"
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Type", item.MimeType)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Type", safeMime)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disp, url.PathEscape(item.OriginalFilename)))
 	http.ServeFile(w, r, absPath)
 	if burned {

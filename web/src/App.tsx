@@ -293,24 +293,36 @@ function NavAppShell() {
     }
   }, [locale]);
 
-  // Dynamically sync browser tab title and OpenGraph/meta description with site_name & active view
+  // Dynamically sync browser tab title and mobile/OpenGraph/Twitter meta tags with site_name & active view
   useEffect(() => {
+    const cleanSiteName = (site?.site_name || '').trim() || 'nav';
     const nextTitle = formatDocumentTitle({
-      siteName: site?.site_name,
+      siteName: cleanSiteName,
       siteTagline: site?.site_tagline,
       page,
       profileUsername,
       customDomain: activeCustomDomain,
     });
     document.title = nextTitle;
-    const ogTitle = document.querySelector('meta[property="og:title"]');
-    if (ogTitle) ogTitle.setAttribute('content', nextTitle);
+    const upsertMeta = (attr: 'name' | 'property', key: string, value: string) => {
+      let el = document.querySelector(`meta[${attr}="${key}"]`);
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.setAttribute('content', value);
+    };
+    upsertMeta('name', 'application-name', cleanSiteName);
+    upsertMeta('name', 'apple-mobile-web-app-title', cleanSiteName);
+    upsertMeta('property', 'og:site_name', cleanSiteName);
+    upsertMeta('property', 'og:title', nextTitle);
+    upsertMeta('name', 'twitter:title', nextTitle);
     const nextDesc = site?.site_tagline?.trim();
     if (nextDesc) {
-      const metaDesc = document.querySelector('meta[name="description"]');
-      if (metaDesc) metaDesc.setAttribute('content', nextDesc);
-      const ogDesc = document.querySelector('meta[property="og:description"]');
-      if (ogDesc) ogDesc.setAttribute('content', nextDesc);
+      upsertMeta('name', 'description', nextDesc);
+      upsertMeta('property', 'og:description', nextDesc);
+      upsertMeta('name', 'twitter:description', nextDesc);
     }
   }, [site?.site_name, site?.site_tagline, page, profileUsername, activeCustomDomain]);
 

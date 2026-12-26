@@ -78,6 +78,19 @@ func buildHTTPSRedirectHandler(next http.Handler, httpsAddr string) http.Handler
 	})
 }
 
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	cfg := config.Load()
 
@@ -149,13 +162,16 @@ func main() {
 		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		if clean == "" || clean == "." || clean == "index.html" {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache")
-			_, _ = w.Write(indexHTML)
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			w.Header().Set("Pragma", "no-cache")
+			_, _ = w.Write(apiSrv.RenderIndexHTML(indexHTML, r.URL.Path))
 			return
 		}
 		if st, statErr := fs.Stat(distFS, clean); statErr == nil && !st.IsDir() {
 			if strings.HasPrefix(clean, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if !strings.HasSuffix(clean, ".html") {
+				w.Header().Set("Cache-Control", "public, max-age=3600")
 			}
 			fileServer.ServeHTTP(w, r)
 			return
@@ -167,8 +183,9 @@ func main() {
 		}
 		// SPA client-side route fallback (/admin, /tools, /setup, /:username)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(indexHTML)
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		_, _ = w.Write(apiSrv.RenderIndexHTML(indexHTML, r.URL.Path))
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -179,16 +196,19 @@ func main() {
 	var servers []*http.Server
 	errCh := make(chan error, 2)
 
+	securedMux := withSecurityHeaders(mux)
+
 	if cfg.HTTPAddr != "" {
-		var httpHandler http.Handler = mux
+		var httpHandler http.Handler = securedMux
 		if cfg.HTTPRedirectHTTPS && cfg.HTTPSAddr != "" {
-			httpHandler = buildHTTPSRedirectHandler(mux, cfg.HTTPSAddr)
+			httpHandler = buildHTTPSRedirectHandler(securedMux, cfg.HTTPSAddr)
 		}
 		httpSrv := &http.Server{
 			Addr:              cfg.HTTPAddr,
 			Handler:           httpHandler,
 			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       90 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		}
 		servers = append(servers, httpSrv)
 		go func() {
@@ -204,9 +224,10 @@ func main() {
 	if cfg.HTTPSAddr != "" && certMgr != nil {
 		httpsSrv := &http.Server{
 			Addr:              cfg.HTTPSAddr,
-			Handler:           mux,
+			Handler:           securedMux,
 			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       90 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 			TLSConfig: &tls.Config{
 				MinVersion:     tls.VersionTLS12,
 				GetCertificate: certMgr.GetCertificate,
